@@ -8,7 +8,7 @@ the whole time series. For per-instruction Gantt detail use `trace_timeline.py`.
 Compile wall clock comes from the the compiler `timing.json` each kernel workdir holds,
 joined to a run by the workdir its `--tog_so` is in (`--trace_so` in a log from before
 TOGSim ABI 16), above the launch directory TOGSim is handed. A PyTorchSim
-`breakdown_<run>.json` (TORCHSIM_BREAKDOWN=1) adds Spike, gem5 and TOGSim on top.
+`breakdown_<run>.json` (TORCHSIM_BREAKDOWN=1) adds QEMU, gem5 and TOGSim on top.
 
 Usage:
   python scripts/util_viewer.py togsim_results -o util.html
@@ -1232,7 +1232,7 @@ def main(argv=None):
                          "tog_so is in is always checked")
     ap.add_argument("--breakdown", nargs="*", default=None, metavar="ROOT",
                     help="roots to scan for PyTorchSim breakdown_<run>.json (TORCHSIM_BREAKDOWN=1), "
-                         "which adds Spike, gem5 and TOGSim wall clock")
+                         "which adds QEMU, gem5 and TOGSim wall clock")
     args = ap.parse_args(argv)
 
     runs = collect(args.paths or ["togsim_results"])

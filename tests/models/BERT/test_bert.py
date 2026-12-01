@@ -14,7 +14,7 @@ vocab, in bfloat16 by default (``--dtype float32`` for the old run). The input i
 one pass of ``--seq`` tokens, batch 1, at most 512 positions. ``--part layer``
 runs the first encoder layer alone (tests/one_layer.py); an encoder has no decode.
 
-Judgement is spike's, against the same model's float32 copy on the CPU. Run it with the Triton
+Judgement is QEMU's, against the same model's float32 copy on the CPU. Run it with the Triton
 route on and timing off (rule 13a):
 
     source .envrc

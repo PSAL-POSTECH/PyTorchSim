@@ -9,7 +9,7 @@
     Inductor's choices class      NPUChoices, answered by autotune/
     template heuristics           the mm/bmm configs and the resident mm's, autotune/'s
     codegen heuristics            the configs of a generated pointwise or reduction kernel, autotune/'s
-    PTB's Triton driver           the runner a launch goes to: Spike and TOGSim
+    PTB's Triton driver           the runner a launch goes to: QEMU and TOGSim
     Inductor's benchmarker        what picks one of a kernel's compiled configs
 """
 

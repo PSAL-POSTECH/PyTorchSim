@@ -114,7 +114,7 @@ To download the latest Docker image and set up the environment, use the followin
 docker run -it --ipc=host --name torchsim -w /workspace/PyTorchSim ghcr.io/psal-postech/torchsim-ci:v1.1.0 bash
 ```
 ### Manual Setting (Optional)
-This script builds PyTorchSim-Triton-Backend -- the compiler, its LLVM and Triton, the Coprocessor environment (RISC-V toolchain, pk, Spike, gem5) and the TOGSim it carries (which needs `conan` 1.56 and `cmake` on `PATH`) -- from source for advanced users.
+This script builds PyTorchSim-Triton-Backend -- the compiler, its LLVM and Triton, the Coprocessor environment (RISC-V toolchain, QEMU, gem5) and the TOGSim it carries (which needs `conan` 1.56 and `cmake` on `PATH`) -- from source for advanced users.
 ```bash
 bash scripts/build_from_source.sh
 ```
@@ -124,7 +124,7 @@ The `tests` directory contains several AI workload examples.
 ```bash
 TORCHSIM_TIMING_MODE=1 python tests/ops/gemm/test_matmul.py
 ```
-Timing is off by default (`TORCHSIM_TIMING_MODE=0`): each kernel is compiled and checked on Spike, and gem5 and TOGSim do not run. With `TORCHSIM_TIMING_MODE=1`, the TOGSim log is written to `${TORCHSIM_LOG_PATH}/<YYYYMMDD_HHMMSS>_<hash>.log`. The log file contains detailed core, memory, and interconnect stats.
+Timing is off by default (`TORCHSIM_TIMING_MODE=0`): each kernel is compiled and checked on QEMU, and gem5 and TOGSim do not run. With `TORCHSIM_TIMING_MODE=1`, the TOGSim log is written to `${TORCHSIM_LOG_PATH}/<YYYYMMDD_HHMMSS>_<hash>.log`. The log file contains detailed core, memory, and interconnect stats.
 
 ### Run Your Own Model on PyTorchSim
 You can run your own PyTorch model on PyTorchSim by setting up a custom NPU device.  
@@ -155,7 +155,7 @@ Running log in CLI
 ```bash
 [2026-04-22 11:29:20.139] [INFO] [pytorchsimfrontend.triton_backend.generated_wrapper] Wrapper Codegen Path = /workspace/PyTorchSim/outputs/.torchinductor/ru/cruz5mvhqeci3avet3ebv6outo6rbo7uiv477tj7u2zjlvfp6k5k.py
 [2026-04-22 11:29:20.638] [INFO] [simulator.simulator] [Gem5] Gem5 simulation started
-[2026-04-22 11:29:26.138] [INFO] [simulator.simulator] [Spike] Running Spike simulator
+[2026-04-22 11:29:26.138] [INFO] [simulator.simulator] [QEMU] Running QEMU simulator
 [2026-04-22 11:29:27.609] [INFO] [simulator.simulator] [TOGSim] TOGSim simulation started
 [2026-04-22 11:29:28.217] [INFO] [simulator.simulator] [TOGSim] Simulation log is stored to "/workspace/PyTorchSim/togsim_results/20260422_112927_6fb9d704.log"
 ----------------------------
@@ -166,7 +166,7 @@ Running log in CLI
 Simulation consists of three steps
 
 1. `Gem5` obtains compute latency for TOG.
-2. `Spike` verifies the output code. It can also be used to model data-dependent timings.
+2. `QEMU` verifies the output code. It can also be used to model data-dependent timings.
 3. `TOGSim` simulates an NPU architecture.
 
 The log contains memory & core stats.
@@ -365,7 +365,7 @@ Each is its environment variable, else the key of the same name in the machine f
 
 | Key | Environment variable | Default |
 |---|---|---|
-| `pytorchsim_functional_mode` | `TORCHSIM_FUNCTIONAL_MODE` | `1` (run Spike) |
+| `pytorchsim_functional_mode` | `TORCHSIM_FUNCTIONAL_MODE` | `1` (run QEMU) |
 | `pytorchsim_timing_mode` | `TORCHSIM_TIMING_MODE` | `0` (no TOGSim) |
 | `pytorchsim_functional_verify_per_kernel` | `TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL` | `0` |
 | `codegen_autotune_template_topk` | `TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK` | `4` |
@@ -383,7 +383,7 @@ export TOGSIM_DIR=/workspace/pytorchsim-triton-compiler/third_party/TOGSim # TOG
 export TORCHSIM_TARGET=tpuv6e # the machine: a name under $TOGSIM_DIR/configs, or a path to a .yml (default tpuv6e)
 
 export TORCHSIM_TIMING_MODE=1 # 1 = time each kernel on gem5 and TOGSim (default 0)
-export TORCHSIM_FUNCTIONAL_MODE=0 # 0 = skip Spike for faster runs; outputs are then not computed (default 1)
+export TORCHSIM_FUNCTIONAL_MODE=0 # 0 = skip QEMU for faster runs; outputs are then not computed (default 1)
 export TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL=1 # check each kernel against a CPU golden (default 0)
 export TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK=4 # GEMM tiles offered to the selection (default 4)
 export TORCHSIM_CODEGEN_MAPPING_STRATEGY=autotune # heuristic | autotune | external-then-heuristic | external-then-autotune (default autotune)
@@ -454,7 +454,7 @@ icnt_injection_ports_per_core: 32
 # booksim_config_path: ../configs/booksim2_configs/fly_c16_m16.icnt
 
 # --- Run settings (PyTorchSim; the compiler and TOGSim ignore them) ---
-pytorchsim_functional_mode: 1  # 1 = run Spike validation, 0 = skip for faster runs
+pytorchsim_functional_mode: 1  # 1 = run QEMU validation, 0 = skip for faster runs
 pytorchsim_timing_mode: 1
 codegen_autotune_template_topk: 4
 codegen_mapping_strategy: autotune    # heuristic | autotune | external-then-heuristic | external-then-autotune
@@ -478,7 +478,7 @@ One-line meaning for each group (details in the YAML block above).
 - **Codegen (`codegen_*`)**: how many of this machine's GEMM tiles are offered to the selection, how one is picked, and the external tiles (see [Mapping](#mapping)).
 - **L2 (`l2d_type`, `l2d_config`, optional `l2d_hit_latency`)**: optional data cache between cores and DRAM; `l2d_config` uses AccelSim-style cache geometry strings.
 - **Partitions (`num_partition`, `partition`)**: request queues per partition and `core_i` → queue index mapping for multi-tenant / `launch_model` routing. The shipped machines define one queue.
-- **Run settings (`pytorchsim_*`, `codegen_*`)**: timing, Spike, per-kernel check and how a GEMM's tile is picked; each is its environment variable, else this file's key, else its default (see [Run settings](#run-settings)).
+- **Run settings (`pytorchsim_*`, `codegen_*`)**: timing, QEMU, per-kernel check and how a GEMM's tile is picked; each is its environment variable, else this file's key, else its default (see [Run settings](#run-settings)).
 
 ## Tutorial
 Check out our [ISPASS 2026 tutorial](https://www.youtube.com/playlist?list=PLYIb5dkr4isJ1ERKTKFoWdCKMUOaay2Nn) to learn:

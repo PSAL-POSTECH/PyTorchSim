@@ -1,5 +1,5 @@
 """Two kernel arguments that are interleaved views of one storage (K and V out of tokenwise pages, q/k/v out of
-one qkv) read their own values on Spike. Breaks when an argument's .raw holds zeros between its elements: the
+one qkv) read their own values on QEMU. Breaks when an argument's .raw holds zeros between its elements: the
 wrapper copies overlapping .raw files over each other, and the later one zeroes the earlier one's values."""
 import os
 import sys

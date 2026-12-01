@@ -118,7 +118,7 @@
 # them any more -- extension_complex_to_real (84ad277), written against
 # DeepSeek-V2, covers Llama 4's complex path unchanged and took twenty calls off
 # that list. The gate is 1024 hidden on purpose: --preset scout builds Scout's
-# real 5120 width, compiles all 30 kernels, and dies in spike because tnpu's
+# real 5120 width, compiles all 30 kernels, and dies in qemu because tnpu's
 # wrapper doubles every buffer and the 1.25 GiB expert stack then fails to
 # calloc. That is a wrapper limit, not a model one, and it is written up in the
 # test's docstring.
@@ -283,5 +283,5 @@ tests/system/test_bundle_reuse.py
 tests/system/test_eager.py
 tests/system/test_launch_record.py
 tests/system/test_session_cycles.py
-tests/system/test_spike_placement.py
+tests/system/test_qemu_placement.py
 tests/system/test_tensor_placement.py

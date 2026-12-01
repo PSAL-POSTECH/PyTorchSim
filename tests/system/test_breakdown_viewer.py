@@ -21,7 +21,7 @@ TIMING = {"label": KERNEL, "stages": [{"name": "transform", "seconds": 0.5},
 
 
 def _written_breakdown(root):
-    """The dump path a run with TORCHSIM_BREAKDOWN=1 leaves: one compiled kernel, one Spike launch."""
+    """The dump path a run with TORCHSIM_BREAKDOWN=1 leaves: one compiled kernel, one QEMU launch."""
     workdir = os.path.join(root, KERNEL)
     os.makedirs(workdir)
     with open(os.path.join(workdir, "timing.json"), "w") as f:
@@ -30,7 +30,7 @@ def _written_breakdown(root):
     with mock.patch.dict(os.environ, env), mock.patch.object(wallclock, "REC", wallclock.Record()):
         with wallclock.span(wallclock.TORCHSIM_COMPILE, KERNEL):
             wallclock.ingest_compile(workdir, KERNEL)
-        with wallclock.span(wallclock.SPIKE, KERNEL):
+        with wallclock.span(wallclock.QEMU, KERNEL):
             pass
         wallclock._at_exit()
 
@@ -52,7 +52,7 @@ def test_viewer_reads_the_compile_records():
                                            if f.endswith(".json")])
         assert VIEWER["timing_from_breakdowns"](found) == {KERNEL: TIMING}
         names = [g["name"] for g in VIEWER["breakdown_groups"](found[0])]
-        assert names[:2] == [wallclock.TORCHSIM_COMPILE, wallclock.SPIKE], names
+        assert names[:2] == [wallclock.TORCHSIM_COMPILE, wallclock.QEMU], names
 
 
 def test_a_breakdown_that_cannot_be_written_is_logged():
@@ -60,7 +60,7 @@ def test_a_breakdown_that_cannot_be_written_is_logged():
             mock.patch.dict(os.environ, {"TORCHSIM_BREAKDOWN": "1", "TORCHSIM_DUMP_PATH": root}), \
             mock.patch.object(wallclock, "REC", wallclock.Record()), \
             mock.patch.object(wallclock.logger, "warning") as warned:
-        wallclock.REC.add(wallclock.SPIKE, KERNEL, 0.1)
+        wallclock.REC.add(wallclock.QEMU, KERNEL, 0.1)
         with mock.patch("builtins.open", side_effect=OSError("read-only")):
             wallclock._at_exit()
     assert warned.called and "could not write" in warned.call_args[0][0], warned.call_args

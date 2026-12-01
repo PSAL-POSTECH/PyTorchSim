@@ -1,5 +1,5 @@
 """A kernel timed alone (template_timing._time_tile, a fusion's benchmark) whose TOG reads runtime attributes is
-timed on the records a Spike run on zeros leaves, when none of them reads an input: an attention output's
+timed on the records a QEMU run on zeros leaves, when none of them reads an input: an attention output's
 transpose is finite, not inf; records that read an input are refused by name, and a kernel with none reads none."""
 import math
 import os

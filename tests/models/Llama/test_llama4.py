@@ -42,7 +42,7 @@ vision part is Scout's vision tower, two of its 34 layers. Weights and inputs ar
     python tests/models/Llama/test_llama4.py --part layer --decode 1024
 
 SCOPE, AND IT IS AN OPEN LIMIT. A 2-layer, 4-expert build at this width compiled
-30 kernels and then DIED IN SPIKE at kernel 19:
+30 kernels and then DIED IN QEMU at kernel 19:
 
     Kernel store segfault @ 0x0000000000000000        a0 0000000000000000
                                                       s4 0000000050000000

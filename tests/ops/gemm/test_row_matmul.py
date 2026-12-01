@@ -32,7 +32,7 @@ def test_row_addmm(device, hidden_size=256, output_size=384):
 
 def test_row_matmul_bf16(device, hidden_size=256, output_size=384):
     """The row matmul in bf16: its kernel widens with vfwcvtbf16 (zvfbfmin), which traps as an
-    illegal instruction under a Spike ISA other than the one the kernel was compiled for."""
+    illegal instruction under a QEMU ISA other than the one the kernel was compiled for."""
     def row_matmul(a, b):
         return torch.matmul(a, b)
     torch.manual_seed(0)

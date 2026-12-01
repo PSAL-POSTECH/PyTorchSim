@@ -2,7 +2,7 @@
 # Create a sibling git worktree for parallel work and wire up per-worktree env.
 #
 # Container-dedicated: assumes the ghcr.io/psal-postech/torchsim-test (or torchsim_base)
-# layout. Shared binaries (Spike, gem5 and the riscv toolchain under COPROCESSOR_ENV_ROOT; LLVM,
+# layout. Shared binaries (QEMU, gem5 and the riscv toolchain under COPROCESSOR_ENV_ROOT; LLVM,
 # and TOGSim in the compiler checkout) live where the image puts them and are NOT duplicated.
 #
 # Usage:

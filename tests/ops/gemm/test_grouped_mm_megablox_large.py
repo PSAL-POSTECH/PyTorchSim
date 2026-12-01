@@ -1,5 +1,5 @@
 """KNOWN FAILING (found while writing the megablox candidate test): the megablox grouped_mm on tpuv6e, K = N = 1024
-over 3 groups of 100, 30 and 10 rows, stops in Spike on 'User store segfault' at 0x8069e000, in
+over 3 groups of 100, 30 and 10 rows, stops in QEMU on 'User store segfault' at 0x8069e000, in
 triton_poi_fused_new_zeros_2 (the output's zero fill, not the megablox kernel); K = N = 256 and 512 run. It fails on the
 tree before retiling too. Cause not found."""
 import os

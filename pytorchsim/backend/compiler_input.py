@@ -67,7 +67,7 @@ def make_inputs(torch, seed=0):
 
 def reference(inputs):
     """None per kernel: the test that ran torch.compile checks the graph, so the pipeline stops at
-    stage 6 (spike), before the compiler's stage 7."""
+    stage 6 (qemu), before the compiler's stage 7."""
     return {{}}
 
 

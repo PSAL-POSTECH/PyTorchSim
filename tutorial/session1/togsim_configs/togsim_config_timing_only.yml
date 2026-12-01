@@ -1,4 +1,4 @@
-# Tutorial machine: timing mode only (TOGSim, no Spike)
+# Tutorial machine: timing mode only (TOGSim, no QEMU)
 # Based on $TOGSIM_DIR/configs/tpuv3.yml.
 # One TPU v3 TensorCore. The array unit TPUV3_MXU and the ISA's pytorchsim_tpuv3 name Coprocessor libtpuv3.so.
 num_cores: 1

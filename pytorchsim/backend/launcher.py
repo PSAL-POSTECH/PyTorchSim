@@ -1,5 +1,5 @@
 """The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the ELF and
-kernel.json it is handed become a workdir, and the launch runs on Spike and, in timing mode, TOGSim."""
+kernel.json it is handed become a workdir, and the launch runs on QEMU and, in timing mode, TOGSim."""
 
 import base64
 import hashlib
@@ -36,7 +36,7 @@ def install():
 
 
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
-    """One launch over `grid`: Spike first, so the tensors hold real values even if TOGSim fails, then (timing
+    """One launch over `grid`: QEMU first, so the tensors hold real values even if TOGSim fails, then (timing
     mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open simulator."""
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
@@ -47,11 +47,11 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
         return None
     launch_hooks.notify_launch(launch, args)
     if config.pytorchsim_functional_mode:
-        with wallclock.span(wallclock.SPIKE, launch.kernel_name):
+        with wallclock.span(wallclock.QEMU, launch.kernel_name):
             written = functional.run(workdir, meta, args)
-        logger.info("[Spike] %s wrote %s", launch.kernel_name, written)
+        logger.info("[QEMU] %s wrote %s", launch.kernel_name, written)
     else:
-        logger.warning("[Spike] %s: functional mode is off, so the output tensors keep "
+        logger.warning("[QEMU] %s: functional mode is off, so the output tensors keep "
                        "whatever they held", launch.kernel_name)
 
     if not config.pytorchsim_timing_mode:

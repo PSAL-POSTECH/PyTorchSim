@@ -210,7 +210,7 @@ them were the same stop:
     Fixed in triton_shared 99dc6bc by MOVING that offset to a dim with a real
     stride rather than dividing it.
 
-    THE FIRST ONE was a Spike ``User load segfault @ 0x11005bd0`` in the same
+    THE FIRST ONE was a QEMU ``User load segfault @ 0x11005bd0`` in the same
     kernel.  Bisecting the GRID rather than the data is what
     identified it -- program id 1 alone runs clean, ids 1 and 2 together fault,
     so it is the SECOND invocation that dies, which is a re-entrancy bug and not

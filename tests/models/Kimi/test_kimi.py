@@ -38,7 +38,7 @@ alone (tests/one_layer.py) on `--seq S` or on one `--decode S` step after a KV c
 The vision rungs cut MoonViT to the same `--layers` and feed one 224 px image: a 16x16 grid of
 14 px patches, which the 2x2 patch merger folds into 64 image tokens inside the prompt.
 
-Judgement is spike's, against the same model's float32 copy on the CPU. Run it with the Triton
+Judgement is QEMU's, against the same model's float32 copy on the CPU. Run it with the Triton
 route on and timing off:
 
     source /workspace/kimi-env.sh
@@ -51,7 +51,7 @@ would hide two orders of magnitude of drift on the fp32 path.
 What the moonlight rung crosses, and what therefore needs no separate claim: MLA's
 asymmetric head (q is nope+rope wide, v is not), the kv_lora down-projections,
 the RoPE apply kernel (`cat`/`index`/`neg`/`slice` -- the shape that stops
-DeepSeek-V3 in Spike), the sigmoid gate's topk, and the routed-expert loop.
+DeepSeek-V3 in QEMU), the sigmoid gate's topk, and the routed-expert loop.
 """
 
 import argparse

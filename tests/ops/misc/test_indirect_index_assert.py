@@ -1,5 +1,5 @@
 """A gather index out of range stops the launch with Inductor's own message: assert_indirect_indexing is on, so
-the kernel's tl.device_assert reaches PTB, which stops Spike on it. Breaks when the flag is off (the gather reads
+the kernel's tl.device_assert reaches PTB, which stops QEMU on it. Breaks when the flag is off (the gather reads
 past its table and returns a value) or when PTB cannot lower a tensor tt.assert (the compile fails instead)."""
 import os
 import sys

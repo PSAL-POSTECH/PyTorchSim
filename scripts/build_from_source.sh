@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the compiler and its simulators (RISC-V toolchain, pk, Spike, gem5, TOGSim) at the PyTorchSim-Triton-Backend
+# Build the compiler and its simulators (RISC-V toolchain, QEMU, gem5, TOGSim) at the PyTorchSim-Triton-Backend
 # commit third_party/pytorchsim-triton-backend.json pins; togsim wants conan 1.56 and cmake on PATH. What it prints
 # last (TORCHSIM_COMPILE_DIR, and $PREFIX/env.sh for COPROCESSOR_ENV_ROOT and PYTORCHSIM_PREFIX) is PyTorchSim's environment.
 set -euo pipefail

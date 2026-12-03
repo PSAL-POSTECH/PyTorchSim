@@ -1,4 +1,4 @@
-# Registers the npu device; torch.compile's part waits for openreg._inductor_backend_init.
+# Registers the npu device; torch.compile's part waits for _dynamo_init and openreg._inductor_backend_init.
 import os
 import sys
 
@@ -13,6 +13,7 @@ if sys.platform == "win32":
 
 import torch_openreg._C  # type: ignore[misc]
 import torch_openreg.openreg
+from torch_openreg import _dynamo_init
 
 
 torch.utils.rename_privateuse1_backend("npu")
@@ -21,6 +22,7 @@ torch.utils.generate_methods_for_privateuse1_backend(for_storage=True)
 
 sys.modules["torch.npu"] = torch_openreg.openreg
 sys.path.append(os.environ.get("TORCHSIM_DIR", "/workspace/PyTorchSim"))
+_dynamo_init.register_import_hook()
 
 # LITERALINCLUDE START: OCCL BACKEND REGISTRATION
 if torch.distributed.is_available():

@@ -9,14 +9,10 @@ What compiles and runs a kernel after Inductor is pytorchsim/backend and pytorch
 
 
 def install():
-    """Plug npu into every layer, once."""
+    """Plug npu into every layer, once; no layer is registered yet."""
     global _installed
     if _installed:
         return
-    from . import dispatcher, inductor
-
-    inductor.install()
-    dispatcher.install()
     _installed = True
 
 

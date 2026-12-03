@@ -138,9 +138,6 @@ REGISTER_PRIVATEUSE1_DISPATCH(abs_stub, &wrapper_abs_stub);
 REGISTER_PRIVATEUSE1_DISPATCH(
     quantize_tensor_per_tensor_affine_stub,
     &wrapper_quantize_tensor_per_tensor_affine_stub);
-REGISTER_PRIVATEUSE1_DISPATCH(
-    _fused_sdp_choice_stub,
-    &wrapper__fused_sdp_choice);
 // LITERALINCLUDE END: STUB DEFAULT
 
 // Registration of custom operators
@@ -165,7 +162,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   */
   m.impl("abs.out", &wrapper_abs_out);
   m.impl("quantize_per_tensor", &wrapper_quantize_per_tensor);
-  m.impl("_fused_sdp_choice", &wrapper__fused_sdp_choice);
   m.impl(
       "_scaled_dot_product_fused_attention_overrideable",
       &wrapper__scaled_dot_product_fused_attention_overrideable);

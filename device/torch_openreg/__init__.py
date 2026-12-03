@@ -1,3 +1,5 @@
+# Registers the npu device; torch.compile's part waits for openreg._inductor_backend_init.
+import os
 import sys
 
 import torch
@@ -13,9 +15,12 @@ import torch_openreg._C  # type: ignore[misc]
 import torch_openreg.openreg
 
 
-torch.utils.rename_privateuse1_backend("openreg")
-torch._register_device_module("openreg", torch_openreg.openreg)
+torch.utils.rename_privateuse1_backend("npu")
+torch._register_device_module("npu", torch_openreg.openreg)
 torch.utils.generate_methods_for_privateuse1_backend(for_storage=True)
+
+sys.modules["torch.npu"] = torch_openreg.openreg
+sys.path.append(os.environ.get("TORCHSIM_DIR", "/workspace/PyTorchSim"))
 
 # LITERALINCLUDE START: OCCL BACKEND REGISTRATION
 if torch.distributed.is_available():
@@ -26,7 +31,7 @@ if torch.distributed.is_available():
             return ProcessGroupOCCL(store, rank, size, timeout)
 
         torch.distributed.Backend.register_backend(
-            "occl", _create_occl_backend, devices=["openreg"]
+            "occl", _create_occl_backend, devices=["npu"]
         )
     except Exception as e:
         raise RuntimeError("Failed to register 'occl' process group backend.") from e

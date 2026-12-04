@@ -2,16 +2,22 @@
 time. How an op is computed is the lowering's call, not a rewrite here.
 
     fold_view_chains, fold_identity_expands, fold_duplicate_consts   the folds upstream leaves behind
+    complex_real_pairs                                              complex values as real [..., 2] pairs
 """
 
 import os
 
 import torch
 from torch import fx
+from torch.fx import traceback as fx_traceback
+from torch._guards import detect_fake_mode
 from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
 from torch._inductor.fx_utils import get_mutated_input_nodes
 
-from pytorchsim.frontend import append_pass, count, is_npu, shape
+from pytorchsim import config
+from pytorchsim.frontend import append_pass, count, is_npu, shape, value
+
+logger = config.setup_logger()
 
 aten = torch.ops.aten
 
@@ -26,7 +32,8 @@ class _PostGradPass(CustomGraphPass):
     """The folds over one graph's npu nodes; its uuid hashes this file, so an edit is a new cache key."""
 
     def __call__(self, graph: fx.Graph) -> None:
-        folded = fold_view_chains(graph) + fold_identity_expands(graph) + fold_duplicate_consts(graph)
+        folded = (fold_view_chains(graph) + fold_identity_expands(graph) + fold_duplicate_consts(graph)
+                  + complex_real_pairs(graph))
         if folded:
             graph.eliminate_dead_code()
             if graph.owning_module is not None:
@@ -88,6 +95,156 @@ def fold_duplicate_consts(graph):
         node.replace_all_uses_with(first)
         folded += count("fold_duplicate_consts")
     return folded
+
+
+def complex_real_pairs(graph):
+    """Each group of npu complex values whose ops _REAL_PAIR covers becomes real [..., 2] pairs, and every
+    view_as_real of one reads its pair; a group with anything else in it stays, logged with why. Inductor has
+    no complex of its own, so a group left here reaches an aten call outside the simulator."""
+    fake_mode = detect_fake_mode()
+    changed = 0
+    for group in _complex_groups([n for n in graph.nodes if _is_complex(n) and is_npu(n)]):
+        why = _why_not_real(group)
+        if why is not None:
+            count("complex_real_pairs", "fallback")
+            logger.info("[post_grad] %d complex nodes stay: %s; they run as %s",
+                        len(group), why, _fallback_route(group[0].target))
+            continue
+        _to_real_pairs(graph, fake_mode, group)
+        count("complex_real_pairs", "rewritten")
+        changed += 1
+    return changed
+
+
+def _complex_groups(nodes):
+    """The nodes grouped by the complex values joining them, each group in graph order."""
+    parent = {n: n for n in nodes}
+
+    def root(n):
+        while parent[n] is not n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    for n in nodes:
+        for a in n.all_input_nodes:
+            if a in parent:
+                parent[root(a)] = root(n)
+    groups = {}
+    for n in nodes:
+        groups.setdefault(root(n), []).append(n)
+    return list(groups.values())
+
+
+def _why_not_real(group):
+    """Why the group has no real-pair form, or None: an op _REAL_PAIR has no rule for, or a complex value read
+    by anything but view_as_real and the rules themselves."""
+    for n in group:
+        if n.target not in _REAL_PAIR:
+            return f"{n.op} {n.target}"
+        for user in n.users:
+            if user.target is not aten.view_as_real.default and user.target not in _REAL_PAIR:
+                return f"{user.op} {user.name} reads {n.name}'s complex value"
+    return None
+
+
+def _to_real_pairs(graph, fake_mode, group):
+    """Rewrite one group: every complex value becomes its [..., 2] pair, every view_as_real reads the pair."""
+    tracer, pair = fx.proxy.GraphAppendingTracer(graph), {}
+    for n in group:
+        pair[n] = _REAL_PAIR[n.target](_inserter(graph, tracer, fake_mode, n), n, pair)
+    for n in group:
+        for user in list(n.users):
+            if user.target is aten.view_as_real.default:
+                user.replace_all_uses_with(pair[n])
+
+
+def _inserter(graph, tracer, fake_mode, origin):
+    """call(target, *args): a node just before origin, carrying origin's provenance; its fake value is set
+    here because nothing after this pass sets one."""
+    def unwrap(a):
+        if isinstance(a, (list, tuple)):
+            return type(a)(unwrap(x) for x in a)
+        return value(a) if isinstance(a, fx.Node) else a
+
+    def call(target, *args, **kwargs):
+        with graph.inserting_before(origin), fx_traceback.preserve_node_meta(), \
+                fx_traceback.set_current_meta(origin):
+            node = tracer.create_node("call_function", target, args, kwargs)
+        if fake_mode is not None:
+            with fake_mode:
+                node.meta["val"] = target(*unwrap(args), **unwrap(kwargs))
+        return node
+
+    return call
+
+
+def _pair_of_view(call, n, pair):
+    """view_as_complex(x): its pair is x."""
+    return n.args[0]
+
+
+def _pair_of_unsqueeze(call, n, pair):
+    """unsqueeze(z, dim): the pair unsqueezed before its last axis."""
+    dim = n.args[1]
+    return call(aten.unsqueeze.default, pair[n.args[0]], dim if dim >= 0 else dim - 1)
+
+
+def _pair_of_mul(call, n, pair):
+    """z * w as (zr*wr - zi*wi, zr*wi + zi*wr) when w is complex; z * r scales the pair when r is real."""
+    a, b = n.args[0], n.args[1]
+    cx, other = (a, b) if _is_complex(a) else (b, a)
+    if not (_is_complex(other) or isinstance(other, complex)):
+        if isinstance(other, fx.Node):
+            other = call(aten.unsqueeze.default, other, -1)
+        return call(aten.mul.Tensor, pair[cx], other)
+    ar, ai = call(aten.select.int, pair[cx], -1, 0), call(aten.select.int, pair[cx], -1, 1)
+    if isinstance(other, complex):
+        br, bi = other.real, other.imag
+    else:
+        br, bi = call(aten.select.int, pair[other], -1, 0), call(aten.select.int, pair[other], -1, 1)
+    re = call(aten.sub.Tensor, call(aten.mul.Tensor, ar, br), call(aten.mul.Tensor, ai, bi))
+    im = call(aten.add.Tensor, call(aten.mul.Tensor, ar, bi), call(aten.mul.Tensor, ai, br))
+    return _pair(call, re, im)
+
+
+def _pair_of_polar(call, n, pair):
+    """polar(abs, angle): its pair is (abs*cos(angle), abs*sin(angle))."""
+    r, angle = n.args[:2]
+    return _pair(call, call(aten.mul.Tensor, r, call(aten.cos.default, angle)),
+                 call(aten.mul.Tensor, r, call(aten.sin.default, angle)))
+
+
+_REAL_PAIR = {
+    aten.polar.default: _pair_of_polar,
+    aten.view_as_complex.default: _pair_of_view,
+    aten.unsqueeze.default: _pair_of_unsqueeze,
+    aten.mul.Tensor: _pair_of_mul,
+    aten.mul.Scalar: _pair_of_mul,
+}
+
+
+def _pair(call, re, im):
+    """The [..., 2] real pair of re and im."""
+    return call(aten.cat.default, [call(aten.unsqueeze.default, re, -1),
+                                   call(aten.unsqueeze.default, im, -1)], -1)
+
+
+def _is_complex(node):
+    v = value(node)
+    return v is not None and v.is_complex()
+
+
+def _fallback_route(target):
+    """Where a node left as `target` runs: Inductor's own kernel, or an extern aten call on the CPU, outside
+    the simulator, when Inductor has no lowering for it."""
+    from torch._inductor.lowering import fallbacks, lowerings
+
+    packet = getattr(target, "overloadpacket", None)
+    lowered = target in lowerings or packet in lowerings
+    if lowered and target not in fallbacks and packet not in fallbacks:
+        return "Inductor's own kernel"
+    return "an extern aten call on the CPU (not simulated)"
 
 
 def _is_node(node):

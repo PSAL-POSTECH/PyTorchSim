@@ -3,8 +3,10 @@ time. How an op is computed is the lowering's call, not a rewrite here.
 
     fold_view_chains, fold_identity_expands, fold_duplicate_consts   the folds upstream leaves behind
     complex_real_pairs                                              complex values as real [..., 2] pairs
+    install_scatter_chain                                           no pass: it patches Inductor's reinplace
 """
 
+import dataclasses
 import os
 
 import torch
@@ -47,8 +49,39 @@ pytorchsim_post_grad_pass = _PostGradPass()
 
 
 def install():
-    """Add pytorchsim_post_grad_pass to post_grad_custom_post_pass, after any pass already there."""
+    """Add pytorchsim_post_grad_pass to post_grad_custom_post_pass, after any pass already there, and patch
+    the reinplace rule this pass cannot reach."""
     append_pass("post_grad_custom_post_pass", pytorchsim_post_grad_pass)
+    install_scatter_chain()
+
+
+def install_scatter_chain():
+    """A view scatter onto another scatter's result is written in place on npu. Inductor's reinplace has no
+    hook, so its rule (fx_passes/reinplace.py:241) is read and replaced; upstream's own veto is kept."""
+    from torch._inductor.fx_passes import reinplace
+    from torch._inductor.fx_utils import get_node_storage
+
+    scatter = reinplace._generalized_scatter
+    op = reinplace.inplaceable_ops[scatter]
+    if getattr(op.extra_check, "npu_chain", False):
+        return
+    upstream = op.extra_check
+
+    def check(node):
+        """Upstream's answer, plus a chain of npu scatters, which it leaves functional one copy at a time."""
+        inp, src = node.args[0], node.args[1]
+        if isinstance(inp, fx.Node) and isinstance(src, fx.Node):
+            storage = get_node_storage(inp)
+            # reinplace.py:254, kept ahead of our own answer: a copy that reads what it overwrites
+            if storage is not None and storage == get_node_storage(src):
+                return False
+        base = reinplace._get_view_base(inp)
+        chained = base.target in (scatter, reinplace._inplace_generalized_scatter)
+        return (is_npu(node) and chained) or upstream(node)
+
+    check.npu_chain = True
+    check.upstream = upstream
+    reinplace.inplaceable_ops[scatter] = dataclasses.replace(op, extra_check=check)
 
 
 def fold_view_chains(graph):

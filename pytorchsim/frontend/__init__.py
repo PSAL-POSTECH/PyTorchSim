@@ -2,7 +2,7 @@
 
     dynamo.py    npu's DeviceInterface, registered when torch._dynamo is first imported
     autograd/    the graph passes around AOTAutograd: the pre-grad pass, then the post-grad passes
-    inductor/    npu as an Inductor backend: choices, heuristics and codegen
+    inductor/    npu inside Inductor: the extern calls it refuses, its lowerings and codegen
     dispatcher/  ops with a Triton kernel of their own, registered at the npu dispatch keys
     tiling.py    the block and mm tile sizes this machine takes, which both read
 
@@ -25,8 +25,10 @@ def install():
     if _installed:
         return
     from pytorchsim.frontend import autograd
+    from pytorchsim.frontend.inductor import extern
 
     autograd.install()
+    extern.install()
     _installed = True
 
 

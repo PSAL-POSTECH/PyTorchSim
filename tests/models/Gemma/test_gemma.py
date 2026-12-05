@@ -105,7 +105,7 @@ import torch
 sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"), "tests"))
 from result_check import check_result, f32, f32_reference
 import one_layer
-import fused_attention
+
 
 
 # Each preset is the published config of the checkpoint named over it; only `layers` is cut.
@@ -241,16 +241,15 @@ def _import(module, name):
 def _build_config(preset):
     """The preset's published config, with `layers` as its only cut.
 
-    Gemma 1's MLP reads hidden_act; 2 and 3 read hidden_activation, so both are set.  Attention
-    is fused, as the TPU rows measure it: sdpa for Gemma 1, tests/fused_attention.py's for 2/3,
-    which carries their sliding window and softcap into the kernel.  Gemma 2/3 default
-    cache_implementation to "hybrid", which only matters to generate(), so it is cleared.
+    Gemma 1's MLP reads hidden_act; 2 and 3 read hidden_activation, so both are set.  Attention is
+    sdpa, its sliding window carried in the mask, but for Gemma 2: sdpa drops its logit softcap, so it
+    runs eager.  Gemma 2/3 default cache_implementation to "hybrid", which only matters to generate(),
+    so it is cleared.
     """
     p = _PRESETS[preset]
     cfg_mod, cfg_name, _, _, _ = _FAMILIES[p["family"]]
     Config = _import(cfg_mod, cfg_name)
     family = p["family"]
-    fused_attention.register()
 
     kwargs = dict(
         vocab_size=p["vocab"],
@@ -267,7 +266,7 @@ def _build_config(preset):
         attention_bias=False,
         tie_word_embeddings=p["tie"],
         use_cache=False,
-        attn_implementation=fused_attention.NAME if family in ("gemma2", "gemma3") else "sdpa",
+        attn_implementation="eager" if family == "gemma2" else "sdpa",
     )
 
     if family in ("gemma", "gemma2"):

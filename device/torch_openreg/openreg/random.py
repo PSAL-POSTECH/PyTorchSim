@@ -1,7 +1,6 @@
 import torch
 
 import torch_openreg._C  # type: ignore[misc]
-
 from . import _lazy_init, current_device, device_count
 
 
@@ -11,7 +10,6 @@ __all__ = [
     "manual_seed",
     "manual_seed_all",
     "initial_seed",
-    "_is_in_bad_fork",
 ]
 
 
@@ -46,6 +44,7 @@ def initial_seed() -> int:
     return default_generator.initial_seed()
 
 
+# LITERALINCLUDE START: OPENREG MANUAL SEED
 def manual_seed(seed: int) -> None:
     seed = int(seed)
 
@@ -54,13 +53,12 @@ def manual_seed(seed: int) -> None:
     default_generator.manual_seed(seed)
 
 
+# LITERALINCLUDE END: OPENREG MANUAL SEED
+
+
 def manual_seed_all(seed: int) -> None:
     seed = int(seed)
 
     for idx in range(device_count()):
         default_generator = torch_openreg._C._get_default_generator(idx)
         default_generator.manual_seed(seed)
-
-def _is_in_bad_fork():
-    """Never: the simulator has none of CUDA's fork issues."""
-    return False

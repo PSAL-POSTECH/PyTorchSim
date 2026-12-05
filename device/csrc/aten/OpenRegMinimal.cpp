@@ -4,10 +4,6 @@
 #include <ATen/native/DispatchStub.h>
 
 #include <torch/library.h>
-#include <chrono>
-#include <iomanip>
-#include <sstream>
-#include <ctime>
 
 namespace at::openreg {
 
@@ -77,14 +73,6 @@ at::Tensor wrapper__copy_from_and_resize(
   return at::native::openreg::_copy_from_and_resize(self, dst);
 }
 
-at::Tensor& wrapper_fill__Scalar(at::Tensor& self, const at::Scalar& value) {
-  return at::native::openreg::fill_(self, value);
-}
-
-at::Tensor& wrapper_zero_(at::Tensor& self) {
-  return at::native::openreg::zero_(self);
-}
-
 at::Scalar wrapper__local_scalar_densor(const at::Tensor& self) {
   return at::native::openreg::_local_scalar_dense(self);
 }
@@ -113,27 +101,14 @@ at::Tensor wrapper_view(const at::Tensor& self, c10::SymIntArrayRef size) {
   return at::native::openreg::view(self, size);
 }
 
+bool wrapper_has_compatible_shallow_copy_type(const at::Tensor& self, const at::Tensor& other) {
+  return true;
+}
+
 // LITERALINCLUDE START: FALLBACK WRAPPER
 void wrapper_cpu_fallback(
     const c10::OperatorHandle& op,
     torch::jit::Stack* stack) {
-  const auto& op_name = op.schema().operator_name();
-
-  // Generate timestamp in format [YYYY-MM-DD HH:MM:SS.mmm]
-  auto now = std::chrono::system_clock::now();
-  auto time_t = std::chrono::system_clock::to_time_t(now);
-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-      now.time_since_epoch()) % 1000;
-
-  std::tm tm_buf;
-  localtime_r(&time_t, &tm_buf);
-
-  std::ostringstream oss;
-  oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
-  oss << '.' << std::setfill('0') << std::setw(3) << ms.count();
-
-  std::cerr << "[" << oss.str() << "] [INFO] [device] [Eager Mode] Operator: " << op_name << std::endl;
-
   at::native::openreg::cpu_fallback(op, stack);
 }
 // LITERALINCLUDE END: FALLBACK WRAPPER
@@ -149,9 +124,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_reshape_alias", wrapper__reshape_alias);
   m.impl("_copy_from", wrapper__copy_from);
   m.impl("_copy_from_and_resize", wrapper__copy_from_and_resize);
-  m.impl("fill_.Scalar", wrapper_fill__Scalar);
-  m.impl("zero_", wrapper_zero_);
   m.impl("_local_scalar_dense", wrapper__local_scalar_densor);
+  m.impl(
+      "_has_compatible_shallow_copy_type",
+      wrapper_has_compatible_shallow_copy_type);
   m.impl("set_.source_Tensor", wrapper_set_source_Tensor_);
   m.impl("set_.source_Storage", wrapper_set_source_Storage_);
   m.impl(
@@ -167,5 +143,13 @@ TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
       torch::CppFunction::makeFromBoxedFunction<&wrapper_cpu_fallback>());
 }
 // LITERALINCLUDE END: FALLBACK GLOBAL
+
+// LITERALINCLUDE START: FALLBACK SINGLE
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  m.impl(
+      "sub.Tensor",
+      torch::CppFunction::makeFromBoxedFunction<&wrapper_cpu_fallback>());
+}
+// LITERALINCLUDE END: FALLBACK SINGLE
 
 } // namespace at::openreg

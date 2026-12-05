@@ -1,4 +1,4 @@
-"""A causal prefill without a window (torchsim::attention, q 16 heads, k and v 8, S 4096, D 128) in timing mode is
+"""A causal prefill without a window (SDPA, q 16 heads, k and v 8, S 4096, D 128) in timing mode is
 under 800,000 TOGSim cycles: 753,365 with each query block's earlier KV blocks taken before its diagonal one,
 889,355 with the diagonal first (d91d088's order, meant for a window only)."""
 import logging
@@ -36,7 +36,8 @@ def test_a_causal_prefill_takes_its_earlier_blocks_before_the_diagonal():
     g = torch.Generator().manual_seed(0)
     q, k, v = (torch.randn(1, h, S, D, generator=g).bfloat16().to(dev) for h in (HQ, HKV, HKV))
     with torch.no_grad():
-        torch.compile(lambda q, k, v: torch.ops.torchsim.attention(q, k, v, D ** -0.5, True, 0, 0.0))(q, k, v)
+        torch.compile(lambda q, k, v: torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, is_causal=True, scale=D ** -0.5, enable_gqa=True))(q, k, v)
     cycles = [c for name, c in seen.got.items() if "prefill_kernel" in name]
     assert len(cycles) == 1, seen.got
     assert cycles[0] <= BOUND, f"{cycles[0]} cycles, over {BOUND}"

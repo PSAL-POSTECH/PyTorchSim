@@ -1,11 +1,8 @@
-"""The form two extension modules keep: postgrad/ lists every rewrite in its package docstring in registration
-order, each under a section comment in its family's module; registration.py's install() calls every _register_*
-in file order, each under a section comment, one docstring line per registry. Read with ast, no device."""
+"""The form registration.py keeps: install() calls every _register_* in file order, each under a section
+comment, one docstring line per registry. Read with ast, no device."""
 import ast
-import glob
 import io
 import os
-import re
 import sys
 import tokenize
 
@@ -37,21 +34,6 @@ def _check(name, ok):
     check_result(name, torch.tensor([bool(ok)]), torch.tensor([True]))
 
 
-def test_post_grad_pass_form():
-    from pytorchsim.frontend.inductor import postgrad as pg
-    names = [*pg.REWRITES, "complex_real_pairs"]
-    doc_words = re.findall(r"\w+", pg.__doc__)
-    listed = [w for w in doc_words if w in names]
-    order = list(dict.fromkeys(listed))
-    defs = {}
-    for path in sorted(glob.glob(os.path.join(os.path.dirname(pg.__file__), "*.py"))):
-        tree, comments = _file_tree(path)
-        defs.update({n.name: (n, comments) for n in tree.body if isinstance(n, ast.FunctionDef)})
-    missing_section = [n for n in names if n not in defs or n not in _section_comment(*defs[n])]
-    print("rewrites:", names, "docstring order:", order, "without a section:", missing_section)
-    _check("PostGradPassForm", order == names and not missing_section)
-
-
 def test_registration_form():
     from pytorchsim.frontend.inductor import registration as reg
     tree, comments = _module_tree(reg)
@@ -70,5 +52,4 @@ def test_registration_form():
 
 
 if __name__ == "__main__":
-    test_post_grad_pass_form()
     test_registration_form()

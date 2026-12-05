@@ -20,7 +20,7 @@ RECORD_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "selection
 RECORD_LOG = "selection.jsonl"
 
 
-#: The templates whose configs are timed. A depthwise conv1d is the dispatcher's one kernel, not a tile.
+#: The templates whose configs are timed. A depthwise conv is a kernel of its own (lowerings/), not a tile.
 TIMED_TEMPLATES = ("triton::mm", "triton::bmm", "triton::mm_resident",
                    "triton::convolution2d", "triton::convolution3d")
 

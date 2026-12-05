@@ -1,9 +1,5 @@
 #include "Extra.h"
 
-#include <ATen/Dispatch.h>
-#include <ATen/OpMathType.h>
-#include <ATen/core/grad_mode.h>
-
 namespace at::native::openreg {
 
 at::Tensor quantize_per_tensor(
@@ -23,30 +19,8 @@ int64_t _fused_sdp_choice(
     bool is_causal,
     std::optional<double> scale,
     bool enable_gqa) {
-
-  sdp::sdp_params params{query, key, value, attn_mask, dropout_p, is_causal, enable_gqa};
-
-  // Reject inputs that are fundamentally unsupported (e.g. wrong rank)
-  if (!sdp::check_tensor_shapes(params, /*debug=*/false)) {
-    return static_cast<int64_t>(sdp::SDPBackend::error);
-  }
-
-  // The overrideable op carries a call it can state whole: a mask but no dropout, no gradient (its
-  // npu kernel has no backward), H dividing Hq. Which masks a fused kernel then reads is
-  // pytorchsim/frontend/dispatcher/attention.py's plan alone; what that declines runs SDPA's math.
-  const int64_t Hq = query.size(-3), H = key.size(-3);
-  const bool grad = at::GradMode::is_enabled() &&
-      (query.requires_grad() || key.requires_grad() || value.requires_grad() ||
-       (attn_mask.has_value() && attn_mask->requires_grad()));
-  const bool carried =
-      at::globalContext().userEnabledOverrideableSDP() &&
-      H > 0 && Hq % H == 0 && (Hq == H || enable_gqa) && !grad &&
-      sdp::check_for_dropout(params, /*debug=*/false) &&
-      sdp::check_nested_tensor(params, /*debug=*/false);
-  if (carried) {
-    return static_cast<int64_t>(sdp::SDPBackend::overrideable);
-  }
-  return static_cast<int64_t>(sdp::SDPBackend::math);
+  auto backend = sdp::SDPBackend::overrideable;
+  return static_cast<int64_t>(backend);
 }
 
 void quantize_tensor_per_tensor_affine_stub(
@@ -54,6 +28,54 @@ void quantize_tensor_per_tensor_affine_stub(
     at::Tensor& qtensor,
     double scale,
     int64_t zero_point) {}
+
+std::tuple<
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    c10::SymInt,
+    c10::SymInt,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor>
+_scaled_dot_product_fused_attention_overrideable(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const std::optional<at::Tensor>& attn_bias,
+    double dropout_p,
+    bool is_causal,
+    bool return_debug_mask,
+    std::optional<double> scale) {
+  const int64_t batch_size = query.size(0);
+  const int64_t num_heads = query.size(1);
+  const int64_t head_dim_v = value.size(3);
+  const int64_t max_seqlen_q = query.size(2);
+  const int64_t max_seqlen_kv = key.size(2);
+
+  auto opts = query.options();
+  auto output =
+      at::empty({batch_size, num_heads, max_seqlen_q, head_dim_v}, opts);
+  auto logsumexp =
+      at::empty({batch_size, num_heads, max_seqlen_q}, opts.dtype(at::kFloat));
+  auto debug_attn_mask = at::empty(
+      {batch_size, num_heads, max_seqlen_q, max_seqlen_kv},
+      opts.dtype(at::kFloat));
+  auto philox_seed = at::empty({}, at::dtype(at::kLong));
+  auto philox_offset = at::empty({}, at::dtype(at::kLong));
+
+  return std::make_tuple(
+      output,
+      logsumexp,
+      at::Tensor(),
+      at::Tensor(),
+      max_seqlen_q,
+      max_seqlen_kv,
+      philox_seed,
+      philox_offset,
+      debug_attn_mask);
+}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 _scaled_dot_product_fused_attention_overrideable_backward(
@@ -74,11 +96,11 @@ _scaled_dot_product_fused_attention_overrideable_backward(
     const at::Tensor& philox_seed,
     const at::Tensor& philox_offset,
     std::optional<double> scale) {
-  TORCH_CHECK(
-      false,
-      "_scaled_dot_product_fused_attention_overrideable has no backward on the npu: "
-      "_fused_sdp_choice sends a call with a gradient to math");
-  return {};
+  return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+      at::empty_like(query),
+      at::empty_like(key),
+      at::empty_like(value),
+      at::empty_like(attn_bias));
 }
 
 namespace {
@@ -126,12 +148,15 @@ at::Tensor custom_autograd_fn_aliasing(at::Tensor x) {
  capabilities are fully supported.
 
  Current Limitations:
- - dtype: integral, Float, Double, Half and BFloat16 (no Bool or complex)
- - a non-contiguous iteration runs on a contiguous copy of the input
+ - dtype: Float only
+ - input tensor: must be contiguous layout
 */
 // LITERALINCLUDE START: STUB ABS
 void abs_kernel(at::TensorIteratorBase& iter) {
   TORCH_CHECK(iter.ntensors() == 2, "Abs kernel expects 2 tensors");
+  TORCH_CHECK(
+      iter.common_dtype() == at::ScalarType::Float,
+      "Abs kernel only supports float type");
 
   auto& output_tensor = iter.tensor(0);
   auto& input_tensor = iter.tensor(1);
@@ -140,34 +165,37 @@ void abs_kernel(at::TensorIteratorBase& iter) {
       input_tensor.sizes() == output_tensor.sizes(),
       "Input and output tensor sizes must match.");
 
-  AT_DISPATCH_ALL_TYPES_AND2(
-      at::kHalf, at::kBFloat16, iter.common_dtype(), "abs_kernel", [&]() {
-        auto abs_loop = [](scalar_t* out_ptr, const scalar_t* in_ptr, int64_t n) {
-          for (int64_t i = 0; i < n; ++i) {
-            out_ptr[i] = static_cast<scalar_t>(
-                std::abs(static_cast<at::opmath_type<scalar_t>>(in_ptr[i])));
-          }
-        };
+  auto abs_loop = [](float* out_ptr, const float* in_ptr, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+      out_ptr[i] = std::abs(in_ptr[i]);
+    }
+  };
 
-        if (iter.is_contiguous()) {
-          MemoryGuard guard(input_tensor, output_tensor);
-          abs_loop(
-              static_cast<scalar_t*>(iter.data_ptr(0)),
-              static_cast<const scalar_t*>(iter.data_ptr(1)),
-              iter.numel());
-        } else {
-          auto input = input_tensor.contiguous();
-          auto output = at::empty(input.sizes(), input.options());
-          {
-            MemoryGuard guard(input, output);
-            abs_loop(
-                static_cast<scalar_t*>(output.data_ptr()),
-                static_cast<const scalar_t*>(input.const_data_ptr()),
-                input.numel());
-          }
-          output_tensor.copy_(output);
-        }
-      });
+  MemoryGuard guard(input_tensor, output_tensor);
+
+  if (iter.is_contiguous()) {
+    abs_loop(
+        static_cast<float*>(iter.data_ptr(0)),
+        static_cast<float*>(iter.data_ptr(1)),
+        iter.numel());
+  } else {
+    TORCH_CHECK(
+        input_tensor.is_contiguous(), "Input tensor must be contiguous.")
+
+    auto output = at::empty(
+        input_tensor.sizes(),
+        input_tensor.options().memory_format(
+            input_tensor.suggest_memory_format()));
+
+    MemoryGuard guard(output);
+
+    abs_loop(
+        static_cast<float*>(output.data_ptr()),
+        static_cast<float*>(iter.data_ptr(1)),
+        iter.numel());
+
+    output_tensor.copy_(output);
+  }
 }
 // LITERALINCLUDE END: STUB ABS
 

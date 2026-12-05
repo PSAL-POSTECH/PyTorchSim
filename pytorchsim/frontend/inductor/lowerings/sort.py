@@ -6,21 +6,19 @@ import torch
 import triton
 import triton.language as tl
 from torch.library import wrap_triton
+from torch._inductor.runtime.runtime_utils import next_power_of_2
 
 from pytorchsim import config
-from pytorchsim.frontend.dispatcher.custom_fused_kernel import (
-    CustomFusedKernel, Decline, fits_scratchpad, next_pow2)
+from pytorchsim.frontend.inductor.lowerings import fits_scratchpad
+from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 
 _KEYS = (torch.int32, torch.int64, torch.float32)
 BLOCK_REGS = 64
 
 
-class Sort(CustomFusedKernel):
-    name = "torchsim::sort"
-    takes = (torch.ops.aten.sort.stable, torch.ops.aten.sort.default)
-
-    def kernels(self):
-        return (_sort_kernel, _sort_blocks, _merge_far, _merge_near)
+class Sort(NpuLowering):
+    name = "sort"
+    ops = (torch.ops.aten.sort.stable, torch.ops.aten.sort.default)
 
     def arguments(self, op, x, *args, **kwargs):
         """(x, a non-negative dim, descending) of sort.stable's keywords or sort's positionals."""
@@ -42,15 +40,14 @@ class Sort(CustomFusedKernel):
             return Decline("an empty or 0-d input")
         if dim != x.dim() - 1:
             return Decline(f"dim {dim} is not the last of {x.dim()}")
-        n = next_pow2(x.shape[-1])
+        n = next_power_of_2(x.shape[-1])
         lanes = min(int(config.CONFIG_MACHINE.vector_lanes), n)
         d = min(n // lanes, BLOCK_REGS)
         if not fits_scratchpad(_tiles(lanes, d)):
             return Decline(f"a row of {x.shape[-1]} overruns the scratchpad budget")
         return {"L": lanes, "D": d, "LOG": n.bit_length() - 1, "N": n}
 
-    def launch(self, plan, x: torch.Tensor, dim: int,
-               descending: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    def impl(self, plan, x, dim, descending):
         e = int(x.shape[-1])
         v = torch.empty_like(x)
         i = torch.empty(x.shape, dtype=torch.int64, device=x.device)
@@ -73,15 +70,11 @@ class Sort(CustomFusedKernel):
                 k, j, v, i, e, n, s, lanes, d, log_b, descending, flt, s == plan["LOG"])
         return v, i
 
-    def fallback(self, x, dim, descending):
+    def npu_fallback(self, x, dim, descending):
         return _network(x, dim, descending)
 
 
 SORT = Sort()
-
-
-def install():
-    SORT.install()
 
 
 @triton.jit
@@ -240,7 +233,7 @@ def _network(x, dim, descending):
         return x.clone(), torch.empty(x.shape, dtype=torch.int64, device=x.device)
     t = x.movedim(dim, -1)
     e = int(t.shape[-1])
-    n = next_pow2(e)
+    n = next_power_of_2(e)
     if t.is_floating_point():
         f = t.double() if t.element_size() == 8 else t.float()
         f = torch.where(f == 0, torch.zeros_like(f), f)

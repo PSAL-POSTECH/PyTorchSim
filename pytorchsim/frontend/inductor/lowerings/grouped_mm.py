@@ -2,8 +2,6 @@
 Triton kernel: a program is one group with rows, BM rows at a time, read from a table the TOG reads as runtime
 attributes; a B tile holding all of K is read once per group. No backward: a gradient runs group by group."""
 
-from typing import Optional
-
 import torch
 import triton
 import triton.language as tl
@@ -11,16 +9,13 @@ from torch.library import wrap_triton
 
 from pytorchsim import config
 from pytorchsim.frontend import tiling
-from pytorchsim.frontend.dispatcher.custom_fused_kernel import CustomFusedKernel, Decline, autotuned
+from pytorchsim.frontend.inductor.lowerings import autotuned
+from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 
 
-class GroupedMM(CustomFusedKernel):
-    name = "torchsim::grouped_mm"
-    #: By name: transformers defines grouped_mm_fallback only once imported, after install.
-    takes = (torch.ops.aten._grouped_mm.default, "transformers::grouped_mm_fallback")
-
-    def kernels(self):
-        return (_grouped_mm_kernel,)
+class GroupedMM(NpuLowering):
+    name = "grouped_mm"
+    ops = (torch.ops.aten._grouped_mm.default,)
 
     def arguments(self, op, a, b, offs=None, bias=None, out_dtype=None):
         """aten's call, and transformers' (A, B, offs) as the same call without bias or out_dtype."""
@@ -28,7 +23,7 @@ class GroupedMM(CustomFusedKernel):
 
     def plan(self, a, b, offs, bias, out_dtype):
         """(BM, BN, BK) for 2-D A times 3-D B grouped by offs, in one dtype, with no bias; "TILES" is its ranked
-        (BN, BK) list, which the launch offers as configs (BM stays the lanes: a row block is a lane multiple)."""
+        (BN, BK) list, which impl offers as configs (BM stays the lanes: a row block is a lane multiple)."""
         if a.dim() != 2 or b.dim() != 3 or offs is None:
             return Decline(f"A {a.dim()}-D, B {b.dim()}-D, offs {'given' if offs is not None else 'none'} "
                            "(it takes 2-D x 3-D)")
@@ -42,8 +37,7 @@ class GroupedMM(CustomFusedKernel):
         bm = int(config.CONFIG_MACHINE.vector_lanes)
         return {"BM": bm, "BN": tiles[0][0], "BK": tiles[0][1], "TILES": tiles}
 
-    def launch(self, plan, a: torch.Tensor, b: torch.Tensor, offs: Optional[torch.Tensor],
-               bias: Optional[torch.Tensor], out_dtype: Optional[torch.dtype]) -> torch.Tensor:
+    def impl(self, plan, a, b, offs, bias, out_dtype):
         s, k = a.shape
         g, _, n = b.shape
         programs = min(g, s)
@@ -55,15 +49,11 @@ class GroupedMM(CustomFusedKernel):
             k, N=n, G=g, BM=plan["BM"])
         return c
 
-    def fallback(self, a, b, offs, bias, out_dtype):
+    def npu_fallback(self, a, b, offs, bias, out_dtype):
         return _math(a, b, offs, bias, out_dtype)
 
 
 GROUPED_MM = GroupedMM()
-
-
-def install():
-    GROUPED_MM.install()
 
 
 def _rank_tiles(n, k, esize, rows):

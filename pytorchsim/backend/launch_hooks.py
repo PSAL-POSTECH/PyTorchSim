@@ -1,7 +1,6 @@
 """What can watch a launch: a callback per user-defined Triton kernel, at every launch, with every
 launch's inputs, and at every call Inductor leaves to aten (the generated wrapper's torchsim_extern)."""
 
-_LAUNCH_OBSERVERS = {}
 _USER_KERNEL_NAMES = {}
 _EVERY_LAUNCH = []
 _EVERY_LAUNCH_INPUTS = []
@@ -22,11 +21,6 @@ def user_kernel_of(kernel_name):
 def name_user_kernel(kernel_name, kernel):
     """Record that `kernel_name` is the compile of the user-defined Triton kernel `kernel`."""
     _USER_KERNEL_NAMES[kernel_name] = user_kernel_id(kernel)
-
-
-def observe_launches(kernel, callback):
-    """Call `callback()` at every launch of the user-defined Triton kernel `kernel`."""
-    _LAUNCH_OBSERVERS[user_kernel_id(kernel)] = callback
 
 
 def observe_every_launch(callback):
@@ -66,11 +60,7 @@ def take_call_names(count):
 
 
 def notify_launch(launcher, args):
-    """Call, before `launcher` runs: its user-defined kernel's observer, every launch's, and every
-    launch's with its inputs."""
-    observer = _LAUNCH_OBSERVERS.get(launcher.meta.get("user_kernel"))
-    if observer is not None:
-        observer()
+    """Call, before `launcher` runs, every launch's observer and every launch's with its inputs."""
     for callback in _EVERY_LAUNCH:
         callback(launcher)
     for callback in _EVERY_LAUNCH_INPUTS:

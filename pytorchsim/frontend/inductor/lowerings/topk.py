@@ -5,19 +5,17 @@ import torch
 import triton
 import triton.language as tl
 from torch.library import wrap_triton
+from torch._inductor.runtime.runtime_utils import next_power_of_2
 
 from pytorchsim import config
 from pytorchsim.frontend import tiling
-from pytorchsim.frontend.dispatcher.custom_fused_kernel import (
-    CustomFusedKernel, Decline, autotuned, fits_scratchpad, next_pow2)
+from pytorchsim.frontend.inductor.lowerings import autotuned, fits_scratchpad
+from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 
 
-class TopK(CustomFusedKernel):
-    name = "torchsim::topk"
-    takes = (torch.ops.aten.topk.default,)
-
-    def kernels(self):
-        return (_topk_kernel,)
+class TopK(NpuLowering):
+    name = "topk"
+    ops = (torch.ops.aten.topk.default,)
 
     def arguments(self, op, x, k, dim=-1, largest=True, sorted=True):
         """A non-negative dim; the values are always sorted."""
@@ -33,7 +31,7 @@ class TopK(CustomFusedKernel):
         if dim != x.dim() - 1:
             return Decline(f"dim {dim} is not the last of {x.dim()}")
         E = int(x.shape[-1])
-        ep, kp = next_pow2(E), next_pow2(k)
+        ep, kp = next_power_of_2(E), next_power_of_2(k)
         xblock = int(config.CONFIG_MACHINE.vector_lanes)
         while xblock > 1 and not fits_scratchpad(_tiles(xblock, ep, kp, x.dtype.itemsize)):
             xblock //= 2
@@ -41,8 +39,7 @@ class TopK(CustomFusedKernel):
             return Decline(f"a row of {E} overruns the scratchpad budget")
         return {"XBLOCK": xblock, "EP": ep, "KP": kp}
 
-    def launch(self, plan, x: torch.Tensor, k: int, dim: int,
-               largest: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    def impl(self, plan, x, k, dim, largest):
         E = int(x.shape[-1])
         rows = x.numel() // E
         v = torch.empty(*x.shape[:-1], k, dtype=x.dtype, device=x.device)
@@ -52,25 +49,11 @@ class TopK(CustomFusedKernel):
             x.contiguous(), v, i, rows, E, plan["EP"], k, plan["KP"], LARGEST=largest)
         return v, i
 
-    def fallback(self, x, k, dim, largest):
+    def npu_fallback(self, x, k, dim, largest):
         return _rounds(x, k, dim, largest)
-
-    def setup_context(self, ctx, inputs, output):
-        x, _, dim, _ = inputs
-        ctx.dim, ctx.shape = dim, x.shape
-        ctx.save_for_backward(output[1])
-
-    def backward(self, ctx, grad_values, grad_indices):
-        (indices,) = ctx.saved_tensors
-        grad = grad_values.new_zeros(ctx.shape).scatter(ctx.dim, indices, grad_values)
-        return grad, None, None, None
 
 
 TOPK = TopK()
-
-
-def install():
-    TOPK.install()
 
 
 @triton.jit

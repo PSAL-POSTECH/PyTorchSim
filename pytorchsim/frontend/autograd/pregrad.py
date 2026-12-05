@@ -1,6 +1,6 @@
 """The npu's pre-grad pass (Inductor's pre_grad_custom_pass): an npu SDPA handed repeat_kv's copies of the key
-and value heads takes the shared heads with enable_gqa, before AOT traces the dispatcher's kernel over the copies.
-Attention reaches the npu as an SDPA call (or torchsim::attention); eager matmul attention is not rewritten."""
+and value heads takes the shared heads with enable_gqa, so the attention kernel reads each KV head once.
+Attention reaches the npu as an SDPA call; eager matmul attention is not rewritten."""
 
 import os
 import operator

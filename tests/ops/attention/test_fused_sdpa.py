@@ -36,10 +36,8 @@ math case to a kernel, fails:
   layout     a v viewed and transposed out of a projection is read in place (one launch)
   paged_kvcache  TORCHSIM_KVCACHE_LAYOUT=tokenwise: a decode over tokenwise page views is read in place by
              the paged kernel, without a mask, with the one a HF layer hands it, and the per-head random ones
-  attention  torchsim::attention's sliding window and logit softcap (gemma3's 512 window at S 1024, and
-             at S 2048, where rows have no key of an earlier block in the window, gemma2's softcap) in the
-             prefill and decode kernels, and an MLA prefill through SDPA (k's D
-             192 = 128 + 64, v's 128), each against an explicit float32 reference
+  attention  an MLA prefill through SDPA (k's D 192 = 128 + 64, v's 128) against an explicit float32
+             reference
 
 On a tree without FUSED_SDPA.calls the route checks are skipped and only the values are checked,
 so the value failures a fix removes show on the tree before it.
@@ -249,42 +247,29 @@ def run_counts(name):
     return ok
 
 
-#  name: (route, B, Hq, H, L, S, D, DV, window, softcap); D != DV goes through SDPA, the rest torchsim::attention
+#  name: (route, B, Hq, H, L, S, D, DV)
 ATTENTION_CASES = {
-    "window_prefill": ("_prefill_kernel", 1, 4, 1, 1024, 1024, 256, 256, 512, 0.0),
-    "window_prefill_blocks": ("_prefill_kernel", 1, 2, 1, 2048, 2048, 256, 256, 512, 0.0),
-    "window_prefill_blocks_d64": ("_prefill_kernel", 1, 1, 1, 2048, 2048, 64, 64, 512, 0.0),
-    "window_prefill_whole_blocks": ("_prefill_kernel", 1, 1, 1, 4096, 4096, 64, 64, 3000, 0.0),
-    "window_softcap_prefill": ("_prefill_kernel", 1, 2, 1, 1024, 1024, 64, 64, 384, 2.0),
-    "window_softcap_decode": ("_decode_kernel", 1, 8, 2, 1, 1024, 64, 64, 384, 2.0),
-    "mla_prefill": ("_prefill_kernel", 1, 2, 2, 256, 256, 192, 128, 0, 0.0),
+    "mla_prefill": ("_prefill_kernel", 1, 2, 2, 256, 256, 192, 128),
 }
 
 
-def _banded(q, k, v, window, softcap):
-    """Causal attention in float32 with the L queries the last L of the S keys, a key attended when it is
-    less than `window` behind (0: any), the scores softcapped first."""
+def _causal(q, k, v):
+    """Causal attention in float32 with the L queries the last L of the S keys."""
     L, S, group = q.shape[2], k.shape[2], q.shape[1] // k.shape[1]
     k, v = (t.float().repeat_interleave(group, dim=1) for t in (k, v))
     s = q.float() @ k.transpose(-2, -1) / q.shape[-1] ** 0.5
-    if softcap:
-        s = torch.tanh(s / softcap) * softcap
     behind = torch.arange(L)[:, None] + (S - L) - torch.arange(S)[None, :]
-    s = s.masked_fill((behind < 0) | ((behind >= window) if window else False), float("-inf"))
+    s = s.masked_fill(behind < 0, float("-inf"))
     return torch.softmax(s, dim=-1) @ v
 
 
 def run_attention(name):
     """One ATTENTION_CASES case compiled on the npu: the route it must take and its values."""
-    route, B, Hq, H, L, S, D, DV, window, softcap = ATTENTION_CASES[name]
+    route, B, Hq, H, L, S, D, DV = ATTENTION_CASES[name]
     q, k, _ = _inputs(B, Hq, H, L, S, D)
     v = _inputs(B, Hq, H, L, S, DV, seed=1)[2]
-    ref = _banded(q, k, v, window, softcap)
-    if D != DV:
-        call = lambda q, k, v: _sdpa(q, k, v, True)
-    else:
-        scale = D ** -0.5
-        call = lambda q, k, v: torch.ops.torchsim.attention(q, k, v, scale, True, window, softcap)
+    ref = _causal(q, k, v)
+    call = lambda q, k, v: _sdpa(q, k, v, True)
     _clear()
     torch._dynamo.reset()
     f = torch.compile(call, dynamic=False)
@@ -292,7 +277,7 @@ def run_attention(name):
         out = f(q.to(device), k.to(device), v.to(device)).cpu()
     err = _err(out, ref)
     from pytorchsim.frontend.dispatcher import attention
-    plan = attention.fused_plan(*(t.to("meta") for t in (q, k, v)), L > 1, window=window, softcap=softcap)
+    plan = attention.fused_plan(*(t.to("meta") for t in (q, k, v)), L > 1)
     ok = err < TOL and _route_ok({route: 1})
     print(f"{name}: route={dict(_routed() or {})} want={route} plan={plan} err={err:.3e} "
           f"{'PASS' if ok else 'FAIL'}", flush=True)
@@ -306,9 +291,8 @@ def run_layout(name):
     B, Hq, H, S, D = 1, 2, 2, 256, 64
     q, k, v = _inputs(B, Hq, H, S, S, D)
     flat = v.transpose(1, 2).reshape(B, S, H * D).contiguous()
-    ref = _banded(q, k, v, 0, 0.0)
-    call = lambda q, k, flat: torch.ops.torchsim.attention(
-        q, k, flat.view(B, S, H, D).transpose(1, 2), D ** -0.5, True, 0, 0.0)
+    ref = _causal(q, k, v)
+    call = lambda q, k, flat: _sdpa(q, k, flat.view(B, S, H, D).transpose(1, 2), True)
     launches = []
     launch_hooks.observe_every_launch(lambda launcher: launches.append(getattr(launcher, "kernel_name", "?")))
     _clear()
@@ -331,7 +315,7 @@ def run_shapes(name):
         q, k, v = (torch.empty(B, h, n, d, dtype=torch.bfloat16, device="meta")
                    for h, n, d in ((Hq, L, D), (H, S, D), (H, S, DV)))
         bias = None if mask is None else torch.empty(mask, dtype=torch.bfloat16, device="meta")
-        plan = attention.FUSED_SDPA.plan(q, k, v, bias, 0.0, causal, D ** -0.5, 0, 0.0)
+        plan = attention.FUSED_SDPA.plan(q, k, v, bias, 0.0, causal, D ** -0.5)
         got = "Decline" if isinstance(plan, Decline) else plan["kernel"].__name__
         print(f"  {case}: {got} {plan if got != 'Decline' else f'({plan})'}", flush=True)
         if got != want:

@@ -203,10 +203,12 @@ def spec_json(meta):
 
 def backend_options(spec):
     """The Triton backend's options for a kernel whose spec JSON is `spec`: the spec, whether the compile builds the
-    TOG (timing mode), and the machine TORCHSIM_TARGET names, which the compile otherwise takes from its environment."""
+    TOG (timing mode), the machine TORCHSIM_TARGET names, and the codegen the functional device needs (host; empty:
+    the machine's own)."""
     from pytorchsim import config
     return {"pytorchsim_spec": spec, "pytorchsim_tog": bool(config.pytorchsim_timing_mode),
-            "pytorchsim_target": compiler_bridge.target().file}
+            "pytorchsim_target": compiler_bridge.target().file,
+            "pytorchsim_codegen": "host" if config.pytorchsim_functional_device == "host" else ""}
 
 
 _UNSIGNED = {"uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64"}

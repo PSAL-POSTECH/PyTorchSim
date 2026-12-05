@@ -49,10 +49,10 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     if config.pytorchsim_functional_mode:
         with wallclock.span(wallclock.QEMU, launch.kernel_name):
             written = functional.run(workdir, meta, args)
-        logger.info("[QEMU] %s wrote %s", launch.kernel_name, written)
+        logger.info("[%s] %s wrote %s", functional.tag(), launch.kernel_name, written)
     else:
-        logger.warning("[QEMU] %s: functional mode is off, so the output tensors keep "
-                       "whatever they held", launch.kernel_name)
+        logger.warning("[%s] %s: functional mode is off, so the output tensors keep "
+                       "whatever they held", functional.tag(), launch.kernel_name)
 
     if not config.pytorchsim_timing_mode:
         logger.warning("[timing] %s: timing mode is off, so no cycles are reported", launch.kernel_name)
@@ -105,7 +105,7 @@ def _get_workdir(binary, kernel_object, manifest, artifacts):
     workdir = os.path.join(config.get_dump_path(), f"triton_{key}")
     os.makedirs(workdir, exist_ok=True)
     arts = manifest["artifacts"]
-    files = {arts["elf"]: bytes(binary), "kernel.json": kernel_object.encode()}
+    files = {arts[executable_kind()]: bytes(binary), "kernel.json": kernel_object.encode()}
     for item in json.loads(artifacts).values() if artifacts else ():
         files[item["name"]] = base64.b64decode(item["data"])
     with FileLock(os.path.join(workdir, ".launch.lock"), timeout=LOCK_TIMEOUT):
@@ -118,6 +118,11 @@ def _get_workdir(binary, kernel_object, manifest, artifacts):
                 os.chmod(path + ".tmp", 0o755)
                 os.replace(path + ".tmp", path)
     return workdir
+
+
+def executable_kind():
+    """The artifact the compiled binary is: the host binary on the host device, the ELF otherwise."""
+    return "host_binary" if config.pytorchsim_functional_device == "host" else "elf"
 
 
 def _get_meta(manifest, grid, args):

@@ -126,6 +126,7 @@ Read in `pytorchsim/config.py`:
 | `TORCHSIM_TARGET` | `tpuv6e` | the machine: a name under `$TOGSIM_DIR/configs` or a path to a YAML; the compiler compiles for it and TOGSim times on it |
 | `TORCHSIM_TIMING_MODE` | `0` | `1` times each kernel on gem5 + TOGSim |
 | `TORCHSIM_FUNCTIONAL_MODE` | `1` | `0` skips QEMU (outputs are not computed) |
+| `TORCHSIM_FUNCTIONAL_DEVICE` | `qemu` | `host` runs the kernel's host binary instead of QEMU (builds with the Triton option `pytorchsim_codegen=host`; a failure is an error; functional only, an error with `TORCHSIM_TIMING_MODE=1`) |
 | `TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL` | `0` | `1` checks each kernel against a CPU golden (needs functional mode) |
 | `TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK` | `4` | GEMM tiles offered to the selection |
 | `TORCHSIM_CODEGEN_MAPPING_STRATEGY` | `autotune` | `heuristic`, `autotune`, `external-then-heuristic` or `external-then-autotune` |

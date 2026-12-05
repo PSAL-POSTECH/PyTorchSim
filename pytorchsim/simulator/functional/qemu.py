@@ -9,14 +9,23 @@ def launch(obj_dir, manifest, runtime, raw_paths, log, scalar_values=None, grid=
     """Run the whole launch grid with the compiler's launcher, under the options the object was
     compiled for, leaving each written argument in its .raw."""
     ko = compiler_bridge.compiler_contract("kernel_object")
+    elf = artifact(obj_dir, manifest, "elf", launcher().QemuError)
     try:
-        elf = ko.artifact(obj_dir, "elf", manifest=manifest)
         run = compiler_bridge.run_options(obj_dir, manifest, ko.QEMU_OPTIONS)
-    except (ko.ObjectError, compiler_bridge.NoTarget) as e:
+    except compiler_bridge.NoTarget as e:
         raise launcher().QemuError(str(e)) from None
     tools = compiler_bridge.toolchain()
     return launcher().launch(elf, manifest, runtime, raw_paths, run, qemu=tools.QEMU, log=log,
                              want_jobs=config.CONFIG_QEMU_JOBS, scalar_values=scalar_values, grid=grid)
+
+
+def artifact(obj_dir, manifest, kind, error):
+    """The path of the manifest's `kind` artifact; a kernel object without it raises `error`."""
+    ko = compiler_bridge.compiler_contract("kernel_object")
+    try:
+        return ko.artifact(obj_dir, kind, manifest=manifest)
+    except ko.ObjectError as e:
+        raise error(str(e)) from None
 
 
 def launcher():

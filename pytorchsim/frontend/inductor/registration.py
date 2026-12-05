@@ -241,8 +241,10 @@ class NPUChoices(LookupTableChoices):
     recorded picks, generated kernels' reductions); every other device keeps Inductor's."""
 
     def uuid(self):
-        """This class's part of Inductor's cache key: the machine and the picks it hands out."""
-        return f"pytorchsim-npu-choices-5-{template_record.graph_digest()}"
+        """This class's part of Inductor's cache key: the picks it hands out and the functional device, so a QEMU-built
+        graph is never reused by a host run."""
+        from pytorchsim import config
+        return f"pytorchsim-npu-choices-6-{config.pytorchsim_functional_device}-{template_record.graph_digest()}"
 
     def _finalize_template_configs(self, template_choices, kernel_inputs, templates, op_name,
                                    kwarg_overrides=None):

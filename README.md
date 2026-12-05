@@ -366,6 +366,7 @@ Each is its environment variable, else the key of the same name in the machine f
 | Key | Environment variable | Default |
 |---|---|---|
 | `pytorchsim_functional_mode` | `TORCHSIM_FUNCTIONAL_MODE` | `1` (run QEMU) |
+| `pytorchsim_functional_device` | `TORCHSIM_FUNCTIONAL_DEVICE` | `qemu` (`host` runs the kernel's native host binary, built with the Triton option `pytorchsim_codegen=host`; no fallback; functional only, an error with `pytorchsim_timing_mode` on) |
 | `pytorchsim_timing_mode` | `TORCHSIM_TIMING_MODE` | `0` (no TOGSim) |
 | `pytorchsim_functional_verify_per_kernel` | `TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL` | `0` |
 | `codegen_autotune_template_topk` | `TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK` | `4` |

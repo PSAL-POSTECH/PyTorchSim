@@ -50,12 +50,15 @@ def get_dump_path():
 
 RUN_SETTINGS = {
     "pytorchsim_functional_mode": ("TORCHSIM_FUNCTIONAL_MODE", 1, int),
+    "pytorchsim_functional_device": ("TORCHSIM_FUNCTIONAL_DEVICE", "qemu", str),
     "pytorchsim_timing_mode": ("TORCHSIM_TIMING_MODE", 0, int),
     "pytorchsim_functional_verify_per_kernel": ("TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL", 0, int),
     "codegen_autotune_template_topk": ("TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK", 4, int),
     "codegen_mapping_strategy": ("TORCHSIM_CODEGEN_MAPPING_STRATEGY", "autotune", str),
     "codegen_external_mapping_file": ("TORCHSIM_CODEGEN_EXTERNAL_MAPPING_FILE", "", str),
 }
+
+FUNCTIONAL_DEVICES = ("qemu", "host")
 
 MAPPING_STRATEGIES = ("heuristic", "autotune", "external-then-heuristic", "external-then-autotune")
 
@@ -95,6 +98,14 @@ def _run_setting(name):
     return default
 
 
+def _functional_device():
+    got = _run_setting("pytorchsim_functional_device")
+    if got not in FUNCTIONAL_DEVICES:
+        raise ValueError(f"pytorchsim_functional_device {got!r} ({run_setting_source('pytorchsim_functional_device')}) "
+                         f"is none of {', '.join(FUNCTIONAL_DEVICES)}")
+    return got
+
+
 def _mapping_strategy():
     got = _run_setting("codegen_mapping_strategy")
     if got not in MAPPING_STRATEGIES:
@@ -132,6 +143,8 @@ def __getattr__(name):
 
     if name == "pytorchsim_functional_verify_per_kernel":
         return bool(_run_setting(name)) and bool(_run_setting("pytorchsim_functional_mode"))
+    if name == "pytorchsim_functional_device":
+        return _functional_device()
     if name == "codegen_mapping_strategy":
         return _mapping_strategy()
     if name == "codegen_external_mapping_file":

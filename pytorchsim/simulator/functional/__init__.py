@@ -1,5 +1,5 @@
-"""The functional path: a launch's tensors -> runtime/*.raw -> QEMU (qemu.py) -> its tensors.
-run writes the inputs, runs QEMU and reads the outputs back; a launch whose shapes differ from the
+"""The functional path: a launch's tensors -> runtime/*.raw -> QEMU (qemu.py) or the host (host.py), by
+pytorchsim_functional_device -> its tensors. run writes the inputs, runs QEMU and reads the outputs back; a launch whose shapes differ from the
 compiled ones is refused; replay returns a saved run's outputs, opt-in (TORCHSIM_TRITON_REPLAY=1)."""
 
 import os
@@ -7,12 +7,17 @@ import os
 from pytorchsim import config, contract
 from pytorchsim.backend import compiler_bridge
 from pytorchsim.contract import storage_span
-from pytorchsim.simulator.functional import qemu
+from pytorchsim.simulator.functional import host, qemu
 from pytorchsim.simulator.placement import ShapeMismatch, tensor_args, write_tensor_addrs  # noqa: F401
 
 logger = config.setup_logger()
 
 REPLAY_DIR = ".triton_replay"
+
+
+def device():
+    """The launcher module of the functional device the run asks for: qemu or host. No fallback between them."""
+    return {"qemu": qemu, "host": host}[config.pytorchsim_functional_device]
 
 
 def run(workdir, meta, args):
@@ -24,7 +29,7 @@ def run(workdir, meta, args):
     if os.environ.get("TORCHSIM_TRITON_REPLAY", "0") == "1":
         key = _replay_key(workdir, meta, runtime)
         if key and _replay(workdir, meta, runtime, key):
-            logger.info("[QEMU] %s replayed %s (same ELF, same inputs)",
+            logger.info("[%s] %s replayed %s (same ELF, same inputs)", tag(),
                         meta["kernel_name"], key)
             return read_outputs(workdir, meta, args)
 
@@ -35,15 +40,24 @@ def run(workdir, meta, args):
     raw_paths = {a["name"]: os.path.join(runtime, f"{a['name']}.raw")
                  for a in manifest["args"]}
     values = dict(zip(meta.get("call_params", ()), args))
+    launcher = device()
+    if launcher is host and config.pytorchsim_timing_mode:
+        raise RuntimeError("TORCHSIM_FUNCTIONAL_DEVICE=host is functional only: run it with pytorchsim_timing_mode off "
+                           "(TORCHSIM_TIMING_MODE=0), as the host build produces no TOG for TOGSim.")
     try:
-        qemu.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
-                     grid=meta.get("launch_grid"))
-    except qemu.launcher().QemuError as e:
-        raise RuntimeError(f"[QEMU] {meta['kernel_name']} failed:\n{e}") from None
+        launcher.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
+                        grid=meta.get("launch_grid"))
+    except launcher.launcher().LaunchError as e:
+        raise RuntimeError(f"[{tag()}] {meta['kernel_name']} failed:\n{e}") from None
 
     if key:
         _save_replay(workdir, meta, runtime, key)
     return read_outputs(workdir, meta, args)
+
+
+def tag():
+    """The log tag of the functional device: QEMU or host."""
+    return "host" if config.pytorchsim_functional_device == "host" else "QEMU"
 
 
 def write_inputs(workdir, meta, args):
@@ -90,7 +104,7 @@ def read_outputs(workdir, meta, args):
         if flat.size != m["numel"]:
             raise RuntimeError(
                 f"{path} holds {flat.size} element(s), expected {m['numel']} "
-                f"-- QEMU did not write the whole tensor")
+                f"-- the functional device did not write the whole tensor")
         stored = torch.from_numpy(flat)
         if stored.dtype != t.dtype:
             stored = stored.view(t.dtype)

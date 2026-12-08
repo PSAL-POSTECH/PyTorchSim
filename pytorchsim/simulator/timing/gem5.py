@@ -22,14 +22,13 @@ def run_cycle_binary(workdir, meta):
         return None
     try:
         with wallclock.span(wallclock.GEM5_RUN, kernel_name):
-            return _simulate(
-                elf, workdir, contract.kernel_object(workdir), silent_mode=True)
+            return _simulate(elf, workdir, contract.kernel_object(workdir))
     except Exception as e:
         logger.warning("[Gem5] sampling failed: %s", e)
         return None
 
 
-def _simulate(target_binary, obj_dir, manifest, silent_mode=False):
+def _simulate(target_binary, obj_dir, manifest):
     """gem5 over one tile of the kernel object in `obj_dir`, under what it was compiled for."""
     dir_path = os.path.join(os.path.dirname(target_binary), "m5out")
     machine = compiler_bridge.compiled_for(manifest)
@@ -40,10 +39,6 @@ def _simulate(target_binary, obj_dir, manifest, silent_mode=False):
                 "--machine-config", run["machine_config"],
                 "--vlane", str(machine.vector_lanes), "--vlen", str(machine.vlen_bits)]
 
-    if not silent_mode:
-        logger.debug(f"[Gem5] cmd> {' '.join(gem5_cmd)}")
-        logger.info("[Gem5] Gem5 simulation started")
-
     proc = subprocess.run(gem5_cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(_gem5_failure(proc, os.path.join(dir_path, "sto.log")))
@@ -51,7 +46,6 @@ def _simulate(target_binary, obj_dir, manifest, silent_mode=False):
     return dir_path
 
 
-#: What gem5 says when it dies, as opposed to the libc backtrace that follows it.
 _GEM5_SIGNAL = re.compile(
     r"^(?:.*\b(?:panic|fatal):.*|.*Assertion.*|Program aborted at tick.*)$", re.M)
 
@@ -103,16 +97,9 @@ def unit_rows(dumps):
     return rows
 
 
-def dump_cycle_table_tsv(table, path, origins=None):
-    """cycle<TAB>overlapping per line, in row order, for TOGSim's loader.
-
-    origins is appended as a trailing comment line, which the loader stops at.
-    """
+def dump_cycle_table_tsv(table, path):
+    """cycle<TAB>overlapping per line, in row order, for TOGSim's loader."""
     with open(path, "w") as fh:
         for cycle, overlapping in table:
             fh.write("%d\t%d\n" % (int(cycle), int(overlapping)))
-        if origins:
-            fh.write("# origins: %s\n" % ", ".join(sorted(str(o) for o in origins)))
     return path
-
-

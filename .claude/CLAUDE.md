@@ -15,10 +15,31 @@ kernel to a RISC-V ELF and a tile-operation graph (TOG). A launch then runs on S
 The PyTorch side is being rebuilt stage by stage on torch 2.15 (PR #544). Built: the device and its
 DeviceInterface, the pre-grad pass, the preserved ops and npu's own decompositions, the post-grad passes (npu's
 `device_custom_pass`), the extern refusal, the ops npu lowers itself, the config each of its mm and conv templates is
-offered, and the scheduling registration (upstream's Triton kernels and Python wrapper). Not built yet:
-code generation of npu's own kernels, so a compile on npu stops at Triton compile and launch and the tests that need
-generated kernels do not run. main (`origin/pytorchsim-triton-backend`) is the reference each later stage ports from;
+offered, and the scheduling and generated kernel (`NpuScheduling`, `NpuKernel`; upstream's Python wrapper). Not
+built yet: the launcher, so a compile on npu stops after Triton has compiled the kernel and the tests that launch
+one do not run. main (`origin/pytorchsim-triton-backend`) is the reference each later stage ports from;
 nothing of it is kept in this tree until its stage writes it.
+
+## Generated kernels: a program is a core's work
+
+`NpuScheduling.create_kernel_choices` plans each kernel Inductor generates, as one fixed config (no autotune):
+
+- **Split.** The grid is `(programs, 1, 1)`, programs at most the machine's cores (the device's
+  `multi_processor_count` in Inductor's `DeviceProperties`, the machine file's `num_cores`). Pointwise axes are
+  split outermost first: an axis takes `min(len, cores left)` programs in pieces of `cdiv(len, programs)`.
+  Reduction axes and axes of unknown length are not split.
+- **Blocks.** Every axis keeps one block, as PTB places it: the lanes on the outermost axis of length (or piece)
+  above one, the axes outside it 1. A lane holds `spad_budget` over the bytes an element of each of the kernel's
+  buffers takes. The axes inside the lane axis fill one lane innermost-out: the next power of two over the axis
+  while it holds them, else the largest power of two left, and the axis loops inside the program. The lane axis
+  takes what is left of a lane times `vector_lanes`; every block is within Triton's `TRITON_MAX_TENSOR_NUMEL`.
+  A reduction is persistent when its axes fit whole.
+- **Kernel.** `NpuKernel` decodes `tl.program_id(0)` into each split axis' offset in the kernel's header; an
+  address is a sum of axis indices times strides, no `//` or `%`. A block over its piece is masked.
+
+Process-wide Inductor settings behind it: `triton.prefer_nd_tiling`, `max_tiles = 3`, `tile_reductions` (set in
+`inductor/scheduling.py`), mix-order, cooperative and nested reductions off. npu has no foreach kernel (`BackendFeature.FOREACH`
+is dropped): its programs are every tensor's blocks side by side. `is_big_gpu` is patched to answer True on npu.
 
 ## Every op runs on the NPU
 
@@ -34,7 +55,7 @@ reach the CPU to make a test pass; if one cannot be removed, say so and name it.
 | Path | Purpose |
 |---|---|
 | `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend |
-| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass`, `GraphPasses` and `GraphModulePasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor, and `is_big_gpu` patched to answer True on npu), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it, run as npu's `device_custom_pass`: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`scheduling.py`, the `register_backend_for_device` call; `extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: attention headwise and tokenwise, sort, topk, grouped_mm, depthwise conv; `templates/`, the one config each of the mm and conv templates is offered: `mm.py`, `conv.py`; `gemm_tiles.py`, the mm tiles this machine takes) |
+| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass`, `GraphPasses` and `GraphModulePasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it, run as npu's `device_custom_pass`: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`scheduling.py`, the `register_backend_for_device` call and `NpuScheduling`; `kernel.py`, `NpuKernel`; `extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: attention headwise and tokenwise, sort, topk, grouped_mm, depthwise conv; `templates/`, the one config each of the mm and conv templates is offered: `mm.py`, `conv.py`; `gemm_tiles.py`, the mm tiles this machine takes) |
 | `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler's contract modules, the target machine), `launcher.py` (the runner PTB's Triton driver launches through) |
 | `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
 | `pytorchsim/contract.py`, `config.py` | What the stages share (the kernel workdir and its launch directories); the settings reader |

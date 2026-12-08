@@ -3,6 +3,7 @@ decomposition, or none (remove_decompositions() would drop it for every device).
 
     preserved.py         the ops npu preserves through AOTAutograd
     histc.py             histc as aten ops
+    zero_size_matmul.py  mm, bmm, addmm and baddbmm with a zero-size axis as zeros
 """
 
 import functools
@@ -11,9 +12,9 @@ import torch
 from torch._inductor.decomposition import decompositions, fast_random_decomps
 from torch.utils._pytree import tree_leaves
 
-from pytorchsim.frontend.decomposition import histc, preserved
+from pytorchsim.frontend.decomposition import histc, preserved, zero_size_matmul
 
-NPU_DECOMPOSITIONS = dict(histc.DECOMPOSITIONS)
+NPU_DECOMPOSITIONS = {**histc.DECOMPOSITIONS, **zero_size_matmul.DECOMPOSITIONS}
 
 
 def install():

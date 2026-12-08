@@ -6,7 +6,8 @@ from .amp import get_amp_supported_dtype
 
 
 _initialized = False
-_SESSION = ("get_tog_simulator", "set_tog_simulator", "synchronize")
+_SESSION = ("get_tog_simulator", "set_tog_simulator", "synchronize", "launch_kernel", "TOGSimulator",
+            "get_launch_context", "launch_context", "launch_model")
 _is_in_bad_fork = getattr(torch_openreg._C, "_isInBadFork", lambda: False)
 
 

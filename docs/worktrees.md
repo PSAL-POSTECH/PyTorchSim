@@ -91,7 +91,8 @@ scripts/clear_codegen_cache.sh
 ```
 
 between iterations. It wipes `outputs/.torchinductor` (Inductor's compile
-cache, set via `TORCHINDUCTOR_CACHE_DIR` inside `config.get_dump_path()`) and
+cache, where `pytorchsim/config.py` points `TORCHINDUCTOR_CACHE_DIR` at import
+unless it was set) and
 the per-kernel dirs (`outputs/triton_<hash>/`). `togsim_results/` (run logs) is left
 alone.
 

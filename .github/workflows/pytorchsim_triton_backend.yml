@@ -6,11 +6,9 @@ name: Triton codegen route (PyTorchSim-Triton-Backend)
 # Separate from the main CI on purpose: it runs when the compiler pin moves. Its sweep runs every
 # test and reports them all; only a test on the allowlist (scripts/ci/triton_route_passing.txt)
 # that fails fails the job. A pull request into the branch from this repository gets the base and
-# route jobs on the same paths, not the bundle (four hours on the shared runners): a fork's code
-# never runs on the self-hosted runners.
+# route jobs on the same paths: a fork's code never runs on the self-hosted runners.
 #
-# The base job makes sure of the base image; the route job (smoke + sweep) and the bundle job
-# (the validation kernels for the compiler) then run beside each other in it. The base image is
+# The base job makes sure of the base image; the route job (smoke + sweep) then runs in it. The base image is
 # the compiler's published image at the pin plus the test stack (docker/Dockerfile.base); the
 # compiler's package grants this repository read access, so the workflow's own token pulls it. The
 # commit under test is not baked into an image: the checkout is mounted read-only and its device
@@ -32,15 +30,11 @@ on:
       - 'scripts/ci/third_party_base_pin.sh'
       - 'scripts/ci/ghcr_manifest_code.sh'
       - 'scripts/ci/triton_route_*'
-      - 'scripts/ci/bundle.py'
-      - 'scripts/ci/ptb_bundle_pr.sh'
-      - 'scripts/ci/previous_bundle.sh'
-      - 'scripts/selection_merge.py'
       - '.github/workflows/pytorchsim_triton_backend.yml'
   pull_request:
     branches: [ "pytorchsim-triton-backend" ]
     paths: *route_paths
-  # 03:00 KST. The grid alone: the sweep and the bundle do not run on a schedule.
+  # 03:00 KST. The grid alone: the sweep does not run on a schedule.
   schedule:
     - cron: '0 18 * * *'
   workflow_dispatch:
@@ -58,14 +52,6 @@ on:
         description: "Tests the sweep runs at once (empty: the sweep's default, 8 on a 16-CPU runner)"
         required: false
         default: ''
-      bundle_suites:
-        description: "Suites the bundle job builds, space separated (empty: all); one suite fits the runner's wall time"
-        required: false
-        default: ''
-      bundle_where:
-        description: "COL=VALUE conditions the bundle job keeps workloads by, as the compiler's --where (empty: all)"
-        required: false
-        default: ''
 
 concurrency:
   group: triton-route-${{ github.ref }}
@@ -77,8 +63,7 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 
 jobs:
-  # The base image the route and the bundle both run in, built and pushed when the pin has none; they
-  # run beside each other after it.
+  # The base image the route runs in, built and pushed when the pin has none.
   base:
     name: Base image
     # The aarch64 runners: the sweep takes half the time it takes on the x86_64 ones, and the pull a
@@ -249,108 +234,6 @@ jobs:
           name: triton-route-coverage
           path: sweep/
           if-no-files-found: warn
-
-  # The kernels PyTorchSim builds for the compiler's validation workloads, at the configs the
-  # selection record holds (scripts/ci/bundle.py), proposed to the compiler as a pull request
-  # when they changed. Beside the route job, in the base image the base job made sure of.
-  bundle:
-    name: Validation kernel bundle
-    needs: base
-    if: github.event_name != 'pull_request' && github.event_name != 'schedule'
-    runs-on: [self-hosted, slurm, big, aarch64]
-    timeout-minutes: 360
-    permissions:
-      contents: read
-      packages: read
-      actions: read
-    env:
-      BASE_IMAGE: ${{ needs.base.outputs.image }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SOURCE_SHA }}
-          persist-credentials: false
-      - name: Registry login
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/docker"
-          { echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"; echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/docker/auth.json"; } >> "$GITHUB_ENV"
-          export DOCKER_CONFIG="$RUNNER_TEMP/docker" REGISTRY_AUTH_FILE="$RUNNER_TEMP/docker/auth.json"
-          printf %s "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Pull the base image
-        run: docker pull "$BASE_IMAGE"
-      # The last bundle on the branch, its record and its kernels: a config the record holds is taken without
-      # timing it, and a workload whose key it holds is copied without building it.
-      - name: Previous bundle
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: rm -rf picks prev && bash scripts/ci/previous_bundle.sh picks prev
-      # The GEMMs and the layer (its projections are mm templates) in timing mode, their configs picked by
-      # TOGSim cycles where the record has none, beside the other suites without it: three runs, since a
-      # process keeps the timing mode it started in. The GEMMs build in four processes, largest first. The
-      # layer, only its rows under the compiler's CI cap, builds in four processes (87 min measured, against ~3.8 h in one: its prefill at S 4096 alone is ~85 min).
-      # The layer and qwen3_8b run functional too: a kernel reading runtime attributes (the grouped GEMM's
-      # tables, RoPE's, a gather's) is timed only on the records its Spike run leaves.
-      # The record, with this run's picks folded in, and the workloads' keys are uploaded beside the bundle
-      # (bundle/record, bundle/keys) for the next run; PTS_INPUTS are the git ids the keys hash.
-      # A dispatch may name the suites (bundle_suites): each group then builds only the named ones, or is skipped;
-      # bundle_where keeps only the workloads the compiler's --where would.
-      - name: Build the bundle
-        env:
-          BUNDLE_SUITES: ${{ inputs.bundle_suites }}
-          BUNDLE_WHERE: ${{ inputs.bundle_where }}
-        run: |
-          mkdir -p bundle && chmod 777 bundle
-          PTS_INPUTS="$(git rev-parse HEAD:pytorchsim HEAD:device HEAD:scripts/ci/bundle.py | tr '\n' ' ')"
-          docker run --rm -e PTS_COMMIT="$SOURCE_SHA" -e PTS_INPUTS="$PTS_INPUTS" -e BASE_IMAGE -e BUNDLE_SUITES -e BUNDLE_WHERE \
-            -e TORCHSIM_FUNCTIONAL_MODE=0 \
-            -v "$PWD:/src:ro" -v "$PWD/picks:/picks:ro" -v "$PWD/prev:/prev:ro" -v "$PWD/bundle:/bundle" "${BASE_IMAGE}" bash -lc '
-              set -euo pipefail
-              mkdir -p "$TORCHSIM_DIR"
-              tar -C /src --exclude=./.git --exclude=./.github -cf - . | tar -C "$TORCHSIM_DIR" -xf -
-              (cd "$TORCHSIM_DIR/device" && python -m pip install -q --no-build-isolation -e .)
-              cd "$TORCHSIM_DIR"
-              mkdir -p pytorchsim/selection && cp /picks/*.json pytorchsim/selection/ 2>/dev/null || true
-              pick() { local s out=""; for s in "$@"; do
-                         if [ -z "$BUNDLE_SUITES" ] || [[ " $BUNDLE_SUITES " == *" $s "* ]]; then out="$out $s"; fi
-                       done; echo $out; }
-              for s in $BUNDLE_SUITES; do case "$s" in gemm|layer|qwen3_8b|vector|attention) ;;
-                *) echo "bundle_suites names an unknown suite: $s"; exit 1 ;; esac; done
-              g=$(pick gemm); l=$(pick layer qwen3_8b); r=$(pick vector attention); pids=""
-              if [ -n "$g" ]; then
-                TORCHSIM_TIMING_MODE=1 TORCHSIM_DUMP_PATH=/tmp/gemm python3 scripts/ci/bundle.py /bundle/out $g --jobs 4 --reuse /prev ${BUNDLE_WHERE:+--where $BUNDLE_WHERE} \
-                  > /bundle/gemm.log 2>&1 & pids="$pids $!"
-              fi
-              if [ -n "$l" ]; then
-                TORCHSIM_FUNCTIONAL_MODE=1 TORCHSIM_TIMING_MODE=1 TORCHSIM_DUMP_PATH=/tmp/layer python3 scripts/ci/bundle.py /bundle/out $l --jobs 4 --reuse /prev ${BUNDLE_WHERE:+--where $BUNDLE_WHERE} \
-                  > /bundle/layer.log 2>&1 & pids="$pids $!"
-              fi
-              if [ -n "$r" ]; then
-                TORCHSIM_DUMP_PATH=/tmp/rest python3 scripts/ci/bundle.py /bundle/out $r --reuse /prev ${BUNDLE_WHERE:+--where $BUNDLE_WHERE} \
-                  > /bundle/rest.log 2>&1 & pids="$pids $!"
-              fi
-              rc=0; for p in $pids; do wait $p || rc=1; done
-              grep "^\[bundle\]" /bundle/*.log || true
-              picks=""; for f in /tmp/gemm/selection.jsonl /tmp/layer/selection.jsonl; do if [ -s "$f" ]; then picks="$picks $f"; fi; done
-              if [ -n "$picks" ]; then
-                python3 scripts/selection_merge.py $picks
-              fi
-              mkdir -p /bundle/record && cp pytorchsim/selection/*.json /bundle/record/ 2>/dev/null || true
-              exit $rc'
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pts-bundle
-          path: bundle/
-      - name: Propose it to the compiler
-        if: github.event_name == 'push'
-        env:
-          PTB_TOKEN: ${{ secrets.PTB_BUNDLE_TOKEN }}
-        run: |
-          if [ -z "$PTB_TOKEN" ]; then echo "::error::the PTB_BUNDLE_TOKEN secret is not set: no bundle pull request for the compiler"; exit 1; fi
-          BUNDLE=bundle/out bash scripts/ci/ptb_bundle_pr.sh
 
   # One decoder layer of each target model at every sequence length the v6e table measures, in the
   # base image the base job made sure of. One model a job, because one model's points take up to five

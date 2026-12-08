@@ -169,20 +169,6 @@ if importlib.util.find_spec("flash_attn") is None:
     sys.meta_path.insert(0, _FlashAttnShim())
 
 
-# The MoE gate breaks the graph, and what follows the break has to be compiled
-# too or it runs eager and this measures nothing.
-torch.npu.register_eager_to_compile([
-    "aten::zero_",
-    "aten::sum.IntList_out",
-    "aten::mul.out",
-    "aten::floor_divide",
-    "aten::floor_divide.Tensor",
-    "aten::floor_divide.Scalar",
-    "aten::cat.out",
-    "aten::sort.values_stable",
-])
-
-
 def _dtype_from_str(name):
     return {
         "float32": torch.float32,

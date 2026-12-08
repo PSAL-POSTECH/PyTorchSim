@@ -17,7 +17,7 @@ RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1
 
 # PyTorchSim is CPU-only: the npu PrivateUse1 backend simulates the device on the CPU.
 RUN python3.11 -m pip install --no-cache-dir \
-    torch==2.14.0 torchvision==0.29.0 --index-url https://download.pytorch.org/whl/cpu
+    torch==2.15.0 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu
 
 # Triton is the image's source build (/opt/pytorchsim/triton-src, on PYTHONPATH below), with the
 # torchsim backend linked in; a pip triton would shadow nothing but confuse `import triton`.

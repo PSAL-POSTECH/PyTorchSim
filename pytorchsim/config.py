@@ -1,27 +1,21 @@
+"""The settings the environment gives (.claude/CLAUDE.md lists them): the repository and the compiler and TOGSim
+checkouts, the machine, the run modes. KVCACHE_LAYOUT is "headwise" ([B, H, S, D], a program a KV head) or
+"tokenwise" (ragged pages [S, K and V of every head, D] read in place, a program a sequence)."""
+
 import os
 import sys
 import yaml
 import logging
 
+from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
-#: How many Spike processes a launch's grid is split across; empty lets the launcher choose.
 CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
-#: How grouped_mm runs a MoE's experts -- "pergroup" (the default: a program a group with rows, its weight read
-#: once) or "megablox" (torch_xla's Pallas gmm on v6e: a program a (row tile, group) visit, the weight read again
-#: at each, the whole row tile computed).
-CONFIG_GROUPED_MM_STRUCTURE = os.environ.get("TORCHSIM_GROUPED_MM_STRUCTURE", "pergroup").strip() or "pergroup"
-if CONFIG_GROUPED_MM_STRUCTURE not in ("pergroup", "megablox"):
-    raise ValueError(f"TORCHSIM_GROUPED_MM_STRUCTURE={CONFIG_GROUPED_MM_STRUCTURE!r}: pergroup or megablox")
-#: How the harness lays out a decode's KV cache and the decode kernel reads it: "headwise" (default,
-#: [B, H, S, D], a program a KV head) or "tokenwise" (ragged paged attention's pages [S, K and V of every
-#: head, D], read in place, a program a sequence).
 CONFIG_KVCACHE_LAYOUT = os.environ.get("TORCHSIM_KVCACHE_LAYOUT", "headwise").strip() or "headwise"
 if CONFIG_KVCACHE_LAYOUT not in ("headwise", "tokenwise"):
     raise ValueError(f"TORCHSIM_KVCACHE_LAYOUT={CONFIG_KVCACHE_LAYOUT!r}: headwise or tokenwise")
-#: The compiler checkout (stages 1-5, ttir to the RISC-V ELF), a separate repository, not vendored.
 CONFIG_TORCHSIM_COMPILE_DIR = os.environ.get(
     "TORCHSIM_COMPILE_DIR", default=os.path.join(CONFIG_TORCHSIM_DIR, "pytorchsim-triton-compiler"))
-#: The interpreter the compiler's own process runs under.
 CONFIG_TORCHSIM_COMPILE_PYTHON = os.environ.get("TORCHSIM_COMPILE_PYTHON", default=sys.executable)
 
 
@@ -36,45 +30,56 @@ CONFIG_TOGSIM_CONFIG_DIR = os.path.join(CONFIG_TOGSIM_DIR, "configs")
 
 
 def get_dump_path():
-    """Resolve TORCHSIM_DUMP_PATH and re-point Inductor's cache dir at it.
+    """TORCHSIM_DUMP_PATH (default $TORCHSIM_DIR/outputs), read on every call; it never moves Inductor's cache dir."""
+    return os.environ.get("TORCHSIM_DUMP_PATH", default=os.path.join(CONFIG_TORCHSIM_DIR, "outputs"))
 
-    Read on every call, so a TORCHSIM_DUMP_PATH changed mid-session moves both together.
-    """
-    dump_path = os.environ.get(
-        "TORCHSIM_DUMP_PATH",
-        default=os.path.join(CONFIG_TORCHSIM_DIR, "outputs"),
-    )
-    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(dump_path, ".torchinductor")
-    return dump_path
+
+def _set_inductor_cache_dir():
+    """Inductor's cache dir under the dump path, once at import, unless the user set it: Inductor reads it at every
+    lookup and save, so moving it mid-compile saves a graph where no later lookup looks."""
+    said = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    if said is None or os.path.abspath(said) == os.path.abspath(default_cache_dir()):
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(get_dump_path(), ".torchinductor")
+
+
+_set_inductor_cache_dir()
 
 
 RUN_SETTINGS = {
     "pytorchsim_functional_mode": ("TORCHSIM_FUNCTIONAL_MODE", 1, int),
     "pytorchsim_timing_mode": ("TORCHSIM_TIMING_MODE", 0, int),
-    "pytorchsim_functional_verify_per_kernel": ("TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL", 0, int),
+    "codegen_mapping_strategy": ("TORCHSIM_CODEGEN_MAPPING_STRATEGY", "heuristic", str),
     "codegen_autotune_template_topk": ("TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK", 4, int),
-    "codegen_mapping_strategy": ("TORCHSIM_CODEGEN_MAPPING_STRATEGY", "autotune", str),
-    "codegen_external_mapping_file": ("TORCHSIM_CODEGEN_EXTERNAL_MAPPING_FILE", "", str),
 }
 
-MAPPING_STRATEGIES = ("heuristic", "autotune", "external-then-heuristic", "external-then-autotune")
+MAPPING_STRATEGIES = ("heuristic", "autotune")
 
-_machine_settings_cache = {}
+_machine_file_cache = {}
+
+
+def _machine_file():
+    """(the machine file TORCHSIM_TARGET names, decoded; its path), read again when the file changes."""
+    from pytorchsim.backend import compiler_bridge
+    path = compiler_bridge.target().file
+    mtime = os.path.getmtime(path)
+    got = _machine_file_cache.get(path)
+    if got is None or got[0] != mtime:
+        with open(path) as f:
+            got = (mtime, yaml.safe_load(f) or {})
+        _machine_file_cache[path] = got
+    return got[1], path
 
 
 def machine_settings():
     """({run setting: value}, path) of the machine file TORCHSIM_TARGET names: a run setting is its
     environment variable, else this key, else its default. The compiler and TOGSim read no such key."""
-    from pytorchsim.backend import compiler_bridge
-    path = compiler_bridge.target().file
-    mtime = os.path.getmtime(path)
-    got = _machine_settings_cache.get(path)
-    if got is None or got[0] != mtime:
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
-        got = (mtime, {k: raw[k] for k in RUN_SETTINGS if raw.get(k) is not None})
-        _machine_settings_cache[path] = got
-    return got[1], path
+    raw, path = _machine_file()
+    return {k: raw[k] for k in RUN_SETTINGS if raw.get(k) is not None}, path
+
+
+def machine_cores():
+    """The machine's cores, TOGSim's num_cores key (1 when unsaid): the programs one kernel's grid may have."""
+    return int(_machine_file()[0].get("num_cores", 1))
 
 
 def run_setting_source(name):
@@ -96,22 +101,12 @@ def _run_setting(name):
 
 
 def _mapping_strategy():
+    """How a template's tile is chosen: "heuristic", the first tile; "autotune", the top k timed on TOGSim."""
     got = _run_setting("codegen_mapping_strategy")
     if got not in MAPPING_STRATEGIES:
         raise ValueError(f"codegen_mapping_strategy {got!r} ({run_setting_source('codegen_mapping_strategy')}) "
                          f"is none of {', '.join(MAPPING_STRATEGIES)}")
     return got
-
-
-def _external_mapping_file():
-    """The external mapping file, absolute: a relative path the machine file states is its
-    directory's, one TORCHSIM_CODEGEN_EXTERNAL_MAPPING_FILE states is the working directory's."""
-    got = _run_setting("codegen_external_mapping_file")
-    if not got:
-        return ""
-    if run_setting_source("codegen_external_mapping_file") == "machine" and not os.path.isabs(got):
-        got = os.path.join(os.path.dirname(machine_settings()[1]), got)
-    return os.path.abspath(got)
 
 
 def __getattr__(name):
@@ -125,17 +120,9 @@ def __getattr__(name):
     if name == "CONFIG_MACHINE_FILE":
         from pytorchsim.backend import compiler_bridge
         return compiler_bridge.target().file
-    if name == "CONFIG_NUM_CORES":
-        from pytorchsim.backend import compiler_bridge
-        with open(compiler_bridge.target().file) as f:
-            return yaml.safe_load(f)["num_cores"]
 
-    if name == "pytorchsim_functional_verify_per_kernel":
-        return bool(_run_setting(name)) and bool(_run_setting("pytorchsim_functional_mode"))
     if name == "codegen_mapping_strategy":
         return _mapping_strategy()
-    if name == "codegen_external_mapping_file":
-        return _external_mapping_file()
     if name in RUN_SETTINGS:
         return _run_setting(name)
 
@@ -155,8 +142,8 @@ def togsim_simulator(togsim_dir=None):
 
 
 def setup_logger(name=None, level=None):
-    """The logger `name` (the calling module's by default), formatted alike across modules, at `level`
-    (DEBUG in debug mode, else INFO)."""
+    """The logger `name` (the calling module's by default), formatted alike across modules, at `level` (DEBUG in
+    debug mode, else INFO); its own handler prints, so a parent's does not repeat it."""
     if name is None:
         import inspect
         frame = inspect.currentframe().f_back
@@ -173,7 +160,7 @@ def setup_logger(name=None, level=None):
         )
         handler.setFormatter(formatter)
         logger.addHandler(handler)
-        logger.propagate = False  # its own handler prints it; a parent's would print it again
+        logger.propagate = False
 
         if level is None:
             level = logging.DEBUG if CONFIG_DEBUG_MODE else logging.INFO

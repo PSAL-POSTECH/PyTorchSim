@@ -4,7 +4,7 @@
     pregrad/       the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
     decomposition/ the ops npu preserves through AOTAutograd, and the decompositions only npu has
     postgrad/      the graph passes after AOTAutograd, Inductor's post_grad_custom_post_pass
-    inductor/      npu inside Inductor: the extern calls it refuses and the ops it lowers itself
+    inductor/      npu inside Inductor: the extern calls it refuses, the ops it lowers itself, the config of its templates
 """
 
 import os

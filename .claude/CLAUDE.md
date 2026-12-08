@@ -10,6 +10,8 @@ PyTorchSim is a cycle-accurate NPU simulation framework. It plugs into the PyTor
 2. **Spike** — functional simulator that validates generated code correctness
 3. **TOGSim** — the project's own cycle-accurate Tile-Operation-Graph simulator that models DRAM (Ramulator2), NoC (BookSim2), L2, systolic arrays, VPU lanes
 
+The device in `device/` is now upstream's torch_openreg 2.15, registered as `openreg`, and nothing installs the frontend described below (`pytorchsim/frontend/`, written for torch 2.14 and the earlier device's `torch.npu`): it is in the tree, unreached, until it is removed.
+
 Spike runs on every compiled kernel; gem5 and TOGSim run only with `TORCHSIM_TIMING_MODE=1` (off by default). With timing on you'll see the three banners (`[Gem5]`, `[Spike]`, `[TOGSim]`) in the log when something is right.
 
 ## Every operation runs on the NPU — a CPU fallback is a defect
@@ -72,7 +74,7 @@ report next to the number it produced — never folded into a pass.
 | `pytorchsim/frontend/inductor/codegen/` | What runs while Inductor generates code: `scheduling.py` (the scheduling and wrapper classes registered for `npu`; Inductor writes the Triton source, these wrap it), `kernel_metadata.py` (what the compile step needs from an Inductor kernel, a template's grid among it), `verify.py` (the per-kernel CPU cross-check, both the lines put in the wrapper and the check they call) |
 | `pytorchsim/backend/` | Building a kernel and having it run: `codecache.py` (the compile entry point, `torchsim_compile`, and the launcher), `build_identity.py` (what a cached kernel was built with, stamped beside it, and what admits it), `launch_hooks.py` (what can watch a launch or an extern call), `template_timing.py` (a template's configs timed in TOGSim cycles), `template_record.py` (where a choice came from, and the recorded picks), `retile.py` (smaller pinned blocks when the compiler says too big), `compiler_input.py` (what the compiler is handed: the rewritten Triton source and the KernelSpec file), `compiler_bridge.py` (PyTorchSim-Triton-Backend in a subprocess, the target description) |
 | `pytorchsim/simulator/` | What runs a kernel object, one package per path and one file per tool: `functional/` (`__init__.py`: tensors to `.raw` and back, replay; `spike.py`: Spike processes, the grid split across them), `timing/` (`__init__.py`: the cycle tables beside the TOG, the per-launch files, TOGSim's run; `gem5.py`: gem5 over the sampled tiles and the tables from its dumps; `togsim.py`: `TOGSimProcess`), `wallclock.py` (where the run's own time went) |
-| `device/` | C++ PyTorch backend registering the `npu` device. Built as a pip-installed package via `setup.py`. Based on `torch_openreg` (PrivateUse1 example). Produces `_C.cpython-*.so` |
+| `device/` | The `openreg` device: upstream's torch_openreg of PyTorch 2.15 (PrivateUse1 example; C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. It registers as `openreg`, so `npu:0` and `torch.npu` are not there until the npu registration, and nothing installs the frontend |
 | `$TOGSIM_DIR` (not in this repo) | TOGSim, the repository PSAL-POSTECH/TOGSim, as the compiler checkout carries it: `$TORCHSIM_COMPILE_DIR/third_party/TOGSim`. C++ source in `src/` and `include/` (`include/togsim_runtime.h` is the C ABI a TOG is compiled against), the built `build/bin/Simulator`, and `configs/` |
 | `$TOGSIM_DIR/configs/` | TOGSim machine files (YAML); `config.CONFIG_TOGSIM_CONFIG_DIR`. `TORCHSIM_TARGET` names one (`tpuv6e` by default, i.e. `tpuv6e.yml`) |
 | `tests/` | Op- and model-level tests organized under `ops/<family>/` (elementwise, reduce, gemm, conv, attention, view, sort, misc, fusion), `models/<name>/` (Llama, Mixtral8x7B, DeepSeek, Diffusion, MoE, MLP, MobileNet, Yolov5) plus single-file model tests (test_resnet, test_transformer, test_vit, test_mlp, test_single_perceptron), and `system/` (eager, vectorops, TOGSim session and result, selection). Shared helper: `tests/result_check.py` (`check_result`). **Which of them pass is `scripts/ci/triton_route_passing.txt`**; the rest are known gaps, swept and reported by `scripts/ci/triton_route_sweep.py --all` |
@@ -151,7 +153,6 @@ Read where they are used:
 | `TORCHSIM_FUNCTIONAL_VERIFY_TRACE` | unset | set: log every buffer's error instead of stopping at the first divergent kernel |
 | `TORCHSIM_TRITON_REPLAY` | `0` | `1` returns a saved run's outputs instead of running Spike (`simulator/functional`) |
 
-Note: `TORCHSIM_TARGET` is **overwritten** while inside a `with torch.npu.TOGSimulator(config_path=...)` block (and restored on exit). Compilation reads the same YAML as TOGSim that way.
 
 ## TOGSim YAML knobs (the ones I edit most)
 
@@ -164,16 +165,6 @@ Located under `$TOGSIM_DIR/configs/*.yml` (the TOGSim repository; a change there
 - `icnt_type` (`simple` | `booksim2`), `icnt_latency_cycles`, `icnt_freq_mhz`, `booksim_config_path`
 - `l2d_type` (e.g., `datacache`), `l2d_config` (AccelSim-format cache config string)
 - `num_partition` + `partition: {core_0: 0, core_1: 1}` for multi-tenant `stream_index` mapping
-
-## Multi-tenant API (torch.npu.TOGSimulator, torch.npu.launch_model)
-
-```python
-with torch.npu.TOGSimulator(config_path=...):
-    torch.npu.launch_model(opt_model, x, stream_index=0, timestamp=0)  # timestamp in ns
-    torch.npu.synchronize()  # barrier
-```
-
-`stream_index` must be a valid queue id from the YAML's `partition` map. `timestamp` is nanoseconds; the README's example generates Poisson arrival times in milliseconds (× 1e6).
 
 ## Build
 
@@ -188,7 +179,6 @@ with torch.npu.TOGSimulator(config_path=...):
 - **Adding a PyTorch device op:** `device/csrc/aten/native/*` (Minimal/Extra split mirrors `torch_openreg`).
 - **TOGSim hardware model changes:** in the TOGSim repository, `src/{Core,Dram,Interconnect,L2Cache,Tile,TileGraph}.cc` + matching `include/*.h`. They reach this repository when the compiler pins that TOGSim commit and this repository pins that compiler commit.
 - **TOG generation:** the compiler emits the tile-operation-graph (TOG) as C++, compiles it to `tog.so` against TOGSim's `togsim_runtime.h` and records the compute type of each tile (`pytorchsim_triton_compiler/lowering/tog/`; `tog_cpp`, `tog_so` and `tile_types` in `kernel.json`); this repo measures the tiles under gem5 and writes `tog_cycles.tsv` and `tog_units.tsv` beside the TOG (`pytorchsim/simulator/timing/__init__.py`); TOGSim replays the TOG into a TileGraph (`tog_to_tilegraph`).
-- **Eager fallback registration:** `torch.npu.register_eager_to_compile([...])` — see `tests/system/test_eager.py`.
 - **Per-run results:** `togsim_results/<YYYYMMDD_HHMMSS_<hash>>.json` (the results TOGSim writes with `--result`, which the frontend reads), `.log` (its output) and `.trace` (the commands it was sent). The path is also printed at the end of every run.
 - **Utilization of a run:** `python scripts/util_viewer.py togsim_results -o util.html` builds a self-contained page from the info-level logs already on disk (vector unit / DMA / DRAM over cycles, per kernel, one lane each so overlap is visible). Add `--timing <dump path>` for the compile clock (`timing.json`, joined by `triton_<hash>`) and `--breakdown <dump path>` for the whole-run split across compile / Spike / gem5 / TOGSim (`breakdown.json`, written by `TORCHSIM_BREAKDOWN=1`). For per-instruction Gantt detail instead, re-run with `TOGSIM_DEBUG_LEVEL=trace` and pipe through `scripts/trace_timeline.py` into Perfetto.
 - **Wrapper codegen path:** printed as `Wrapper Codegen Path = /tmp/torchinductor_<user>/<hash>/...py` — useful for inspecting generated kernel code.
@@ -200,7 +190,6 @@ with torch.npu.TOGSimulator(config_path=...):
 - `_C.cpython-311-*.so` and `torch_openreg/lib/` are build artifacts — already in `.gitignore`, don't commit.
 - **Parallel runs sharing a `TORCHSIM_DUMP_PATH`** share every per-kernel workdir, and that is deliberate: the workdir holds what compiling produced, which is a function of the source and the machine. A **launch** is not, so each process gets `<workdir>/launch-<pid>/` (`pytorchsim/contract.py`) holding its own `runtime/*.raw`, its own `tog_shape.txt` and symlinks to the shared TOG — TOGSim resolves the cycle table and the shape from the directory of the TOG it is handed, so linking is enough. What is left locked is only *building* the shared thing, once: `.compile.lock` (compile) and `.timing.lock` (the gem5 cycle and unit tables of `tog.so`). Launches take no lock. Measured on a warm cache, two `test_add.py` in parallel: 40s when launches were locked, **31s** now, against 30s for one run alone.
 - TOGSim creates a per-PID FIFO under `/tmp/togsim_fifo_<pid>` for command/event comm; if a previous run crashed and left stale FIFOs, they get cleaned up on the next start, but watch for orphaned processes if you Ctrl-C mid-run.
-- Multi-tenant runs **must** use the `with torch.npu.TOGSimulator(...)` context manager — otherwise compile-time `TORCHSIM_TARGET` and runtime config can diverge.
 - "No CUDA runtime is found" warnings on `import torch` are expected — this is a CPU + simulated-NPU environment, not real CUDA.
 - **Codegen changes are sticky across runs because of caches.** When iterating on `pytorchsim/*` or the compiler, clear `$TORCHSIM_DUMP_PATH` (default `$TORCHSIM_DIR/outputs/`) before re-running — it holds Inductor's compile cache (`.torchinductor/`, set via `TORCHINDUCTOR_CACHE_DIR` inside `config.get_dump_path()`) and the per-kernel artifacts (`triton_<hash>/`). A compiler-side fix does NOT move the Inductor hash, so `triton_*` is the one that most often needs deleting; `scripts/clear_codegen_cache.sh` does both. Otherwise a buggy graph compiled before your fix is replayed verbatim. `togsim_results/` (TOGSim run logs) is cosmetic and not part of the codegen replay path. For parallel worktrees see `docs/worktrees.md`.
 

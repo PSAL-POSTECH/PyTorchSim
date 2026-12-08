@@ -3,13 +3,14 @@
     dynamo/        npu's DeviceInterface: the device questions Dynamo and Inductor ask
     pregrad/       the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
     decomposition/ the ops npu preserves through AOTAutograd, and the decompositions only npu has
-    postgrad/      the graph passes after AOTAutograd, Inductor's post_grad_custom_post_pass
-    inductor/      npu inside Inductor: the extern calls it refuses, the ops it lowers itself, the config of its templates
+    postgrad/      the graph passes after AOTAutograd, Inductor's npu's device_custom_pass
+    inductor/      npu inside Inductor: its scheduling and wrapper, the extern calls it refuses, the ops it lowers itself,
+                   the config of its templates
 """
 
 import os
 
-from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
+from torch._inductor.custom_graph_pass import CustomGraphModulePass, CustomGraphPass, get_hash_for_files
 
 
 def install():
@@ -58,3 +59,10 @@ class GraphPasses(CustomGraphPass):
     def uuid(self):
         names = sorted(f for f in os.listdir(self.directory) if f.endswith(".py"))
         return get_hash_for_files(tuple(os.path.join(self.directory, f) for f in names))
+
+
+class GraphModulePasses(GraphPasses, CustomGraphModulePass):
+    """GraphPasses in a slot that hands over the GraphModule, as a device's custom pass does."""
+
+    def __call__(self, gm):
+        super().__call__(gm.graph)

@@ -1,6 +1,6 @@
 """npu's Inductor backend: NpuScheduling, upstream's Triton scheduling with each kernel planned at codegen (the
-pointwise axes split over the machine's cores, one block per axis within the scratchpad); upstream's Python
-wrapper, no-op device overrides, the post-grad passes as custom pass."""
+pointwise axes split over the machine's cores, one block per axis within the scratchpad) and no fusion of nodes
+whose axes do not nest; upstream's Python wrapper, no-op device overrides, the post-grad passes as custom pass."""
 
 import math
 
@@ -12,10 +12,12 @@ from torch._inductor.codegen.common import (
     register_backend_for_device,
     register_device_op_overrides,
 )
+from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL, DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
+from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 
@@ -54,12 +56,38 @@ def blocks(lengths, lane, lanes):
     return {**dict.fromkeys(prefixes[:at], 1), **out}
 
 
+def one_each(axes, ranges, reduction_numel):
+    """Whether a node's `ranges` take the kernel `axes` one each, so its index needs no division of an axis."""
+    groups = [*axes[0], *axes[1]]
+    try:
+        placed, _ = SIMDKernel._split_iteration_ranges(
+            groups, SIMDKernel.prepare_split_iteration_lengths(groups, ranges, reduction_numel))
+    except CantSplit:
+        return False
+    return all(len(p) <= 1 for p in placed)
+
+
 class NpuScheduling(TritonScheduling):
     """Upstream's scheduling, generating NpuKernels; no foreach kernel, whose programs are every tensor's blocks
     side by side and not a core's work each."""
 
     kernel_type = NpuKernel
     backend_features = TritonScheduling.backend_features - {BackendFeature.FOREACH}
+
+    def can_fuse(self, node1, node2):
+        """Upstream's answer, and no unless one node's merged ranges are axes every other node's ranges take one
+        each: those are the kernel's axes, and a node that divides one would address through // and %."""
+        if not super().can_fuse(node1, node2):
+            return False
+        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+        if not all(type(n) is SchedulerNode and not n.is_template() for n in nodes):
+            return True
+        _, (_, reduction_numel) = max(nodes, key=lambda n: int(n.is_reduction())).group
+        ranges = [n._body.merge_loops().sizes for n in nodes]
+        return any(all(one_each(axes, r, reduction_numel) for r in ranges) for axes in ranges)
+
+    can_fuse_vertical = can_fuse
+    can_fuse_horizontal = can_fuse
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
         """One kernel, planned here: the split of its pointwise axes over the cores, a block per axis within the

@@ -71,6 +71,13 @@ def _lazy_init():
     _initialized = True
 
 
+def _inductor_backend_init():
+    """Inductor's hook, called at the first Inductor compile."""
+    from pytorchsim import frontend
+
+    frontend.install()
+
+
 from .random import *  # noqa: F403
 
 

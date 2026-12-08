@@ -16,13 +16,8 @@ from pytorchsim import config
 
 logger = config.setup_logger()
 
-#: The first TOGSim that places a launch's tensors at the addresses tog_tensor_addrs.txt gives.
 PLACEMENT_VERSION = (1, 1, 0)
 _VERSIONS = {}
-
-
-class Cut(RuntimeError):
-    """A standalone run its caller stopped; the reason is the message."""
 
 
 class ProgressBar:
@@ -209,11 +204,10 @@ class TOGSimProcess():
         autotune_mode=False,
         config_path=None,
         togsim_path=None,
-        cut=None,
     ):
         """Run one kernel in a TOGSim of its own and wait. Returns the path of the result file it wrote
-        (--result), beside its log. `cut`, polled while it runs, kills it with a reason (raised as Cut); a
-        Simulator that exits non-zero is a RuntimeError carrying its status and its last line."""
+        (--result), beside its log; a Simulator that exits non-zero is a RuntimeError carrying its status and
+        its last line."""
         if config_path is None:
             config_path = config.CONFIG_MACHINE_FILE
         if togsim_path is None:
@@ -257,16 +251,7 @@ class TOGSimProcess():
             with ProgressBar("[TOGSim] Running simulation", silent_mode=autotune_mode):
                 proc = subprocess.Popen(shlex.split(cmd), stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
-                while True:
-                    try:
-                        result, err = proc.communicate(timeout=1)
-                        break
-                    except subprocess.TimeoutExpired:
-                        why = cut() if cut else None
-                        if why:
-                            proc.kill()
-                            proc.communicate()
-                            raise Cut(why) from None
+                result, err = proc.communicate()
                 if proc.returncode:
                     raise subprocess.CalledProcessError(proc.returncode, cmd, result, err)
         except subprocess.CalledProcessError as e:

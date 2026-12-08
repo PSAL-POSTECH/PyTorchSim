@@ -1,21 +1,19 @@
+"""The settings the environment gives (.claude/CLAUDE.md lists them): the repository and the compiler and TOGSim
+checkouts, the machine, the run modes. KVCACHE_LAYOUT is "headwise" ([B, H, S, D], a program a KV head) or
+"tokenwise" (ragged pages [S, K and V of every head, D] read in place, a program a sequence)."""
+
 import os
 import sys
 import yaml
 import logging
 
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
-#: How many Spike processes a launch's grid is split across; empty lets the launcher choose.
 CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
-#: How the harness lays out a decode's KV cache and the decode kernel reads it: "headwise" (default,
-#: [B, H, S, D], a program a KV head) or "tokenwise" (ragged paged attention's pages [S, K and V of every
-#: head, D], read in place, a program a sequence).
 CONFIG_KVCACHE_LAYOUT = os.environ.get("TORCHSIM_KVCACHE_LAYOUT", "headwise").strip() or "headwise"
 if CONFIG_KVCACHE_LAYOUT not in ("headwise", "tokenwise"):
     raise ValueError(f"TORCHSIM_KVCACHE_LAYOUT={CONFIG_KVCACHE_LAYOUT!r}: headwise or tokenwise")
-#: The compiler checkout (stages 1-5, ttir to the RISC-V ELF), a separate repository, not vendored.
 CONFIG_TORCHSIM_COMPILE_DIR = os.environ.get(
     "TORCHSIM_COMPILE_DIR", default=os.path.join(CONFIG_TORCHSIM_DIR, "pytorchsim-triton-compiler"))
-#: The interpreter the compiler's own process runs under.
 CONFIG_TORCHSIM_COMPILE_PYTHON = os.environ.get("TORCHSIM_COMPILE_PYTHON", default=sys.executable)
 
 
@@ -30,10 +28,8 @@ CONFIG_TOGSIM_CONFIG_DIR = os.path.join(CONFIG_TOGSIM_DIR, "configs")
 
 
 def get_dump_path():
-    """Resolve TORCHSIM_DUMP_PATH and re-point Inductor's cache dir at it.
-
-    Read on every call, so a TORCHSIM_DUMP_PATH changed mid-session moves both together.
-    """
+    """TORCHSIM_DUMP_PATH, with Inductor's cache dir re-pointed under it; read on every call, so a path changed
+    mid-session moves both."""
     dump_path = os.environ.get(
         "TORCHSIM_DUMP_PATH",
         default=os.path.join(CONFIG_TORCHSIM_DIR, "outputs"),
@@ -94,10 +90,6 @@ def __getattr__(name):
     if name == "CONFIG_MACHINE_FILE":
         from pytorchsim.backend import compiler_bridge
         return compiler_bridge.target().file
-    if name == "CONFIG_NUM_CORES":
-        from pytorchsim.backend import compiler_bridge
-        with open(compiler_bridge.target().file) as f:
-            return yaml.safe_load(f)["num_cores"]
 
     if name in RUN_SETTINGS:
         return _run_setting(name)
@@ -118,8 +110,8 @@ def togsim_simulator(togsim_dir=None):
 
 
 def setup_logger(name=None, level=None):
-    """The logger `name` (the calling module's by default), formatted alike across modules, at `level`
-    (DEBUG in debug mode, else INFO)."""
+    """The logger `name` (the calling module's by default), formatted alike across modules, at `level` (DEBUG in
+    debug mode, else INFO); its own handler prints, so a parent's does not repeat it."""
     if name is None:
         import inspect
         frame = inspect.currentframe().f_back
@@ -136,7 +128,7 @@ def setup_logger(name=None, level=None):
         )
         handler.setFormatter(formatter)
         logger.addHandler(handler)
-        logger.propagate = False  # its own handler prints it; a parent's would print it again
+        logger.propagate = False
 
         if level is None:
             level = logging.DEBUG if CONFIG_DEBUG_MODE else logging.INFO

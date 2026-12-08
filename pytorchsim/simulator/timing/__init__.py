@@ -70,18 +70,17 @@ def run_togsim(workdir, meta, args=(), names=None):
     return simulate_standalone(workdir, mine, attribute or "")
 
 
-def simulate_standalone(workdir, mine, attribute, **kw):
+def simulate_standalone(workdir, mine, attribute):
     """read_result of the launch in `mine`, run alone: the kernel object's copy nodes, then its TOG.
     total_cycles is the launch's sum; kernel_cycles and copy_node_cycles are the parts."""
     from pytorchsim.simulator.timing import npuwattch
     from pytorchsim.simulator.timing.togsim import TOGSimProcess
 
-    copy_paths = [TOGSimProcess.run_standalone(h, "", **kw) for h in copy_node_handles(workdir, mine)]
+    copy_paths = [TOGSimProcess.run_standalone(h, "") for h in copy_node_handles(workdir, mine)]
     copies = [TOGSimProcess.read_result(p)["total_cycles"] for p in copy_paths]
-    result_path = TOGSimProcess.run_standalone(os.path.join(mine, "tile_graph.onnx"), attribute, **kw)
+    result_path = TOGSimProcess.run_standalone(os.path.join(mine, "tile_graph.onnx"), attribute)
     result = TOGSimProcess.read_result(result_path)
-    if not kw.get("autotune_mode"):
-        npuwattch.record(workdir, mine, str(result_path), [str(p) for p in copy_paths])
+    npuwattch.record(workdir, mine, str(result_path), [str(p) for p in copy_paths])
     if copies:
         result = dict(result, kernel_cycles=result["total_cycles"], copy_node_cycles=copies,
                       total_cycles=result["total_cycles"] + sum(copies))
@@ -149,12 +148,8 @@ def _held_for_the_session(sim, mine, attribute):
 
 
 def write_cycle_tables(workdir, meta):
-    """Place the compiler's tog.so in the workdir and write tog_tile_cycles.tsv and tog_unit_table.tsv beside it.
-
-    Returns the number of compute tiles gem5 measured.
-    """
-
-
+    """Place the compiler's tog.so in the workdir and write tog_tile_cycles.tsv and tog_unit_table.tsv beside it;
+    returns the number of compute tiles gem5 measured."""
     kernel = meta["kernel_name"]
     so_path = contract.artifact(workdir, "tog_so")
     types_path = contract.artifact(workdir, "tile_types")
@@ -184,33 +179,10 @@ def write_cycle_tables(workdir, meta):
 
 
 def write_shape(workdir, meta, args=(), into=None):
-    """Write the shape_args the TOG reads: the grid extents, the parallel numels read off `args` by
-    parameter name (a template's trailing arguments are its grid), then the integer scalars in the
-    compiler's order (kernel_object.shape_args)."""
-    numels = dict(meta["numels"])
-    if meta.get("launch_extents") is not None:
-        grid = list(meta["launch_extents"])
-        _write_extents(workdir, grid, "launch grid", meta, args, into)
-        return grid
-    if meta.get("template_grid") is not None:
-        grid = list(contract.launch_extents(meta))
-        _write_extents(workdir, grid, "template grid", meta, args, into)
-        return grid
-
-    passed = [k for k in numels if not k.startswith("r")]
-    bound = dict(zip(meta.get("call_params", ()), args))
-    if bound:
-        for key in passed:
-            if isinstance(bound.get(key), int) and not isinstance(bound[key], bool):
-                numels[key] = bound[key]
-    else:
-        trailing = [a for a in args if isinstance(a, int) and not isinstance(a, bool)]
-        if passed and len(trailing) >= len(passed):
-            for key, val in zip(passed, trailing[-len(passed):]):
-                numels[key] = val
-
-    grid = list(contract.grid_of({**meta, "numels": numels}))
-    _write_extents(workdir, grid, "grid", meta, args, into)
+    """Write the shape_args the TOG reads: the launch grid, then the integer scalars in the compiler's order
+    (kernel_object.shape_args)."""
+    grid = list(meta["launch_extents"])
+    _write_extents(workdir, grid, "launch grid", meta, args, into)
     return grid
 
 

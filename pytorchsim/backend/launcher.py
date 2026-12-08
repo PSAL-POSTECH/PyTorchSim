@@ -10,13 +10,13 @@ import os
 from filelock import FileLock
 
 from pytorchsim import config
-from pytorchsim.backend import compiler_input
 from pytorchsim.simulator import functional, timing, wallclock
 
 logger = config.setup_logger()
 
 LOCK_TIMEOUT = 600
 _AXES = ("x", "y", "z")
+META_JSON = "meta.json"
 
 
 def install():
@@ -57,7 +57,7 @@ def _store_meta(workdir, meta, args, names):
     """workdir/meta.json, once: the launch's meta with each tensor's sizes and buffer, which npuwattch reads."""
     import torch
 
-    path = os.path.join(workdir, compiler_input.META_JSON)
+    path = os.path.join(workdir, META_JSON)
     if os.path.exists(path):
         return
     tensors = [(i, a) for i, a in enumerate(args) if torch.is_tensor(a)]
@@ -105,8 +105,6 @@ def _get_meta(manifest, grid, args):
         "args": [{"name": a["name"], "role": a["role"], "dtype": a["dtype"],
                   "numel": math.prod(a["shape"]), "sizes": None} for a in manifest["args"]],
         "call_params": call_params,
-        "numels": {},
-        "template_grid": None,
         "launch_grid": tuple(int(g) for g in grid),
         "launch_extents": [int(grid[_AXES.index(a)]) for a in axes],
         "scalars": [dict(x) for x in manifest.get("scalars", ())],

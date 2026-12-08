@@ -31,9 +31,9 @@ say so and name it.
 |---|---|
 | `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend |
 | `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order, and no layer is written yet (the floor `__init__.py` holds only `install()`) |
-| `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler in a subprocess, the target machine), `compiler_input.py` (Inductor's module and the KernelSpec handed to it), `launcher.py` (the runner PTB's Triton driver launches through) |
-| `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
-| `pytorchsim/contract.py`, `config.py` | What the stages share (launch axes, layouts, the kernel workdir); the settings reader |
+| `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler's contract modules, the target machine), `launcher.py` (the runner PTB's Triton driver launches through) |
+| `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
+| `pytorchsim/contract.py`, `config.py` | What the stages share (the kernel workdir and its launch directories); the settings reader |
 | `tests/` | `ops/<family>/`, `models/<name>/`, `system/`; `scripts/ci/triton_route_passing.txt` lists which pass |
 | `scripts/` | `build_from_source.sh`, `util_viewer.py`, `trace_timeline.py`, `clear_codegen_cache.sh`, `setup_worktree.sh`; `ci/` for the workflows |
 | `docker/`, `third_party/` | CI images (`Dockerfile.base`, `Dockerfile`); version pins (the compiler commit, which also pins TOGSim) |

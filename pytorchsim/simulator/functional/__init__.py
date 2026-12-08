@@ -6,9 +6,8 @@ import os
 
 from pytorchsim import config, contract
 from pytorchsim.backend import compiler_bridge
-from pytorchsim.contract import storage_span
 from pytorchsim.simulator.functional import spike
-from pytorchsim.simulator.placement import ShapeMismatch, tensor_args, write_tensor_addrs  # noqa: F401
+from pytorchsim.simulator.placement import ShapeMismatch, tensor_args, write_tensor_addrs
 
 logger = config.setup_logger()
 
@@ -50,7 +49,6 @@ def write_inputs(workdir, meta, args):
     """Write every arg as runtime/<name>.raw, and placement's tensor addresses beside them. Returns
     the runtime directory. Inputs are scattered to the addresses the kernel computes; outputs are zeros."""
     import numpy as np
-    import torch
 
     pairs = tensor_args(meta, args)
     _check(meta, pairs)
@@ -120,7 +118,9 @@ def _check(meta, pairs):
 def _storage_numel(t):
     """How many elements of storage `t` spans, to its last addressable one (not t.numel()):
     the length of its .raw file, as the compile side defines it."""
-    return storage_span(t.shape, t.stride())
+    from torch._prims_common import compute_required_storage_length
+
+    return compute_required_storage_length(t.shape, t.stride(), 0)
 
 
 def _np_name(name):

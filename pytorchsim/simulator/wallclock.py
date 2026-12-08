@@ -34,10 +34,8 @@ def enabled():
 
 
 def new_run_id():
-    """A per-run stamp, `<YYYYMMDD_HHMMSS>_<8 hex>`, as togsim_results names its logs.
-
-    Parallel experiments sharing one dump path would otherwise write one file.
-    """
+    """A per-run stamp, `<YYYYMMDD_HHMMSS>_<8 hex>`, as togsim_results names its logs, so runs sharing a dump path
+    write one file each."""
     return (datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             + "_" + uuid.uuid4().hex[:8])
 
@@ -98,10 +96,7 @@ _INSTALLED = [False]
 
 @contextmanager
 def span(component, kernel=None):
-    """Time one component of one kernel's launch or compile.
-
-    A no-op when the breakdown is off: no clock is read and nothing is stored.
-    """
+    """Time one component of one kernel's launch or compile; a no-op when the breakdown is off."""
     if not enabled():
         yield
         return

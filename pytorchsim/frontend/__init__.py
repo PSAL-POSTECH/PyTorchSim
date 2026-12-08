@@ -3,6 +3,7 @@
     dynamo/        npu's DeviceInterface: the device questions Dynamo and Inductor ask
     pregrad/       the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
     decomposition/ the ops npu preserves through AOTAutograd, and the decompositions only npu has
+    postgrad/      the graph passes after AOTAutograd, Inductor's post_grad_custom_post_pass
 """
 
 import os
@@ -15,11 +16,12 @@ def install():
     global _installed
     if _installed:
         return
-    from pytorchsim.frontend import decomposition, dynamo, pregrad
+    from pytorchsim.frontend import decomposition, dynamo, postgrad, pregrad
 
     dynamo.install()
     pregrad.install()
     decomposition.install()
+    postgrad.install()
     _installed = True
 
 

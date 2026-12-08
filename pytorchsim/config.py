@@ -43,22 +43,32 @@ RUN_SETTINGS = {
     "pytorchsim_timing_mode": ("TORCHSIM_TIMING_MODE", 0, int),
 }
 
-_machine_settings_cache = {}
+_machine_file_cache = {}
+
+
+def _machine_file():
+    """(the machine file TORCHSIM_TARGET names, decoded; its path), read again when the file changes."""
+    from pytorchsim.backend import compiler_bridge
+    path = compiler_bridge.target().file
+    mtime = os.path.getmtime(path)
+    got = _machine_file_cache.get(path)
+    if got is None or got[0] != mtime:
+        with open(path) as f:
+            got = (mtime, yaml.safe_load(f) or {})
+        _machine_file_cache[path] = got
+    return got[1], path
 
 
 def machine_settings():
     """({run setting: value}, path) of the machine file TORCHSIM_TARGET names: a run setting is its
     environment variable, else this key, else its default. The compiler and TOGSim read no such key."""
-    from pytorchsim.backend import compiler_bridge
-    path = compiler_bridge.target().file
-    mtime = os.path.getmtime(path)
-    got = _machine_settings_cache.get(path)
-    if got is None or got[0] != mtime:
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
-        got = (mtime, {k: raw[k] for k in RUN_SETTINGS if raw.get(k) is not None})
-        _machine_settings_cache[path] = got
-    return got[1], path
+    raw, path = _machine_file()
+    return {k: raw[k] for k in RUN_SETTINGS if raw.get(k) is not None}, path
+
+
+def machine_cores():
+    """The machine's cores, TOGSim's num_cores key (1 when unsaid): the programs one kernel's grid may have."""
+    return int(_machine_file()[0].get("num_cores", 1))
 
 
 def run_setting_source(name):

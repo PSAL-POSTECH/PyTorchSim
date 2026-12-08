@@ -12,9 +12,9 @@ def install():
     """Put every op npu lowers itself in user_lowerings."""
     from pytorchsim.frontend.inductor import lowering
 
-    from . import topk
+    from . import sort, topk
 
-    lowering.install([topk.TOPK])
+    lowering.install([sort.SORT, topk.TOPK])
 
 
 def fits_scratchpad(tiles):

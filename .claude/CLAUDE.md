@@ -36,6 +36,8 @@ nothing of it is kept in this tree until its stage writes it.
   A reduction is persistent when its axes fit whole.
 - **Kernel.** `NpuKernel` decodes `tl.program_id(0)` into each split axis' offset in the kernel's header; an
   address is a sum of axis indices times strides, no `//` or `%`. A block over its piece is masked.
+- **Fusion.** `NpuScheduling.can_fuse` adds to upstream's rule: one node's merged ranges must be axes every other
+  node's ranges take one each, else the nodes stay separate kernels.
 
 Process-wide Inductor settings behind it: `triton.prefer_nd_tiling`, `max_tiles = 3`, `tile_reductions` (set in
 `inductor/scheduling.py`), mix-order, cooperative and nested reductions off. npu has no foreach kernel (`BackendFeature.FOREACH`

@@ -33,7 +33,7 @@ reach the CPU to make a test pass; if one cannot be removed, say so and name it.
 | Path | Purpose |
 |---|---|
 | `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend |
-| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass` and `GraphPasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: sort, topk, grouped_mm, depthwise conv; `gemm_tiles.py`, the mm tiles this machine takes) |
+| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass` and `GraphPasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: attention headwise and tokenwise, sort, topk, grouped_mm, depthwise conv; `gemm_tiles.py`, the mm tiles this machine takes) |
 | `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler's contract modules, the target machine), `launcher.py` (the runner PTB's Triton driver launches through) |
 | `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
 | `pytorchsim/contract.py`, `config.py` | What the stages share (the kernel workdir and its launch directories); the settings reader |
@@ -52,7 +52,7 @@ Read in `pytorchsim/config.py` unless noted:
 | `TORCHSIM_TARGET` | `tpuv6e` | the machine: a name under `$TOGSIM_DIR/configs` or a YAML path; the compiler and TOGSim both read it |
 | `TORCHSIM_TIMING_MODE` | `0` | `1` times each launch on gem5 + TOGSim |
 | `TORCHSIM_FUNCTIONAL_MODE` | `1` | `0` skips Spike (outputs are not computed) |
-| `TORCHSIM_KVCACHE_LAYOUT` | `headwise` | `headwise` or `tokenwise`; checked when `config.py` loads |
+| `TORCHSIM_KVCACHE_LAYOUT` | `headwise` | `tokenwise` takes the tokenwise decode attention kernel |
 | `TORCHSIM_DUMP_PATH` | `$TORCHSIM_DIR/outputs` | per-kernel workdirs and Inductor's cache (`.torchinductor`) |
 | `TORCHSIM_LOG_PATH` | `$TORCHSIM_DIR/togsim_results` | TOGSim results, logs and traces |
 | `TORCHSIM_RUNTIME_DIR` | unset | node-local directory for launch tensors (`contract.runtime_dir`) |

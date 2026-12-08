@@ -7,6 +7,8 @@ import sys
 import yaml
 import logging
 
+from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
 CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
 CONFIG_KVCACHE_LAYOUT = os.environ.get("TORCHSIM_KVCACHE_LAYOUT", "headwise").strip() or "headwise"
@@ -28,14 +30,19 @@ CONFIG_TOGSIM_CONFIG_DIR = os.path.join(CONFIG_TOGSIM_DIR, "configs")
 
 
 def get_dump_path():
-    """TORCHSIM_DUMP_PATH, with Inductor's cache dir re-pointed under it; read on every call, so a path changed
-    mid-session moves both."""
-    dump_path = os.environ.get(
-        "TORCHSIM_DUMP_PATH",
-        default=os.path.join(CONFIG_TORCHSIM_DIR, "outputs"),
-    )
-    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(dump_path, ".torchinductor")
-    return dump_path
+    """TORCHSIM_DUMP_PATH (default $TORCHSIM_DIR/outputs), read on every call; it never moves Inductor's cache dir."""
+    return os.environ.get("TORCHSIM_DUMP_PATH", default=os.path.join(CONFIG_TORCHSIM_DIR, "outputs"))
+
+
+def _set_inductor_cache_dir():
+    """Inductor's cache dir under the dump path, once at import, unless the user set it: Inductor reads it at every
+    lookup and save, so moving it mid-compile saves a graph where no later lookup looks."""
+    said = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    if said is None or os.path.abspath(said) == os.path.abspath(default_cache_dir()):
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(get_dump_path(), ".torchinductor")
+
+
+_set_inductor_cache_dir()
 
 
 RUN_SETTINGS = {

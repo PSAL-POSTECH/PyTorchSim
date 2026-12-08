@@ -13,23 +13,24 @@ kernel to a RISC-V ELF and a tile-operation graph (TOG). A launch then runs on S
 ## State of the frontend
 
 The PyTorch side is being rebuilt stage by stage on torch 2.15 (PR #544). Built: the device and its
-DeviceInterface, the pre-grad pass, the preserved ops and npu's own decompositions, the post-grad passes. Not built yet:
-the rest of the frontend, scheduling and code generation, so a compile on npu stops at scheduling and the tests
-that need generated kernels do not run. main (`origin/pytorchsim-triton-backend`) is the reference each later
-stage ports from; nothing of it is kept in this tree until its stage writes it.
+DeviceInterface, the pre-grad pass, the preserved ops and npu's own decompositions, the post-grad passes, the extern
+refusal. Not built yet: the rest of the frontend, scheduling and code generation, so a compile on npu stops at
+scheduling and the tests that need generated kernels do not run. main (`origin/pytorchsim-triton-backend`) is the
+reference each later stage ports from; nothing of it is kept in this tree until its stage writes it.
 
 ## Every op runs on the NPU
 
 Work that runs on the host is absent from the TOG, so it is timed at zero and Spike never checks it; a model with
-such an op has not run on this NPU. Never let an op reach the CPU to make a test pass; if one cannot be removed,
-say so and name it.
+such an op has not run on this NPU. On npu an extern call (an op Inductor would hand to aten) is refused while
+lowering (`pytorchsim/frontend/inductor/extern.py`, `ExternOnNpu`), so it cannot pass silently. Never let an op
+reach the CPU to make a test pass; if one cannot be removed, say so and name it.
 
 ## Repo layout
 
 | Path | Purpose |
 |---|---|
 | `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend |
-| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass` and `GraphPasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it: `complex_to_real.py`, `should_reinplace_scatter.py`) |
+| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass` and `GraphPasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`extern.py`) |
 | `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler's contract modules, the target machine), `launcher.py` (the runner PTB's Triton driver launches through) |
 | `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
 | `pytorchsim/contract.py`, `config.py` | What the stages share (the kernel workdir and its launch directories); the settings reader |

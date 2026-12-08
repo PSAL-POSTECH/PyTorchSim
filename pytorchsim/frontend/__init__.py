@@ -4,6 +4,7 @@
     pregrad/       the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
     decomposition/ the ops npu preserves through AOTAutograd, and the decompositions only npu has
     postgrad/      the graph passes after AOTAutograd, Inductor's post_grad_custom_post_pass
+    inductor/      npu inside Inductor: the extern calls it refuses and the ops it lowers itself
 """
 
 import os
@@ -16,12 +17,13 @@ def install():
     global _installed
     if _installed:
         return
-    from pytorchsim.frontend import decomposition, dynamo, postgrad, pregrad
+    from pytorchsim.frontend import decomposition, dynamo, inductor, postgrad, pregrad
 
     dynamo.install()
     pregrad.install()
     decomposition.install()
     postgrad.install()
+    inductor.install()
     _installed = True
 
 

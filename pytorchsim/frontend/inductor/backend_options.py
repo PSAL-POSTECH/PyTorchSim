@@ -1,11 +1,12 @@
 """A kernel's triton_meta["backend_options"], which Inductor hands to PTB's Triton backend: the JSON spec of what
-the Triton IR does not say (each tensor's role, dtype and span, the grid, grid rule and launch axes, the scalars),
-the TOG flag and the machine file; TemplateMeta, a template kernel's triton_meta that adds them."""
+the Triton IR does not say (tensors' roles, dtypes and spans, the grid, grid rule and launch axes, the scalars),
+the TOG flag and machine file, of a live kernel or of tensors stated directly; TemplateMeta adds them to a template."""
 
 import json
 
 from torch._inductor.codegen.common import TensorArg
 from torch._inductor.virtualized import V
+from torch._prims_common import compute_required_storage_length
 
 from pytorchsim import config
 
@@ -13,7 +14,6 @@ from pytorchsim import config
 def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=(), scalar_values=None):
     """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as
     mutated is inout, another in or out by the kernel's buffers; its span is its layout's storage size."""
-    hint = V.graph.sizevars.optimization_hint
     buffers = kernel.args
     args = []
     for arg in buffers.python_argdefs()[2]:
@@ -23,8 +23,20 @@ def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=()
             role = "inout"
         else:
             role = "in" if arg.buffer in buffers.input_buffers else "out"
-        span = V.graph.get_buffer(arg.buffer).get_layout().storage_size()
-        args.append({"role": role, "dtype": str(arg.dtype).removeprefix("torch."), "shape": [int(hint(span))]})
+        args.append(tensor_arg(role, V.graph.get_buffer(arg.buffer).get_layout()))
+    return options(args, grid, parallel_axes, grid_rule, scalar_values)
+
+
+def tensor_arg(role, layout, view=False):
+    """A tensor of the spec: its role (in, out, inout), dtype and storage span in elements, `layout`'s storage
+    size, or for a `view` handed to a launch at its first element, its span from there."""
+    span = compute_required_storage_length(layout.size, layout.stride, 0) if view else layout.storage_size()
+    return {"role": role, "dtype": str(layout.dtype).removeprefix("torch."),
+            "shape": [int(V.graph.sizevars.optimization_hint(span))]}
+
+
+def options(args, grid, parallel_axes, grid_rule, scalar_values=None):
+    """The options of a kernel whose tensors are `args` (tensor_arg's), launched over `grid`."""
     spec = {"args": args, "grid": [int(g) for g in grid], "grid_rule": grid_rule,
             "parallel_axes": list(parallel_axes), "extra": {"scalar_values": scalar_values or {}}}
     return {"pytorchsim_spec": json.dumps(spec), "pytorchsim_tog": bool(config.pytorchsim_timing_mode),

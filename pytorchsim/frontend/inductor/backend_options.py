@@ -1,6 +1,6 @@
 """A kernel's triton_meta["backend_options"], which Inductor hands to PTB's Triton backend: the JSON spec of what
-the Triton IR does not say (tensors' roles, dtypes and spans, the grid, grid rule and launch axes, the scalars, no
-graph prefetch), the TOG flag and machine file, of a live kernel or of tensors stated directly; TemplateMeta."""
+the Triton IR does not say (tensors' roles, dtypes and spans, grid, grid rule, launch axes, scalars, no graph
+prefetch, what stays on chip), the TOG flag and machine file; TemplateMeta adds them to a template kernel."""
 
 import json
 
@@ -9,13 +9,15 @@ from torch._inductor.virtualized import V
 from torch._prims_common import compute_required_storage_length
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor import graph_memory
 
 
 def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=(), scalar_values=None):
     """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as
-    mutated is inout, another in or out by the kernel's buffers; its span is its layout's storage size."""
+    mutated is inout, another in or out by the kernel's buffers; its span is its layout's storage size. on_chip is
+    graph_memory's."""
     buffers = kernel.args
-    args = []
+    args, placed = [], []
     for arg in buffers.python_argdefs()[2]:
         if not isinstance(arg, TensorArg):
             continue
@@ -24,7 +26,8 @@ def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=()
         else:
             role = "in" if arg.buffer in buffers.input_buffers else "out"
         args.append(tensor_arg(role, V.graph.get_buffer(arg.buffer).get_layout()))
-    return options(args, grid, parallel_axes, grid_rule, scalar_values)
+        placed.append((arg.buffer, role))
+    return options(args, grid, parallel_axes, grid_rule, scalar_values, graph_memory.on_chip(placed))
 
 
 def tensor_arg(role, layout, view=False):
@@ -35,10 +38,13 @@ def tensor_arg(role, layout, view=False):
             "shape": [int(V.graph.sizevars.optimization_hint(span))]}
 
 
-def options(args, grid, parallel_axes, grid_rule, scalar_values=None):
-    """The options of a kernel whose tensors are `args` (tensor_arg's), launched over `grid`."""
+def options(args, grid, parallel_axes, grid_rule, scalar_values=None, on_chip=()):
+    """The options of a kernel whose tensors are `args` (tensor_arg's), launched over `grid`; `on_chip`, the
+    indices of the args it keeps in the scratchpad, is stated only when some argument stays on chip."""
     spec = {"args": args, "grid": [int(g) for g in grid], "grid_rule": grid_rule, "graph_prefetch": [],
             "parallel_axes": list(parallel_axes), "extra": {"scalar_values": scalar_values or {}}}
+    if on_chip:
+        spec["on_chip"] = list(on_chip)
     return {"pytorchsim_spec": json.dumps(spec), "pytorchsim_tog": bool(config.pytorchsim_timing_mode),
             "pytorchsim_target": config.CONFIG_MACHINE_FILE}
 

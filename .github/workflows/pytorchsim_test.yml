@@ -75,6 +75,7 @@ jobs:
           - tests/ops/view/test_view3D_2D.py
           - tests/system/test_breakdown_viewer.py
           - tests/system/test_generated_kernel_axes.py
+          - tests/system/test_graph_memory.py
           - tests/system/test_launch_dir.py
           - tests/system/test_launch_record.py
           - tests/system/test_npuwattch_json.py

@@ -12,21 +12,21 @@ kernel to a RISC-V ELF and a tile-operation graph (TOG). A launch then runs on S
 
 ## State of the frontend
 
-The PyTorch side is being rebuilt stage by stage on torch 2.15 (PR #544). Built: the device and its
-DeviceInterface, the pre-grad pass, the preserved ops and npu's own decompositions, the post-grad passes (npu's
-`device_custom_pass`), the extern refusal, the ops npu lowers itself, the configs its mm and conv templates are
-offered and the choice among mm's tiles, the scheduling and generated kernel (`NpuScheduling`, `NpuKernel`;
-`NpuWrapperCodegen`), and the path from a compiled graph to a run: each generated, template and `wrap_triton`
-kernel's spec to the compiler, the launcher, and a TOGSim session (`torch.npu.TOGSimulator`). Not built yet: a
-choice among a generated kernel's blocks. main (`origin/pytorchsim-triton-backend`) is the reference each later
-stage ports from; nothing of it is kept in this tree until its stage writes it.
+The PyTorch side runs on torch 2.15: the device and its DeviceInterface, the pre-grad pass, the preserved ops and
+npu's own decompositions, the post-grad passes (npu's `device_custom_pass`), the extern refusal, the ops npu lowers
+itself, the configs its mm and conv templates are offered and the choice among mm's tiles, the scheduling and
+generated kernel (`NpuScheduling`, `NpuKernel`; `NpuWrapperCodegen`), and the path from a compiled graph to a run:
+each generated, template and `wrap_triton` kernel's spec to the compiler, with the buffers its graph keeps on chip,
+the launcher, and a TOGSim session (`torch.npu.TOGSimulator`). A generated kernel takes one fixed block per axis:
+nothing chooses among its blocks.
 
 ## From a compiled graph to a run
 
 A kernel reaches the compiler through Inductor's own channel, `triton_meta["backend_options"]`, which
 `CachingAutotuner` merges into `triton.compile`'s options. `inductor/backend_options.py` builds them while the graph
 is live: `pytorchsim_spec` (JSON: each tensor's role, dtype and storage span, the grid, `grid_rule`, the launch
-axes, the scalars, `graph_prefetch`), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the machine file).
+axes, the scalars, `graph_prefetch` and `on_chip`), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the
+machine file).
 
 - **Generated kernel.** `NpuKernel.inductor_meta_per_kernel`, at the call upstream makes once `triton_meta` is set:
   its fixed grid over `x`, `grid_rule` false (a program starts at its piece of the split, not at `pid * block`).
@@ -48,8 +48,14 @@ axes, the scalars, `graph_prefetch`), `pytorchsim_tog` (timing mode) and `pytorc
 - **Launch record.** `NpuWrapperCodegen` writes `name_launch({parameter: buffer})` before each Triton kernel's call
   (the buffer of an inline view is its base's); the launch takes it, and its `launch.json` names each argument.
   A timed launch also leaves its kernel's `meta.json` once (each tensor's sizes and buffer), which npuwattch reads.
-- **Graph-level memory.** `graph_prefetch` is `[]` in every spec: no kernel's copy node holds an operand (the compiler's own
-  per-kernel choice is never taken).
+- **Graph-level memory.** `graph_prefetch` is `[]` in every spec: no kernel's copy node holds an operand (the
+  compiler's own per-kernel choice is never taken). `inductor/graph_memory.py` plans, once per graph from the
+  scheduler's final nodes, which buffers one npu kernel writes and later ones read stay in the scratchpad (XLA's
+  memory space assignment): taken by saved DMAs over interval length while the lane bytes held at every kernel fit
+  the compiler's resident budget (`contract/copy_node.resident_lane_bytes`, `resident_budget`). Readers state such
+  a buffer in `on_chip`, and its producer too unless a reader moves DRAM (an extern call, a `wrap_triton` kernel,
+  another device) or the graph returns it; the TOG moves none of it, the binary still does. A choice benchmarked
+  while lowering states none.
 
 A kernel with no fixed grid (a split scan) carries no spec and stops at its launch. The options are part of the
 generated source, so `NPUChoices.uuid` (Inductor's cache key) states the machine file, its contents and the timing
@@ -71,7 +77,8 @@ the rest and builds the fastest. conv keeps its first tile (upstream's conv lowe
   the choice once, and `run_launch` then simulates it alone (`launcher._measure`: `timing.run` as a
   benchmark; no Spike, never queued on an open session, TOGSim's results left in the launch directory, not in
   `togsim_results/` or npuwattch, and the names
-  `name_launch` left stay for the real launch), its cycles returned as Inductor's ms. A launch that does not simulate is inf.
+  `name_launch` left stay for the real launch), its cycles returned as Inductor's ms. A launch that does not
+  simulate is inf.
 - **Settings.** `benchmark_template_fusion = False` (`inductor/__init__.py`, process-wide): the tile is picked at
   lowering, and fusion follows `can_fuse`. `NPUDeviceInterface` answers `get_raw_stream` (0), `synchronize`
   (`torch.npu.synchronize`: the open session's device sync, else nothing to wait for), and `get_cache_system_info`
@@ -119,7 +126,7 @@ reach the CPU to make a test pass; if one cannot be removed, say so and name it.
 | Path | Purpose |
 |---|---|
 | `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend, and what the simulator asks of the device: `sim_address` and `sim_address_alignment` (a storage's range in simulated DRAM, `SimDram` in `third_party/openreg/csrc/memory.cpp`), `torch.npu`'s TOGSim session (`TOGSimulator`, `launch_kernel`, `launch_context`, `launch_model`, `get_tog_simulator` / `set_tog_simulator`, `synchronize`) is `pytorchsim/simulator/timing/session.py`'s, imported at first use |
-| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass`, `GraphPasses` and `GraphModulePasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it, run as npu's `device_custom_pass`: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`scheduling.py`, the `register_backend_for_device` call and `NpuScheduling`; `kernel.py`, `NpuKernel`; `wrapper.py`, `NpuWrapperCodegen`; `backend_options.py`, the spec and options a kernel hands the compiler; `extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: attention headwise and tokenwise, sort, topk, grouped_mm, depthwise conv; `templates/`, the configs the mm and conv templates are offered: `mm.py`, `conv.py`; `gemm_tiles.py`, the mm tiles this machine takes) |
+| `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass`, `GraphPasses` and `GraphModulePasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it, run as npu's `device_custom_pass`: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`scheduling.py`, the `register_backend_for_device` call and `NpuScheduling`; `kernel.py`, `NpuKernel`; `wrapper.py`, `NpuWrapperCodegen`; `backend_options.py`, the spec and options a kernel hands the compiler; `graph_memory.py`, the buffers a graph keeps on chip between kernels; `extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: attention headwise and tokenwise, sort, topk, grouped_mm, depthwise conv; `templates/`, the configs the mm and conv templates are offered: `mm.py`, `conv.py`; `gemm_tiles.py`, the mm tiles this machine takes) |
 | `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler's contract modules, the target machine), `launcher.py` (the runner PTB's Triton driver launches through, its `name_launch`, and npu's benchmarker) |
 | `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
 | `pytorchsim/contract.py`, `config.py` | What the stages share (the kernel workdir and its launch directories); the settings reader |

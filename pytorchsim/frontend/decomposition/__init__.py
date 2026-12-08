@@ -2,6 +2,7 @@
 decomposition, or none (remove_decompositions() would drop it for every device).
 
     preserved.py         the ops npu preserves through AOTAutograd
+    histc.py             histc as aten ops
 """
 
 import functools
@@ -10,9 +11,9 @@ import torch
 from torch._inductor.decomposition import decompositions, fast_random_decomps
 from torch.utils._pytree import tree_leaves
 
-from pytorchsim.frontend.decomposition import preserved
+from pytorchsim.frontend.decomposition import histc, preserved
 
-NPU_DECOMPOSITIONS = {}
+NPU_DECOMPOSITIONS = dict(histc.DECOMPOSITIONS)
 
 
 def install():

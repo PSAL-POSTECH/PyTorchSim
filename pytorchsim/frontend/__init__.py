@@ -2,7 +2,7 @@
 
     dynamo/        npu's DeviceInterface: the device questions Dynamo and Inductor ask
     pregrad/       the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
-    decomposition/ the ops npu preserves through AOTAutograd
+    decomposition/ the ops npu preserves through AOTAutograd, and the decompositions only npu has
 """
 
 import os

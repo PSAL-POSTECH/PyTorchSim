@@ -6,6 +6,7 @@ from .amp import get_amp_supported_dtype
 
 
 _initialized = False
+_SESSION = ("get_tog_simulator", "set_tog_simulator")
 _is_in_bad_fork = getattr(torch_openreg._C, "_isInBadFork", lambda: False)
 
 
@@ -71,6 +72,28 @@ def _lazy_init():
     _initialized = True
 
 
+def sim_address(tensor):
+    """The simulated DRAM address of `tensor`'s first element: its storage's range, given when the storage was
+    allocated and returned when it is freed, plus the tensor's byte offset in it. TOGSim places it there."""
+    if tensor.device.type != "npu":
+        raise ValueError(f"sim_address: a {tensor.device} tensor has no simulated DRAM address, only an npu one")
+    return torch_openreg._C._sim_address(tensor.data_ptr())
+
+
+def sim_address_alignment():
+    """Alignment in bytes of every storage's simulated DRAM range; a view's address may be less aligned."""
+    return torch_openreg._C._sim_address_alignment()
+
+
+def __getattr__(name):
+    """torch.npu's TOGSim session API, pytorchsim.simulator.timing.session's, imported at its first use."""
+    if name in _SESSION:
+        from pytorchsim.simulator.timing import session
+
+        return getattr(session, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _inductor_backend_init():
     """Inductor's hook, called at the first Inductor compile."""
     from pytorchsim import frontend
@@ -95,4 +118,6 @@ __all__ = [
     "manual_seed_all",
     "get_rng_state",
     "set_rng_state",
+    "sim_address",
+    "sim_address_alignment",
 ]

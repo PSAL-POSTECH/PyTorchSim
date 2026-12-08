@@ -1,6 +1,6 @@
 """npu refuses an op Inductor would hand to aten, which runs on the CPU outside the generated kernels where
-TOGSim times nothing; every such fallback goes through FallbackKernel.create. Two paths bypass it and are not
-refused here: the aten choice template autotuning offers for mm and conv, and collective kernels."""
+TOGSim times nothing; every such fallback goes through FallbackKernel.create. Collective kernels bypass it and
+are not refused here."""
 
 import functools
 

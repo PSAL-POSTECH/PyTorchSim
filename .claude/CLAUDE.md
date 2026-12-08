@@ -26,7 +26,7 @@ stage ports from; nothing of it is kept in this tree until its stage writes it.
 A kernel reaches the compiler through Inductor's own channel, `triton_meta["backend_options"]`, which
 `CachingAutotuner` merges into `triton.compile`'s options. `inductor/backend_options.py` builds them while the graph
 is live: `pytorchsim_spec` (JSON: each tensor's role, dtype and storage span, the grid, `grid_rule`, the launch
-axes, the scalars), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the machine file).
+axes, the scalars, `graph_prefetch`), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the machine file).
 
 - **Generated kernel.** `NpuKernel.inductor_meta_per_kernel`, at the call upstream makes once `triton_meta` is set:
   its fixed grid over `x`, `grid_rule` false (a program starts at its piece of the split, not at `pid * block`).
@@ -48,6 +48,8 @@ axes, the scalars), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the 
 - **Launch record.** `NpuWrapperCodegen` writes `name_launch({parameter: buffer})` before each Triton kernel's call
   (the buffer of an inline view is its base's); the launch takes it, and its `launch.json` names each argument.
   A timed launch also leaves its kernel's `meta.json` once (each tensor's sizes and buffer), which npuwattch reads.
+- **Graph-level memory.** `graph_prefetch` is `[]` in every spec: no kernel's copy node holds an operand (the compiler's own
+  per-kernel choice is never taken).
 
 A kernel with no fixed grid (a split scan) carries no spec and stops at its launch. The options are part of the
 generated source, so `NPUChoices.uuid` (Inductor's cache key) states the machine file, its contents and the timing

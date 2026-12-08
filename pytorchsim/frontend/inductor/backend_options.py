@@ -1,6 +1,6 @@
 """A kernel's triton_meta["backend_options"], which Inductor hands to PTB's Triton backend: the JSON spec of what
-the Triton IR does not say (tensors' roles, dtypes and spans, the grid, grid rule and launch axes, the scalars),
-the TOG flag and machine file, of a live kernel or of tensors stated directly; TemplateMeta adds them to a template."""
+the Triton IR does not say (tensors' roles, dtypes and spans, the grid, grid rule and launch axes, the scalars, no
+graph prefetch), the TOG flag and machine file, of a live kernel or of tensors stated directly; TemplateMeta."""
 
 import json
 
@@ -37,7 +37,7 @@ def tensor_arg(role, layout, view=False):
 
 def options(args, grid, parallel_axes, grid_rule, scalar_values=None):
     """The options of a kernel whose tensors are `args` (tensor_arg's), launched over `grid`."""
-    spec = {"args": args, "grid": [int(g) for g in grid], "grid_rule": grid_rule,
+    spec = {"args": args, "grid": [int(g) for g in grid], "grid_rule": grid_rule, "graph_prefetch": [],
             "parallel_axes": list(parallel_axes), "extra": {"scalar_values": scalar_values or {}}}
     return {"pytorchsim_spec": json.dumps(spec), "pytorchsim_tog": bool(config.pytorchsim_timing_mode),
             "pytorchsim_target": config.CONFIG_MACHINE_FILE}

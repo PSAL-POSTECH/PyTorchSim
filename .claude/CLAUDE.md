@@ -4,17 +4,20 @@ A map for development sessions; user-facing docs are `README.md`.
 
 ## What this repo is
 
-PyTorchSim simulates an NPU under `torch.compile`. The `openreg` device (PrivateUse1, `device/`) takes the graph,
-and PyTorchSim-Triton-Backend (the compiler, a separate repository pinned in `third_party/`) lowers each Triton
-kernel to a RISC-V ELF and a tile-operation graph (TOG). A launch then runs on Spike (values) and, with
-`TORCHSIM_TIMING_MODE=1`, gem5 (tile cycles) and TOGSim (the machine's timeline).
+PyTorchSim simulates an NPU under `torch.compile`. The `npu` device (PrivateUse1, `device/`) takes the graph,
+PyTorchSim's frontend (`pytorchsim/frontend/`) is where npu plugs into Inductor, and PyTorchSim-Triton-Backend
+(the compiler, a separate repository pinned in `third_party/`) lowers each Triton kernel to a RISC-V ELF and a
+tile-operation graph (TOG). A launch then runs on Spike (values) and, with `TORCHSIM_TIMING_MODE=1`, gem5 (tile
+cycles) and TOGSim (the machine's timeline).
 
 ## State of the frontend
 
 The PyTorch side is being rebuilt stage by stage on torch 2.15 (PR #544). Built: the launch path
-(`pytorchsim/backend/`, `pytorchsim/simulator/`), the settings, and the device, registered as `openreg`. Not built yet: the frontend's layers, scheduling and code generation, so nothing compiles for npu and
-the tests that need generated kernels do not run. main (`origin/pytorchsim-triton-backend`) is the reference each
-later stage ports from; nothing of it is kept in this tree until its stage writes it.
+(`pytorchsim/backend/`, `pytorchsim/simulator/`), the settings, the device, registered as npu, and the hook
+that calls the frontend. Not built yet: the rest of the frontend, scheduling and code generation, so
+a compile on npu stops at scheduling and the tests that need generated kernels do not run. main
+(`origin/pytorchsim-triton-backend`) is the reference each later stage ports from; nothing of it is kept in this
+tree until its stage writes it.
 
 ## Every op runs on the NPU
 
@@ -26,7 +29,7 @@ say so and name it.
 
 | Path | Purpose |
 |---|---|
-| `device/` | The `openreg` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device` |
+| `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend |
 | `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order, and no layer is written yet (the floor `__init__.py` holds only `install()`) |
 | `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler in a subprocess, the target machine), `compiler_input.py` (Inductor's module and the KernelSpec handed to it), `launcher.py` (the runner PTB's Triton driver launches through) |
 | `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |

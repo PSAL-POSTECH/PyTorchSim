@@ -10,22 +10,13 @@ import os
 from filelock import FileLock
 
 from pytorchsim import config
-from pytorchsim.backend import compiler_input, config_pick, launch_hooks
+from pytorchsim.backend import compiler_input
 from pytorchsim.simulator import functional, timing, wallclock
 
 logger = config.setup_logger()
 
 LOCK_TIMEOUT = 600
 _AXES = ("x", "y", "z")
-
-
-class Launch:
-    """What launch_hooks observers see of a launch: the kernel, where its object is, and its meta."""
-
-    def __init__(self, kernel_name, workdir, meta):
-        self.kernel_name = kernel_name
-        self.workdir = workdir
-        self.meta = meta
 
 
 def install():
@@ -41,28 +32,24 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
     meta = _get_meta(manifest, grid, args)
-    launch = Launch(manifest["name"], workdir, meta)
-    if config_pick.measuring():
-        config_pick.report(_simulate_alone(workdir, meta, args))
-        return None
-    launch_hooks.notify_launch(launch, args)
+    kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
-        with wallclock.span(wallclock.SPIKE, launch.kernel_name):
+        with wallclock.span(wallclock.SPIKE, kernel_name):
             written = functional.run(workdir, meta, args)
-        logger.info("[Spike] %s wrote %s", launch.kernel_name, written)
+        logger.info("[Spike] %s wrote %s", kernel_name, written)
     else:
         logger.warning("[Spike] %s: functional mode is off, so the output tensors keep "
-                       "whatever they held", launch.kernel_name)
+                       "whatever they held", kernel_name)
 
     if not config.pytorchsim_timing_mode:
-        logger.warning("[timing] %s: timing mode is off, so no cycles are reported", launch.kernel_name)
+        logger.warning("[timing] %s: timing mode is off, so no cycles are reported", kernel_name)
         return None
-    result = timing.run(workdir, meta, args, launch_hooks.take_call_names(len(args)))
+    result = timing.run(workdir, meta, args, None)
     if result is None:
         logger.info("[TOGSim] %s queued on the open TOGSimulator; the stream's cycles are reported "
-                    "when the simulator closes", launch.kernel_name)
+                    "when the simulator closes", kernel_name)
     else:
-        logger.info("[TOGSim] %s simulated: %d cycles", launch.kernel_name, result["total_cycles"])
+        logger.info("[TOGSim] %s simulated: %d cycles", kernel_name, result["total_cycles"])
     return result
 
 
@@ -79,23 +66,6 @@ def _store_meta(workdir, meta, args, names):
     with open(path + ".tmp", "w") as f:
         json.dump(stored, f)
     os.replace(path + ".tmp", path)
-
-
-def _simulate_alone(workdir, meta, args):
-    """TOGSim cycles of this launch run alone (a configuration being timed): inf when it does not simulate."""
-    from pytorchsim import contract
-    from pytorchsim.backend import template_timing
-
-    try:
-        timing.write_cycle_tables(workdir, meta)
-        mine = contract.link_shared(workdir, timing.SHARED)
-        timing.write_shape(workdir, meta, args)
-        timing.write_tensors(workdir)
-        return timing.simulate_standalone(workdir, mine, template_timing._records(workdir, meta),
-                                          autotune_mode=True)["total_cycles"]
-    except (RuntimeError, FileNotFoundError) as exc:
-        logger.info("[select] %s: %s", meta["kernel_name"], exc)
-        return float("inf")
 
 
 def _get_workdir(binary, kernel_object, manifest, artifacts):
@@ -139,7 +109,6 @@ def _get_meta(manifest, grid, args):
         "template_grid": None,
         "launch_grid": tuple(int(g) for g in grid),
         "launch_extents": [int(grid[_AXES.index(a)]) for a in axes],
-        "user_kernel": launch_hooks.user_kernel_of(manifest["name"]),
         "scalars": [dict(x) for x in manifest.get("scalars", ())],
         "constexprs": dict(manifest.get("constexprs", {})),
     }

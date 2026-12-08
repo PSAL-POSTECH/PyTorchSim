@@ -63,12 +63,12 @@ toolchain changes, in the order they were hit:
                   walks the grid in its own wrapper, so there is no such
                   channel, and the kernel was refused: "kernel uses
                   triton_helpers.{exclusive_scan_decoupled_lookback_64}, which
-                  lives in torch and the tnpu venv has no torch".  It is
-                  answered where Inductor asks -- NPUChoices.reduction_split_
-                  factor pins the split at 1, because splitting buys
-                  parallelism across blocks that run at the same time.  The
-                  scan is then the ordinary looped form, associative_scan plus
-                  a carry, which this route already runs.
+                  lives in torch and the tnpu venv has no torch".  The answer
+                  is where Inductor asks, the choices' reduction_split_factor:
+                  a split of 1, because splitting buys parallelism across
+                  blocks that run at the same time.  The scan is then the
+                  ordinary looped form, associative_scan plus a carry, which
+                  this route already runs.
 
 THERE USED TO BE AN --eager-splice FLAG HERE and it is gone.  It declined
 MASKED_SCATTER_WITH_INDEX so the splice fell back to aten -- right values, no

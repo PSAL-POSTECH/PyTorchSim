@@ -6,12 +6,6 @@ import logging
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
 #: How many Spike processes a launch's grid is split across; empty lets the launcher choose.
 CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
-#: How grouped_mm runs a MoE's experts -- "pergroup" (the default: a program a group with rows, its weight read
-#: once) or "megablox" (torch_xla's Pallas gmm on v6e: a program a (row tile, group) visit, the weight read again
-#: at each, the whole row tile computed).
-CONFIG_GROUPED_MM_STRUCTURE = os.environ.get("TORCHSIM_GROUPED_MM_STRUCTURE", "pergroup").strip() or "pergroup"
-if CONFIG_GROUPED_MM_STRUCTURE not in ("pergroup", "megablox"):
-    raise ValueError(f"TORCHSIM_GROUPED_MM_STRUCTURE={CONFIG_GROUPED_MM_STRUCTURE!r}: pergroup or megablox")
 #: How the harness lays out a decode's KV cache and the decode kernel reads it: "headwise" (default,
 #: [B, H, S, D], a program a KV head) or "tokenwise" (ragged paged attention's pages [S, K and V of every
 #: head, D], read in place, a program a sequence).
@@ -51,13 +45,7 @@ def get_dump_path():
 RUN_SETTINGS = {
     "pytorchsim_functional_mode": ("TORCHSIM_FUNCTIONAL_MODE", 1, int),
     "pytorchsim_timing_mode": ("TORCHSIM_TIMING_MODE", 0, int),
-    "pytorchsim_functional_verify_per_kernel": ("TORCHSIM_FUNCTIONAL_VERIFY_PER_KERNEL", 0, int),
-    "codegen_autotune_template_topk": ("TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK", 4, int),
-    "codegen_mapping_strategy": ("TORCHSIM_CODEGEN_MAPPING_STRATEGY", "autotune", str),
-    "codegen_external_mapping_file": ("TORCHSIM_CODEGEN_EXTERNAL_MAPPING_FILE", "", str),
 }
-
-MAPPING_STRATEGIES = ("heuristic", "autotune", "external-then-heuristic", "external-then-autotune")
 
 _machine_settings_cache = {}
 
@@ -95,25 +83,6 @@ def _run_setting(name):
     return default
 
 
-def _mapping_strategy():
-    got = _run_setting("codegen_mapping_strategy")
-    if got not in MAPPING_STRATEGIES:
-        raise ValueError(f"codegen_mapping_strategy {got!r} ({run_setting_source('codegen_mapping_strategy')}) "
-                         f"is none of {', '.join(MAPPING_STRATEGIES)}")
-    return got
-
-
-def _external_mapping_file():
-    """The external mapping file, absolute: a relative path the machine file states is its
-    directory's, one TORCHSIM_CODEGEN_EXTERNAL_MAPPING_FILE states is the working directory's."""
-    got = _run_setting("codegen_external_mapping_file")
-    if not got:
-        return ""
-    if run_setting_source("codegen_external_mapping_file") == "machine" and not os.path.isabs(got):
-        got = os.path.join(os.path.dirname(machine_settings()[1]), got)
-    return os.path.abspath(got)
-
-
 def __getattr__(name):
     """The settings read on each access: TORCHSIM_TARGET names a TOGSim machine file
     ($TOGSIM_DIR/configs/<name>.yml) or a path to one, which the compiler compiles for and TOGSim times on."""
@@ -130,12 +99,6 @@ def __getattr__(name):
         with open(compiler_bridge.target().file) as f:
             return yaml.safe_load(f)["num_cores"]
 
-    if name == "pytorchsim_functional_verify_per_kernel":
-        return bool(_run_setting(name)) and bool(_run_setting("pytorchsim_functional_mode"))
-    if name == "codegen_mapping_strategy":
-        return _mapping_strategy()
-    if name == "codegen_external_mapping_file":
-        return _external_mapping_file()
     if name in RUN_SETTINGS:
         return _run_setting(name)
 

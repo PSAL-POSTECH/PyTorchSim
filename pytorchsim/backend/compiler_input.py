@@ -1,8 +1,6 @@
 """What the compiler is handed for one kernel: Inductor's module, unrewritten, and the KernelSpec file
-beside it (`write`); store_meta keeps the codegen metadata (meta.json), which a cache hit reads its
-tuned blocks back from."""
+beside it (`write`)."""
 
-import json
 import os
 
 from pytorchsim import contract
@@ -99,8 +97,7 @@ def spec_signature(meta):
             continue
         if v is None:
             raise SpecIncomplete(
-                f"{meta['kernel_name']}: block size {k} is unset "
-                f"(fixed_config_for leaves reduction blocks unset on purpose)")
+                f"{meta['kernel_name']}: block size {k} is unset")
         constexprs[k] = v
         signature[k] = "constexpr"
     return signature, constexprs
@@ -185,57 +182,4 @@ def write(src_code, meta, path, recorded=None, scalars=None):
     return path
 
 
-def spec_json(meta):
-    """The kernel's spec in the compiler's JSON_FIELDS form (contract/kernel_spec), as the PTB Triton backend
-    takes it in the pytorchsim_spec option: what its Triton IR does not hold. The kernel's name, signature
-    and each tensor's name and dtype are the IR's; each tensor is stated by role and storage span, in order."""
-    missing = [a["name"] for a in meta["args"] if not a["numel"]]
-    if missing:
-        raise SpecIncomplete(f"{meta['kernel_name']}: no numel for {missing} -- "
-                             f"collect_meta could not resolve them from V.graph")
-    scalars = scalar_args(meta)
-    return json.dumps(spec_dict(
-        [(a["role"], a["numel"], _UNSIGNED.get(a.get("dtype"))) for a in meta["args"]], contract.grid_xyz(meta),
-        list(graph_prefetch(meta)), list(contract.launch_axes(meta)),
-        {"scalar_args": [[n, c] for n, c, _ in scalars],
-         "scalar_values": {n: v for n, _, v in scalars if v is not None}}))
-
-
-def backend_options(spec):
-    """The Triton backend's options for a kernel whose spec JSON is `spec`: the spec, whether the compile builds the
-    TOG (timing mode), and the machine TORCHSIM_TARGET names, which the compile otherwise takes from its environment."""
-    from pytorchsim import config
-    return {"pytorchsim_spec": spec, "pytorchsim_tog": bool(config.pytorchsim_timing_mode),
-            "pytorchsim_target": compiler_bridge.target().file}
-
-
-_UNSIGNED = {"uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64"}
-"""The dtypes a spec must state: Triton IR spells an unsigned pointer as its signed width (!tt.ptr<i8>)."""
-
-
-def spec_dict(tensors, grid, held=(), axes=("x",), extra=None):
-    """A JSON spec: `tensors` as (role, numel[, dtype]) per pointer parameter in order (a dtype only where the IR
-    cannot say it), the default launch `grid`, the tensor indices held, the axes the launch spreads over."""
-    return {"args": [dict({"role": t[0], "shape": [t[1]]}, **({"dtype": t[2]} if len(t) > 2 and t[2] else {}))
-                     for t in tensors], "grid": list(grid), "grid_rule": True,
-            "graph_prefetch": list(held), "parallel_axes": list(axes), "extra": extra or {}}
-
-
 META_JSON = "meta.json"
-
-
-def store_meta(workdir, meta):
-    """Persist codegen metadata beside the artifacts, so the timing step can
-    run standalone."""
-    with open(os.path.join(workdir, META_JSON), "w") as f:
-        json.dump(meta, f, indent=2)
-
-
-def load_tuned_blocks(workdir, meta):
-    """Give `meta` the blocks its build in `workdir` settled on: the fixed_config store_meta wrote
-    after the autotune retries, which a cache hit's caller still holds untuned."""
-    with open(os.path.join(workdir, META_JSON)) as f:
-        stored = json.load(f)
-    if "fixed_config" in stored:
-        meta["fixed_config"] = stored["fixed_config"]
-    return meta

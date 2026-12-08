@@ -111,7 +111,7 @@ def copy_node_handles(workdir, mine):
 
 def build_launch_record(meta, args, names=None):
     """Which call a launch was: the kernel, and per argument its parameter name, the buffer the wrapper's call
-    names (`names`, codegen's torchsim_arg_names), and a tensor's shape, stride, dtype and address."""
+    names (`names`), and a tensor's shape, stride, dtype and address."""
     import torch
     params = list(meta.get("call_params", ()))
     out = []

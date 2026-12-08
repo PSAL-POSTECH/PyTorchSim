@@ -1,6 +1,6 @@
 """npu's Inductor backend: NpuScheduling, upstream's Triton scheduling with each kernel planned at codegen (the
 pointwise axes split over the machine's cores, one block per axis within the scratchpad) and no fusion of nodes
-whose axes do not nest; upstream's Python wrapper, no-op device overrides, the post-grad passes as custom pass."""
+whose axes do not nest; NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
 import math
 
@@ -14,7 +14,6 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
-from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL, DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
@@ -24,6 +23,7 @@ from torch._inductor.virtualized import V
 from pytorchsim import config
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
+from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
 
 
 def split(lengths, cores):
@@ -121,11 +121,11 @@ class NpuScheduling(TritonScheduling):
 
 
 def install():
-    """Register npu with Inductor: NpuScheduling and upstream's wrapper, no-op device overrides, the post-grad
+    """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
     passes for npu graphs; and keep every axis of a kernel its own (up to three pointwise, process-wide)."""
     from pytorchsim.frontend.postgrad import PASSES
 
-    register_backend_for_device("npu", NpuScheduling, PythonWrapperCodegen, device_custom_pass=PASSES)
+    register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3

@@ -1,7 +1,6 @@
-"""What npu adds inside Inductor: scheduling.py, its backend registration and NpuScheduling, which plans each
-generated kernel; kernel.py, NpuKernel, that kernel; backend_options.py, what a kernel tells PTB; extern.py, the
-extern calls it refuses; lowering.py and triton_kernels/, the ops it lowers itself; templates/, the one config each
-of its mm and conv templates is offered."""
+"""What npu adds inside Inductor: scheduling.py, NpuScheduling and its registration; kernel.py, NpuKernel; wrapper.py,
+NpuWrapperCodegen (a wrap_triton kernel's spec); backend_options.py, what a kernel tells PTB; extern.py; lowering.py
+and triton_kernels/, the ops it lowers itself; templates/, the mm and conv configs."""
 
 
 def install():

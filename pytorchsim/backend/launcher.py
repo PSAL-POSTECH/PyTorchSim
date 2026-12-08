@@ -20,6 +20,7 @@ LOCK_TIMEOUT = 600
 _AXES = ("x", "y", "z")
 META_JSON = "meta.json"
 _MEASURED = threading.local()
+_named = []
 
 
 def install():
@@ -43,6 +44,11 @@ def benchmark(benchmarker, fn, *, warmup, rep, **kwargs):
     return sum(cycles) * 1e-6 if cycles else float("inf")
 
 
+def name_launch(names):
+    """The generated wrapper's line before a Triton kernel's call: {parameter: buffer} of the launch that follows."""
+    _named[:] = [names]
+
+
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
     """One launch over `grid`: Spike first, so the tensors hold real values even if TOGSim fails, then (timing
     mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open simulator."""
@@ -52,6 +58,8 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     if getattr(_MEASURED, "cycles", None) is not None:
         _MEASURED.cycles.append(_measure(workdir, meta, args))
         return None
+    named = _named.pop() if _named else {}
+    names = [named.get(p) for p in meta["call_params"]]
     kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
         with wallclock.span(wallclock.SPIKE, kernel_name):
@@ -64,7 +72,8 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     if not config.pytorchsim_timing_mode:
         logger.warning("[timing] %s: timing mode is off, so no cycles are reported", kernel_name)
         return None
-    result = timing.run(workdir, meta, args, None)
+    _store_meta(workdir, meta, args, names)
+    result = timing.run(workdir, meta, args, names)
     if result is None:
         logger.info("[TOGSim] %s queued on the open TOGSimulator; the stream's cycles are reported "
                     "when the simulator closes", kernel_name)

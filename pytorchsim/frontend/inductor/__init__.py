@@ -1,6 +1,6 @@
 """What npu adds inside Inductor: scheduling.py, NpuScheduling and its registration; kernel.py, NpuKernel; wrapper.py,
-NpuWrapperCodegen (a wrap_triton kernel's spec); backend_options.py, what a kernel tells PTB; extern.py; lowering.py
-and triton_kernels/, the ops it lowers itself; templates/, the mm and conv configs."""
+NpuWrapperCodegen (a wrap_triton kernel's spec, each launch's buffer names); backend_options.py, what a kernel tells
+PTB; extern.py; lowering.py and triton_kernels/, the ops it lowers itself; templates/, the mm and conv configs."""
 
 
 def install():

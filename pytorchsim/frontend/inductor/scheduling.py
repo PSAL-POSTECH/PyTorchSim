@@ -22,6 +22,7 @@ from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 
 
@@ -88,6 +89,11 @@ class NpuScheduling(TritonScheduling):
 
     can_fuse_vertical = can_fuse
     can_fuse_horizontal = can_fuse
+
+    def _codegen_single_template(self, kernel, *args, **kwargs):
+        """Upstream's, the kernel's triton_meta preset so PTB's options join it when its decorator renders."""
+        kernel.triton_meta = TemplateMeta(kernel)
+        return super()._codegen_single_template(kernel, *args, **kwargs)
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
         """One kernel, planned here: the split of its pointwise axes over the cores, a block per axis within the

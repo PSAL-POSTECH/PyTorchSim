@@ -15,11 +15,13 @@ class NPUChoices(InductorChoices):
     """Inductor's choices on npu: the conv config of this machine, and an mm only its Triton template can take."""
 
     def uuid(self):
-        """The hash of the files that decide the configs, and the machine they are for."""
+        """The hash of the files that decide the configs, the machine they are for, and the timing mode, which a
+        kernel's backend_options state: Inductor's cache must not hand a kernel built without a TOG to a timed run."""
         here = os.path.dirname(__file__)
         files = [os.path.join(os.path.dirname(here), "gemm_tiles.py")]
         files += [os.path.join(here, f) for f in sorted(os.listdir(here)) if f.endswith(".py")]
-        return ("npu_choices", get_hash_for_files(tuple(files), str(config.CONFIG_MACHINE_FILE)).hex())
+        said = f"{config.CONFIG_MACHINE_FILE} timing={config.pytorchsim_timing_mode}"
+        return ("npu_choices", get_hash_for_files(tuple(files), said).hex())
 
     def get_config_heuristics(self, device_type="cuda"):
         """On npu, NPUConvConfigHeuristic, whose conv configs upstream's get_conv_configs asks for."""

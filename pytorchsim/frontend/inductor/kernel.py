@@ -5,6 +5,9 @@ import math
 
 from torch._inductor.codegen.triton import TritonKernel
 from torch._inductor.runtime import triton_heuristics
+from torch._inductor.virtualized import V
+
+from pytorchsim.frontend.inductor.backend_options import backend_options
 
 
 class NpuKernel(TritonKernel):
@@ -23,10 +26,17 @@ class NpuKernel(TritonKernel):
         return triton_heuristics.FixedGrid if self.npu_split else super()._get_grid_type()
 
     def inductor_meta_per_kernel(self):
-        """Upstream's, and the grid: the programs of every split axis folded into one dimension."""
+        """Upstream's, and the grid: the programs of every split axis folded into one dimension. At upstream's
+        second call, the kernel's triton_meta set, PTB's options join it: that grid over x, which no axis'
+        blocks cover (grid_rule false), and each range tree's numel."""
         meta = super().inductor_meta_per_kernel()
         if self.npu_split:
             meta["fixed_grid"] = [math.prod(programs for programs, _ in self.npu_split.values()), 1, 1]
+            if self.triton_meta is not None:
+                hint = V.graph.sizevars.optimization_hint
+                self.triton_meta["backend_options"] = backend_options(
+                    self, meta["fixed_grid"], ["x"], False, self.inductor_meta["mutated_arg_names"],
+                    {f"{tree.prefix}numel": int(hint(tree.numel)) for tree in self.active_range_trees()})
         return meta
 
     def iteration_ranges_get_pid(self, entry):

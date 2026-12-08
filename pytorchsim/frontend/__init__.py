@@ -1,7 +1,8 @@
 """What PyTorchSim plugs into torch.compile, one package per layer it meets:
 
-    dynamo/      npu's DeviceInterface: the device questions Dynamo and Inductor ask
-    pregrad/     the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
+    dynamo/        npu's DeviceInterface: the device questions Dynamo and Inductor ask
+    pregrad/       the graph passes before AOTAutograd, Inductor's pre_grad_custom_pass
+    decomposition/ the ops npu preserves through AOTAutograd
 """
 
 import os
@@ -14,10 +15,11 @@ def install():
     global _installed
     if _installed:
         return
-    from pytorchsim.frontend import dynamo, pregrad
+    from pytorchsim.frontend import decomposition, dynamo, pregrad
 
     dynamo.install()
     pregrad.install()
+    decomposition.install()
     _installed = True
 
 

@@ -9,12 +9,15 @@ from pytorchsim.backend.compiler_bridge import compiler_contract
 
 
 def install():
-    """Put every op npu lowers itself in user_lowerings."""
+    """Put every op npu lowers itself in user_lowerings; TORCHSIM_KVCACHE_LAYOUT picks the attention
+    variant."""
     from pytorchsim.frontend.inductor import lowering
 
-    from . import depthwise_conv, grouped_mm, sort, topk
+    from . import attention, attention_tokenwise, depthwise_conv, grouped_mm, sort, topk
 
-    lowering.install([grouped_mm.GROUPED_MM, sort.SORT, topk.TOPK, depthwise_conv.DEPTHWISE])
+    tokenwise = config.CONFIG_KVCACHE_LAYOUT == "tokenwise"
+    lowering.install([attention_tokenwise.TOKENWISE_SDPA if tokenwise else attention.FUSED_SDPA,
+                      grouped_mm.GROUPED_MM, sort.SORT, topk.TOPK, depthwise_conv.DEPTHWISE])
 
 
 def fits_scratchpad(tiles):

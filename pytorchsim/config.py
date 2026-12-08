@@ -48,7 +48,11 @@ _set_inductor_cache_dir()
 RUN_SETTINGS = {
     "pytorchsim_functional_mode": ("TORCHSIM_FUNCTIONAL_MODE", 1, int),
     "pytorchsim_timing_mode": ("TORCHSIM_TIMING_MODE", 0, int),
+    "codegen_mapping_strategy": ("TORCHSIM_CODEGEN_MAPPING_STRATEGY", "heuristic", str),
+    "codegen_autotune_template_topk": ("TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK", 4, int),
 }
+
+MAPPING_STRATEGIES = ("heuristic", "autotune")
 
 _machine_file_cache = {}
 
@@ -96,6 +100,15 @@ def _run_setting(name):
     return default
 
 
+def _mapping_strategy():
+    """How a template's tile is chosen: "heuristic", the first tile; "autotune", the top k timed on TOGSim."""
+    got = _run_setting("codegen_mapping_strategy")
+    if got not in MAPPING_STRATEGIES:
+        raise ValueError(f"codegen_mapping_strategy {got!r} ({run_setting_source('codegen_mapping_strategy')}) "
+                         f"is none of {', '.join(MAPPING_STRATEGIES)}")
+    return got
+
+
 def __getattr__(name):
     """The settings read on each access: TORCHSIM_TARGET names a TOGSim machine file
     ($TOGSIM_DIR/configs/<name>.yml) or a path to one, which the compiler compiles for and TOGSim times on."""
@@ -108,6 +121,8 @@ def __getattr__(name):
         from pytorchsim.backend import compiler_bridge
         return compiler_bridge.target().file
 
+    if name == "codegen_mapping_strategy":
+        return _mapping_strategy()
     if name in RUN_SETTINGS:
         return _run_setting(name)
 

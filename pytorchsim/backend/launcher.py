@@ -1,11 +1,13 @@
 """The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the ELF and
-kernel.json it is handed become a workdir, and the launch runs on Spike and, in timing mode, TOGSim."""
+kernel.json it is handed become a workdir, and the launch runs on Spike and, in timing mode, TOGSim. Inductor's
+benchmarker for npu (benchmark) times a choice's launch on TOGSim alone."""
 
 import base64
 import hashlib
 import json
 import math
 import os
+import threading
 
 from filelock import FileLock
 
@@ -17,13 +19,28 @@ logger = config.setup_logger()
 LOCK_TIMEOUT = 600
 _AXES = ("x", "y", "z")
 META_JSON = "meta.json"
+_MEASURED = threading.local()
 
 
 def install():
-    """Register run_launch as the runner of PTB's Triton driver."""
+    """Register run_launch as the runner of PTB's Triton driver, and benchmark as Inductor's benchmarker for npu."""
+    from torch._inductor.runtime.benchmarking import register_benchmarker
     from triton.backends.pytorchsim.driver import set_launcher
 
     set_launcher(run_launch)
+    register_benchmarker("npu", benchmark, override=True)
+
+
+def benchmark(benchmarker, fn, *, warmup, rep, **kwargs):
+    """fn's launches, each run once on TOGSim alone: their cycles, as Inductor's ms (only the order is read); inf
+    when nothing was timed. One call: a simulated launch takes the same cycles every time."""
+    _MEASURED.cycles = []
+    try:
+        fn()
+        cycles = _MEASURED.cycles
+    finally:
+        _MEASURED.cycles = None
+    return sum(cycles) * 1e-6 if cycles else float("inf")
 
 
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
@@ -32,6 +49,9 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
     meta = _get_meta(manifest, grid, args)
+    if getattr(_MEASURED, "cycles", None) is not None:
+        _MEASURED.cycles.append(_measure(workdir, meta, args))
+        return None
     kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
         with wallclock.span(wallclock.SPIKE, kernel_name):
@@ -51,6 +71,16 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     else:
         logger.info("[TOGSim] %s simulated: %d cycles", kernel_name, result["total_cycles"])
     return result
+
+
+def _measure(workdir, meta, args):
+    """The cycles of a launch being benchmarked: timing.run as a benchmark (TOGSim alone, never queued on an open
+    session, no log or npuwattch entry), no Spike (its operands are random); inf when it does not simulate."""
+    try:
+        return timing.run(workdir, meta, args, benchmark=True)["total_cycles"]
+    except (RuntimeError, FileNotFoundError) as e:
+        logger.warning("[select] %s not timed: %s", meta["kernel_name"], e)
+        return float("inf")
 
 
 def _store_meta(workdir, meta, args, names):

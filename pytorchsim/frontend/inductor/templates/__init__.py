@@ -1,5 +1,6 @@
-"""The one config each of npu's templates is offered: mm.py (mm, bmm, addmm, baddbmm) and conv.py (conv, through
-NPUChoices' config heuristic); this machine's first tile, and for mm no aten choice on npu."""
+"""The configs npu's templates are offered: mm.py (mm, bmm, addmm, baddbmm), this machine's first tile or its top k
+for upstream's selection to time, and no aten choice on npu; conv.py (conv, through NPUChoices' config heuristic),
+the first tile."""
 
 import os
 
@@ -15,12 +16,15 @@ class NPUChoices(InductorChoices):
     """Inductor's choices on npu: the conv config of this machine, and an mm only its Triton template can take."""
 
     def uuid(self):
-        """The hash of the files that decide the configs, the machine they are for, and the timing mode, which a
-        kernel's backend_options state: Inductor's cache must not hand a kernel built without a TOG to a timed run."""
+        """The hash of the files that decide the configs, the machine file they are for and its contents, the timing
+        mode a kernel's backend_options state, and the mapping strategy and top k: Inductor's cache must not hand a
+        kernel built without a TOG to a timed run, nor a tile picked for another machine or by another strategy."""
         here = os.path.dirname(__file__)
         files = [os.path.join(os.path.dirname(here), "gemm_tiles.py")]
         files += [os.path.join(here, f) for f in sorted(os.listdir(here)) if f.endswith(".py")]
-        said = f"{config.CONFIG_MACHINE_FILE} timing={config.pytorchsim_timing_mode}"
+        files.append(config.CONFIG_MACHINE_FILE)
+        said = (f"{config.CONFIG_MACHINE_FILE} timing={config.pytorchsim_timing_mode} "
+                f"strategy={config.codegen_mapping_strategy} topk={config.codegen_autotune_template_topk}")
         return ("npu_choices", get_hash_for_files(tuple(files), said).hex())
 
     def get_config_heuristics(self, device_type="cuda"):

@@ -4,9 +4,9 @@ and triton_kernels/, the ops it lowers itself; templates/, the mm and conv confi
 
 
 def install():
-    """Register them with Inductor and the launcher with PTB's Triton driver; offer the gemm templates and take
-    conv's aten choice off, and turn off the reductions whose kernels have other axes than NpuScheduling plans:
-    mix-order, cooperative, nested (process-wide settings)."""
+    """Register them with Inductor and the launcher with PTB's Triton driver; process-wide: offer the gemm templates,
+    take conv's aten choice off, turn off the reductions with other axes than NpuScheduling plans (mix-order,
+    cooperative, nested), and pick a template's tile at lowering, not with fusions timed at scheduling."""
     from torch._inductor import config
 
     from pytorchsim.backend import launcher
@@ -22,3 +22,4 @@ def install():
     config.triton.mix_order_reduction = False
     config.triton.cooperative_reductions = False
     config.triton.nested_reduction = False
+    config.benchmark_template_fusion = False

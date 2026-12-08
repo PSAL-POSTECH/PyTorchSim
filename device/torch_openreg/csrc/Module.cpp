@@ -12,6 +12,7 @@
 #if USE_DISTRIBUTED
 #include "distributed/init.hpp"
 #endif
+#include <include/openreg.h>
 #include <runtime/OpenRegFunctions.h>
 
 static PyObject* _initExtension(PyObject* self, PyObject* noargs) {
@@ -93,6 +94,24 @@ PyObject* _getDeviceCount(PyObject* self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+// The simulated DRAM address of the device pointer `arg` (an int): orPointerGetSimAddress's.
+PyObject* _simAddress(PyObject* self, PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(THPUtils_checkLong(arg), "_sim_address expects an int pointer");
+  const void* ptr = reinterpret_cast<const void*>(THPUtils_unpackUInt64(arg));
+  uint64_t addr = 0;
+  TORCH_CHECK(orPointerGetSimAddress(&addr, ptr) == orSuccess, "pointer ", ptr,
+              " is in no npu storage, so it has no simulated DRAM address");
+  return THPUtils_packUInt64(addr);
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _simAddressAlignment(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  return THPUtils_packUInt64(orSimAddressAlignment());
+  END_HANDLE_TH_ERRORS
+}
+
 // LITERALINCLUDE START: OPENREG MODULE METHODS
 static PyMethodDef methods[] = {
     {"_init", _initExtension, METH_NOARGS, nullptr},
@@ -102,6 +121,8 @@ static PyMethodDef methods[] = {
     {"_set_device", _setDevice, METH_O, nullptr},
     {"_exchangeDevice", _exchangeDevice, METH_O, nullptr},
     {"_get_device_count", _getDeviceCount, METH_NOARGS, nullptr},
+    {"_sim_address", _simAddress, METH_O, nullptr},
+    {"_sim_address_alignment", _simAddressAlignment, METH_NOARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}};
 // LITERALINCLUDE END: OPENREG MODULE METHODS
 /*

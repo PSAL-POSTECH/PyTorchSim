@@ -103,7 +103,7 @@ Read in `pytorchsim/config.py` unless noted:
 | `TORCHSIM_TIMING_MODE` | `0` | `1` times each launch on gem5 + TOGSim |
 | `TORCHSIM_FUNCTIONAL_MODE` | `1` | `0` skips Spike (outputs are not computed) |
 | `TORCHSIM_KVCACHE_LAYOUT` | `headwise` | `tokenwise` takes the tokenwise decode attention kernel |
-| `TORCHSIM_DUMP_PATH` | `$TORCHSIM_DIR/outputs` | per-kernel workdirs and Inductor's cache (`.torchinductor`) |
+| `TORCHSIM_DUMP_PATH` | `$TORCHSIM_DIR/outputs` | per-kernel workdirs; Inductor's cache (`.torchinductor`) when `TORCHINDUCTOR_CACHE_DIR` is unset, fixed at import |
 | `TORCHSIM_LOG_PATH` | `$TORCHSIM_DIR/togsim_results` | TOGSim results, logs and traces |
 | `TORCHSIM_RUNTIME_DIR` | unset | node-local directory for launch tensors (`contract.runtime_dir`) |
 | `TORCHSIM_SPIKE_JOBS` | unset | Spike processes a launch's grid is split across |

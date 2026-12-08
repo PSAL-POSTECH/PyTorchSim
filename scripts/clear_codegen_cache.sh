@@ -7,9 +7,9 @@
 # to take.
 #
 # Wipes:
-#   $TORCHSIM_DUMP_PATH/.torchinductor      (Inductor compile cache, points
-#                                            here via TORCHINDUCTOR_CACHE_DIR
-#                                            set in config.py)
+#   $TORCHSIM_DUMP_PATH/.torchinductor      (Inductor compile cache: config.py
+#                                            points TORCHINDUCTOR_CACHE_DIR here
+#                                            at import unless it was set)
 #   $TORCHSIM_DUMP_PATH/triton_<hash>/      (per-kernel artifacts: spec,
 #                                            staged IR, ELF, tog.so; matched
 #                                            by name, nothing else under it)

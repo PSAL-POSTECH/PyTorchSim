@@ -1,5 +1,6 @@
 """npu's Inductor wrapper: upstream's Python wrapper, with the spec of each user-written Triton kernel (a wrap_triton
-launch: the ops npu lowers itself, a model's own kernel) handed to PTB as the generated kernels' is."""
+launch: the ops npu lowers itself, a model's own kernel) handed to PTB as the generated kernels' is, and a line
+before each Triton kernel's call naming the buffer each parameter is, which the launch records (launch.json)."""
 
 import sympy
 from torch._inductor import ir
@@ -36,3 +37,29 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
         return super().define_user_defined_triton_kernel(
             kernel, configs, {**kwargs, **spec}, restore_value_args, reset_to_zero_args, grids, epilogue_fusion,
             (*launch_kwargs, *spec))
+
+    def generate_kernel_call(self, kernel_name, call_args, *, triton=True, raw_keys=None, raw_args=None,
+                             triton_meta=None, **kwargs):
+        """Upstream's call, after `name_launch({parameter: buffer})`: parameters from the user kernel's
+        raw_keys, else the order of triton_meta's signature, which is the call's."""
+        if triton:
+            params = raw_keys if raw_keys is not None else list((triton_meta or {}).get("signature", ()))
+            raws = raw_args if raw_args is not None else [None] * len(call_args)
+            names = {p: n for p, a, r in zip(params, call_args, raws) if (n := _buffer_name(a, r))}
+            self.add_import_once("from pytorchsim.backend.launcher import name_launch")
+            self.writeline(f"name_launch({names!r})")
+        super().generate_kernel_call(kernel_name, call_args, triton=triton, raw_keys=raw_keys,
+                                     raw_args=raw_args, triton_meta=triton_meta, **kwargs)
+
+
+def _buffer_name(arg, raw):
+    """The buffer a call argument is: its IR node's name (a view's is its buffer's), or the argument itself when
+    the graph has an input, buffer or constant of that name; None for a number or an expression."""
+    if isinstance(raw, ir.IRNode):
+        try:
+            return raw.get_name()
+        except NotImplementedError:
+            return None
+    if isinstance(arg, str) and V.graph.try_get_buffer(arg) is not None:
+        return arg
+    return None

@@ -3,6 +3,7 @@
 import torch
 import torch_openreg._C
 from torch._dynamo.device_interface import DeviceInterface, register_interface_for_device
+from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch.utils._triton import has_triton
 
 from pytorchsim import config
@@ -31,6 +32,19 @@ class NPUDeviceInterface(DeviceInterface):
         @staticmethod
         def get_device_properties(device=None):
             return NPUDeviceProperties()
+
+    @staticmethod
+    def get_raw_stream(device_idx=None):
+        """0: a launch runs to its end inside the launcher, on no stream PTB's driver reads."""
+        return 0
+
+    synchronize = staticmethod(torch.npu.synchronize)
+
+    @classmethod
+    def get_cache_system_info(cls):
+        """The machine file's digest, in Inductor's system key: timings and picks cached for one machine are not
+        handed to another stated in the same file."""
+        return {"machine": get_hash_for_files((config.CONFIG_MACHINE_FILE,)).hex()}
 
     @staticmethod
     def is_bf16_supported(including_emulation=False):

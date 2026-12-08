@@ -42,5 +42,3 @@ icnt_injection_ports_per_core: 16
 # --- Run settings (PyTorchSim; the compiler and TOGSim ignore these) ---
 pytorchsim_functional_mode: 1
 pytorchsim_timing_mode: 0
-codegen_mapping_strategy: heuristic
-codegen_external_mapping_file: ''

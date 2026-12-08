@@ -81,7 +81,7 @@ def grid_of(meta):
                 f"cannot compute the grid for {meta['kernel_name']} axis "
                 f"'{prefix}': {prefix}numel={n!r}, {block_name(prefix)}={block!r}. "
                 f"Inductor defers the grid to triton_heuristics at runtime; this "
-                f"route needs it statically (see fixed_config_for).")
+                f"route needs it statically.")
         grid.append(-(-int(n) // int(block)))
     return tuple(grid)
 
@@ -234,14 +234,6 @@ def _remove_launches():
         for d in made:
             shutil.rmtree(d, ignore_errors=True)
     _MADE.clear()
-
-
-def link_shared(workdir, names):
-    """Relink `names` from the workdir into this launch directory, where TOGSim finds the cycle table and
-    the shape file beside the TOG it is given. Returns it."""
-    d = dir_for(workdir)
-    _link(workdir, d, names)
-    return d
 
 
 def _link(workdir, d, names):

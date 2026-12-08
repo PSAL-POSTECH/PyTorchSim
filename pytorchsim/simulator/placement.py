@@ -30,7 +30,7 @@ def write_tensor_addrs(workdir, meta, args, launch_dir=None):
 
 
 def _get_addr_lines(workdir, meta, args):
-    """The file's lines, or None, logged, when some argument is on no npu storage (template timing's CPU zeros)."""
+    """The file's lines, or None, logged, when some argument is on no npu storage."""
     import torch
 
     ko = compiler_bridge.compiler_contract("kernel_object")

@@ -1,0 +1,25 @@
+"""The ops npu lowers itself, one module an op family, each an NpuLowering (inductor/lowering.py): a Triton
+kernel of its own, launched with the one config its plan picks, or aten ops it computes on the device; and the
+scratchpad budget kernels fit."""
+
+from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL
+
+from pytorchsim import config
+from pytorchsim.backend.compiler_bridge import compiler_contract
+
+
+def install():
+    """Put every op npu lowers itself in user_lowerings."""
+    from pytorchsim.frontend.inductor import lowering
+
+    from . import topk
+
+    lowering.install([topk.TOPK])
+
+
+def fits_scratchpad(tiles):
+    """Whether the [rows, cols, bytes] `tiles`, no buffer reused, fit one lane's scratchpad budget (PTB's
+    copy_node.tile_lane_bytes per tile), and each is a tensor Triton builds."""
+    lanes, tile_lane_bytes = int(config.CONFIG_MACHINE.vector_lanes), compiler_contract("copy_node").tile_lane_bytes
+    return (all(r * c <= TRITON_MAX_TENSOR_NUMEL for r, c, _ in tiles)
+            and sum(tile_lane_bytes((r, c), b, lanes) for r, c, b in tiles) <= int(config.CONFIG_MACHINE.spad_budget))

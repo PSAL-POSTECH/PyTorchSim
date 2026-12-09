@@ -23,7 +23,7 @@
       "pytorchsim_tpuv3",
       "spad-vector-memory"
     ],
-    "vcix": {
+    "cp": {
       "tpu_mxu_queue_entries": 512,
       "tpu_mxu_delay_cycles": 97,
       "tpu_mxu_registers": 1,

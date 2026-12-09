@@ -105,11 +105,11 @@ def run_options(obj_dir, manifest, keys=None):
     """Spike's --isa and -m, the model library, its --machine-config and the gem5 script (or only
     `keys` of them) for the kernel object in `obj_dir`: the compiler's kernel_object.run_options() of
     the machine it was compiled for."""
-    ko, v = compiler_contract("kernel_object"), compiler_contract("vcix_model")
+    ko, cp = compiler_contract("kernel_object"), compiler_contract("cp_model")
     machine = compiled_for(manifest)
     try:
         return ko.run_options(machine, obj_dir, toolchain().COPROCESSOR_BUILD, manifest, keys)
-    except v.ModelError as e:
+    except cp.ModelError as e:
         raise NoTarget(f"{e}: {manifest['name']} was compiled for {machine.name}") from None
     except ko.ObjectError as e:
         raise NoTarget(str(e)) from None

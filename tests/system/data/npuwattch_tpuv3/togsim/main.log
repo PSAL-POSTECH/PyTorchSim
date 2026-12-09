@@ -13,7 +13,7 @@ dma_store_ready_cycles: 784
 vpu_num_lanes: 128
 vpu_spad_size_kb_per_lane: 128
 isa: [m, a, f, d, c, v, zvfh, zvfbfmin, zvl256b, pytorchsim_tpuv3, spad-vector-memory]
-vcix: {tpu_mxu_queue_entries: 512, tpu_mxu_delay_cycles: 97, tpu_mxu_registers: 1, tpu_mxu_issue_slots: 1, tpu_mxu_word_a_cycle: 0, tpu_xlu_queue_entries: 256, tpu_xlu_latency_cycles: 137, tpu_xlu_elements_per_cycle: 8, tpu_xlu_issue_per_cycle: 1, tpu_sfu_latency_cycles: 10, tpu_sfu_queue_registers: 16}
+cp: {tpu_mxu_queue_entries: 512, tpu_mxu_delay_cycles: 97, tpu_mxu_registers: 1, tpu_mxu_issue_slots: 1, tpu_mxu_word_a_cycle: 0, tpu_xlu_queue_entries: 256, tpu_xlu_latency_cycles: 137, tpu_xlu_elements_per_cycle: 8, tpu_xlu_issue_per_cycle: 1, tpu_sfu_latency_cycles: 10, tpu_sfu_queue_registers: 16}
 address_map: {spad_vaddr: 0x40000000, dram_base: 0x80000000, dram_size: 17179869184}
 dram_type: ramulator2
 dram_channels: 16

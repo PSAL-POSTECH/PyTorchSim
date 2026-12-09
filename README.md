@@ -392,7 +392,7 @@ export TORCHSIM_CODEGEN_EXTERNAL_MAPPING_FILE=tiles.json # "M_N_K" -> TILE_M/N/K
 ## TOGSim Configuration
 ![NPU_Core](./docs/npu_core.jpg)
 
-TOGSim is its own repository, [PSAL-POSTECH/TOGSim](https://github.com/PSAL-POSTECH/TOGSim), which the compiler carries as `third_party/TOGSim`. Its `configs/` directory holds **YAML** (`.yml`) hardware descriptions: `$TOGSIM_DIR/configs`, which is `/workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs` in the Docker image. Set `TORCHSIM_TARGET` to one of them, by name (`tpuv6e`) or by path. The **same file** is read by the **compiler** (`vpu_*`, `isa`, `vcix`, `address_map`), by **PyTorchSim** (`pytorchsim/config.py`) for the [run settings](#run-settings) (`pytorchsim_*`, `codegen_*`), and by **TOGSim** (`src/Common.cc` there) for the simulator-specific keys below.
+TOGSim is its own repository, [PSAL-POSTECH/TOGSim](https://github.com/PSAL-POSTECH/TOGSim), which the compiler carries as `third_party/TOGSim`. Its `configs/` directory holds **YAML** (`.yml`) hardware descriptions: `$TOGSIM_DIR/configs`, which is `/workspace/pytorchsim-triton-compiler/third_party/TOGSim/configs` in the Docker image. Set `TORCHSIM_TARGET` to one of them, by name (`tpuv6e`) or by path. The **same file** is read by the **compiler** (`vpu_*`, `isa`, `cp`, `address_map`), by **PyTorchSim** (`pytorchsim/config.py`) for the [run settings](#run-settings) (`pytorchsim_*`, `codegen_*`), and by **TOGSim** (`src/Common.cc` there) for the simulator-specific keys below.
 
 ### Reference layout
 
@@ -415,7 +415,7 @@ dma_load_ready_cycles: 842
 vpu_num_lanes: 128
 vpu_spad_size_kb_per_lane: 1024
 isa: [m, a, f, d, c, v, zvfh, zvfbfmin, zvl256b, vcix_tpuv6e]
-vcix: {tpu_mxu_queue_entries: 512}
+cp: {tpu_mxu_queue_entries: 512}
 address_map: {spad_vaddr: 0xd0000000, spad_paddr: 0x2000000000, dram_base: 0x80000000, dram_size: 107374182400}
 
 # --- DRAM config ---
@@ -472,7 +472,7 @@ codegen_external_mapping_file: ''    # read by the external- strategies
 One-line meaning for each group (details in the YAML block above).
 
 - **Core (`num_cores`, `core_freq_mhz`, `core_stats_print_period_cycles`, `num_systolic_array_per_core`, `systolic_array_*`, `dma_*`, `sa_weight_buffer_depth`, optional `core_type`)**: how many cores, their clock, stats cadence, systolic count per core and its unit, DMA costs, and the per-SA resident weight-slot count (must be > 0; bounds preload run-ahead—raise it to loosen the throttle).
-- **VPU / ISA (`vpu_*`, `isa`, `vcix`, `address_map`)**: vector lane count and per-lane scratchpad (KB), the ISA and accelerator the **compiler** targets, and the address map. A machine file that leaves any of them out is refused.
+- **VPU / ISA (`vpu_*`, `isa`, `cp`, `address_map`)**: vector lane count and per-lane scratchpad (KB), the ISA and accelerator the **compiler** targets, and the address map. A machine file that leaves any of them out is refused.
 - **DRAM (`dram_type`, `dram_channels`, …)**: `ramulator2` uses `ramulator_config_path`; `simple` uses fixed latency and optional bandwidth caps (`dram_bandwidth_gbps_*`, `dram_freq_mhz` when capped). `dram_num_partitions` splits channels for NUMA-style addressing.
 - **Interconnect (`icnt_*`, `booksim_config_path`)**: `simple` adds fixed hop latency (`icnt_latency_cycles`); `booksim2` points at a BookSim2 topology file.
 - **Codegen (`codegen_*`)**: how many of this machine's GEMM tiles are offered to the selection, how one is picked, and the external tiles (see [Mapping](#mapping)).

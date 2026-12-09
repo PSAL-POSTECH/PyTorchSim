@@ -209,8 +209,8 @@ def run_config(machine, result_path):
     y = machine["yaml"]
     text = open(_log_of(result_path), errors="ignore").read()
     lanes = int(y["vpu_num_lanes"])
-    vcix = y.get("vcix") or {}
-    dim = int(vcix.get("tpu_mxu_registers", 1)) * lanes
+    cp = y.get("cp") or {}
+    dim = int(cp.get("tpu_mxu_registers", 1)) * lanes
     zvl = next((int(e[3:-1]) for e in y.get("isa", []) if str(e).startswith("zvl") and str(e).endswith("b")),
                None)
     echo = DRAM_ECHO.search(text)

@@ -159,7 +159,7 @@ Located under `$TOGSIM_DIR/configs/*.yml` (the TOGSim repository; a change there
 
 - `num_cores`, `core_freq_mhz`, `num_systolic_array_per_core`
 - `sa_weight_buffer_depth` (per-SA resident weight slots; **must be > 0** — the simulator errors on 0. Raise it to effectively disable the preload run-ahead throttle. Defaults to 2 if the key is absent.)
-- `vpu_num_lanes`, `vpu_spad_size_kb_per_lane`, `isa`, `vcix`, `address_map` (the compiler refuses a machine without them)
+- `vpu_num_lanes`, `vpu_spad_size_kb_per_lane`, `isa`, `cp`, `address_map` (the compiler refuses a machine without them)
 - `dram_type` (`ramulator2` | `simple`), `dram_channels`, `dram_freq_mhz`, `ramulator_config_path`
 - `icnt_type` (`simple` | `booksim2`), `icnt_latency_cycles`, `icnt_freq_mhz`, `booksim_config_path`
 - `l2d_type` (e.g., `datacache`), `l2d_config` (AccelSim-format cache config string)

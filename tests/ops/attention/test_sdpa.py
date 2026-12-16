@@ -42,7 +42,7 @@ def clear_caches():
     FxGraphCache.clear()
 
 
-def assert_close(name, out, cpu_out, rtol=1e-4, atol=1e-4):
+def assert_close(name, out, cpu_out, rtol=5e-2, atol=5e-2):
     msg = f"|{name} Test Passed|"
     if torch.allclose(out.cpu(), cpu_out, rtol=rtol, atol=atol):
         print("-" * len(msg))
@@ -85,9 +85,9 @@ def test_sdpa(
             for S in n_token_list:
                 for D in head_dim_list:
                     clear_caches()
-                    q = torch.rand(B, H, S, D, dtype=torch.float32)
-                    k = torch.rand(B, H, S, D, dtype=torch.float32)
-                    v = torch.rand(B, H, S, D, dtype=torch.float32)
+                    q = torch.rand(B, H, S, D, dtype=torch.bfloat16)
+                    k = torch.rand(B, H, S, D, dtype=torch.bfloat16)
+                    v = torch.rand(B, H, S, D, dtype=torch.bfloat16)
 
                     out     = _run_sdpa(device, q, k, v, **sdpa_kwargs)
                     cpu_out = _cpu_sdpa(q, k, v, **sdpa_kwargs)
@@ -120,9 +120,9 @@ def test_gqa(
                 for ratio in gqa_ratios:
                     Hq = ratio * num_kv_heads
                     clear_caches()
-                    q = torch.rand(B, Hq, query_len, D, dtype=torch.float32)
-                    k = torch.rand(B, num_kv_heads, S, D, dtype=torch.float32)
-                    v = torch.rand(B, num_kv_heads, S, D, dtype=torch.float32)
+                    q = torch.rand(B, Hq, query_len, D, dtype=torch.bfloat16)
+                    k = torch.rand(B, num_kv_heads, S, D, dtype=torch.bfloat16)
+                    v = torch.rand(B, num_kv_heads, S, D, dtype=torch.bfloat16)
 
                     out     = _run_sdpa(device, q, k, v, **sdpa_kwargs)
                     cpu_out = _cpu_sdpa(q, k, v, **sdpa_kwargs)

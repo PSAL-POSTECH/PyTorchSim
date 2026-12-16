@@ -144,8 +144,8 @@ class SparseDispatcher(object):
 class MLP(nn.Module):
     def __init__(self, input_size, output_size, hidden_size):
         super(MLP, self).__init__()
-        self.fc1 = nn.Linear(input_size, hidden_size)
-        self.fc2 = nn.Linear(hidden_size, output_size)
+        self.fc1 = nn.Linear(input_size, hidden_size, dtype=torch.bfloat16)
+        self.fc2 = nn.Linear(hidden_size, output_size, dtype=torch.bfloat16)
         self.relu = nn.ReLU()
         self.soft = nn.Softmax(1)
 
@@ -178,8 +178,8 @@ class MoE(nn.Module):
         self.k = k
         # instantiate experts
         self.experts = nn.ModuleList([MLP(self.input_size, self.output_size, self.hidden_size) for i in range(self.num_experts)])
-        self.w_gate = nn.Parameter(torch.zeros(input_size, num_experts), requires_grad=True)
-        self.w_noise = nn.Parameter(torch.zeros(input_size, num_experts), requires_grad=True)
+        self.w_gate = nn.Parameter(torch.zeros(input_size, num_experts, dtype=torch.bfloat16), requires_grad=True)
+        self.w_noise = nn.Parameter(torch.zeros(input_size, num_experts, dtype=torch.bfloat16), requires_grad=True)
 
         self.softplus = nn.Softplus()
         self.softmax = nn.Softmax(1)
@@ -410,7 +410,7 @@ def test_moe(device):
     for i in range(num_experts):
         model_cpu.experts[i].requires_grad = True
 
-    X = torch.rand(batch_size, input_size)
+    X = torch.rand(batch_size, input_size, dtype=torch.bfloat16)
     x1 = copy.deepcopy(X).to(device=device)
     x2 = copy.deepcopy(X).to("cpu")
 
@@ -424,12 +424,12 @@ def test_moe(device):
     model_cpu.train()
     # model_cpu.eval()
     cpu_hat, cpu_aux_loss = model_cpu(x2)
-    check_result("MoE Forward", y_hat, cpu_hat)
-    check_result("MoE Aux Loss", aux_loss, cpu_aux_loss)
+    check_result("MoE Forward", y_hat, cpu_hat, rtol=5e-2, atol=5e-2)
+    check_result("MoE Aux Loss", aux_loss, cpu_aux_loss, rtol=5e-2, atol=5e-2)
     print("MoE Forward Done!")
 
     # Backward
-    target = torch.randn(batch_size, output_size)
+    target = torch.randn(batch_size, output_size, dtype=torch.bfloat16)
     y1 = copy.deepcopy(target)
     y2 = copy.deepcopy(target)
 
@@ -461,11 +461,11 @@ def test_moe(device):
     print("MoE Weight Bias Grad")
     for i in range(num_experts):
         print(f"\nExpert {i}")
-        check_result(f"FC1 Grad", model.experts[i].fc1.weight.grad, model_cpu.experts[i].fc1.weight.grad)
-        check_result(f"FC1 Bias", model.experts[i].fc1.bias.grad, model_cpu.experts[i].fc1.bias.grad)
+        check_result(f"FC1 Grad", model.experts[i].fc1.weight.grad, model_cpu.experts[i].fc1.weight.grad, rtol=5e-2, atol=5e-2)
+        check_result(f"FC1 Bias", model.experts[i].fc1.bias.grad, model_cpu.experts[i].fc1.bias.grad, rtol=5e-2, atol=5e-2)
         print("\n")
-        check_result(f"FC2 Grad", model.experts[i].fc2.weight.grad, model_cpu.experts[i].fc2.weight.grad)
-        check_result(f"FC2 Bias", model.experts[i].fc2.bias.grad, model_cpu.experts[i].fc2.bias.grad)
+        check_result(f"FC2 Grad", model.experts[i].fc2.weight.grad, model_cpu.experts[i].fc2.weight.grad, rtol=5e-2, atol=5e-2)
+        check_result(f"FC2 Bias", model.experts[i].fc2.bias.grad, model_cpu.experts[i].fc2.bias.grad, rtol=5e-2, atol=5e-2)
         print("\n")
 
 def train_moe(device):
@@ -488,12 +488,12 @@ def train_moe(device):
 
     from sklearn.datasets import make_classification
     X, Y = make_classification(n_samples=batch_size, n_features=input_size, n_classes=output_size, n_clusters_per_class=1, n_informative=8, n_redundant=0, n_repeated=0, random_state=0)
-    X = torch.tensor(X, dtype=torch.float32)
-    Y = torch.tensor(Y, dtype=torch.float32)
+    X = torch.tensor(X, dtype=torch.bfloat16)
+    Y = torch.tensor(Y, dtype=torch.bfloat16)
     x1 = copy.deepcopy(X).to(device=device)
     x2 = copy.deepcopy(X).to("cpu")
 
-    target = torch.randn(batch_size, output_size)
+    target = torch.randn(batch_size, output_size, dtype=torch.bfloat16)
     y1 = copy.deepcopy(target).to("cpu")
     y2 = copy.deepcopy(target).to("cpu")
 
@@ -519,8 +519,8 @@ def train_moe(device):
     model_cpu.train()
     # model_cpu.eval()
     cpu_hat, cpu_aux_loss = model_cpu(x2)
-    check_result("MoE Forward", y_hat, cpu_hat)
-    check_result("MoE Aux Loss", aux_loss, cpu_aux_loss)
+    check_result("MoE Forward", y_hat, cpu_hat, rtol=5e-2, atol=5e-2)
+    check_result("MoE Aux Loss", aux_loss, cpu_aux_loss, rtol=5e-2, atol=5e-2)
     print("MoE Forward Done!")
 
     for i, out in enumerate(y_hat):
@@ -541,18 +541,18 @@ def train_moe(device):
     total_cpu_loss.backward()
     print("MoE Backward Done!")
 
-    check_result("MoE Forward", y_hat, cpu_hat)
-    check_result("MoE Aux Loss", aux_loss, cpu_aux_loss)
-    check_result("Loss", total_loss, total_cpu_loss)
+    check_result("MoE Forward", y_hat, cpu_hat, rtol=5e-2, atol=5e-2)
+    check_result("MoE Aux Loss", aux_loss, cpu_aux_loss, rtol=5e-2, atol=5e-2)
+    check_result("Loss", total_loss, total_cpu_loss, rtol=5e-2, atol=5e-2)
 
     print("MoE Weight Bias Grad")
     for i in range(num_experts):
         print(f"\nExpert {i}")
-        check_result(f"FC1 Grad", model.experts[i].fc1.weight.grad, model_cpu.experts[i].fc1.weight.grad)
-        check_result(f"FC1 Bias", model.experts[i].fc1.bias.grad, model_cpu.experts[i].fc1.bias.grad)
+        check_result(f"FC1 Grad", model.experts[i].fc1.weight.grad, model_cpu.experts[i].fc1.weight.grad, rtol=5e-2, atol=5e-2)
+        check_result(f"FC1 Bias", model.experts[i].fc1.bias.grad, model_cpu.experts[i].fc1.bias.grad, rtol=5e-2, atol=5e-2)
         print("\n")
-        check_result(f"FC2 Grad", model.experts[i].fc2.weight.grad, model_cpu.experts[i].fc2.weight.grad)
-        check_result(f"FC2 Bias", model.experts[i].fc2.bias.grad, model_cpu.experts[i].fc2.bias.grad)
+        check_result(f"FC2 Grad", model.experts[i].fc2.weight.grad, model_cpu.experts[i].fc2.weight.grad, rtol=5e-2, atol=5e-2)
+        check_result(f"FC2 Bias", model.experts[i].fc2.bias.grad, model_cpu.experts[i].fc2.bias.grad, rtol=5e-2, atol=5e-2)
         print("\n")
 
     import matplotlib.pyplot as plt

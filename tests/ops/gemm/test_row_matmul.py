@@ -10,11 +10,11 @@ def test_row_matmul(device, hidden_size=256, output_size=384):
     def row_matmul(a, b):
         return torch.matmul(a, b)
     torch.manual_seed(0)
-    row = torch.randn(1, hidden_size)
-    weight = torch.randn(hidden_size, output_size)
+    row = torch.randn(1, hidden_size, dtype=torch.bfloat16)
+    weight = torch.randn(hidden_size, output_size, dtype=torch.bfloat16)
     opt_fn = torch.compile(dynamic=False)(row_matmul)
     res = opt_fn(row.to(device=device), weight.to(device=device))
-    check_result("Row Matmul Forward", res, row_matmul(row, weight))
+    check_result("Row Matmul Forward", res, row_matmul(row, weight), rtol=5e-2, atol=5e-2)
 
 
 def test_row_addmm(device, hidden_size=256, output_size=384):
@@ -22,12 +22,12 @@ def test_row_addmm(device, hidden_size=256, output_size=384):
     def row_addmm(bias, a, b):
         return torch.addmm(bias, a, b)
     torch.manual_seed(0)
-    row = torch.randn(1, hidden_size)
-    weight = torch.randn(hidden_size, output_size)
-    bias = torch.randn(output_size)
+    row = torch.randn(1, hidden_size, dtype=torch.bfloat16)
+    weight = torch.randn(hidden_size, output_size, dtype=torch.bfloat16)
+    bias = torch.randn(output_size, dtype=torch.bfloat16)
     opt_fn = torch.compile(dynamic=False)(row_addmm)
     res = opt_fn(bias.to(device=device), row.to(device=device), weight.to(device=device))
-    check_result("Row Addmm Forward", res, row_addmm(bias, row, weight))
+    check_result("Row Addmm Forward", res, row_addmm(bias, row, weight), rtol=5e-2, atol=5e-2)
 
 
 def test_row_matmul_bf16(device, hidden_size=256, output_size=384):

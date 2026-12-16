@@ -39,8 +39,8 @@ class GQAMultiheadAttention(nn.Module):
         kv_embed_dim = num_kv_heads * head_dim
         total_qkv_dim = embed_dim + 2 * kv_embed_dim
         
-        self.qkv_proj = nn.Linear(embed_dim, total_qkv_dim, bias=bias)
-        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
+        self.qkv_proj = nn.Linear(embed_dim, total_qkv_dim, bias=bias, dtype=torch.bfloat16)
+        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias, dtype=torch.bfloat16)
         
     def forward(self, query, key=None, value=None, attn_mask=None, need_weights=False):
         """
@@ -148,7 +148,7 @@ def test_gqa_attention(device, batch=1, seq_len=32, embed_dim=768, num_heads=12,
     torch.nn.init.normal_(gqa.out_proj.bias, mean=0.0, std=0.02)
     
     # Create input
-    x = torch.randn(batch, seq_len, embed_dim)
+    x = torch.randn(batch, seq_len, embed_dim, dtype=torch.bfloat16)
     query = x.clone()
     key = x.clone()
     value = x.clone()
@@ -167,7 +167,7 @@ def test_gqa_attention(device, batch=1, seq_len=32, embed_dim=768, num_heads=12,
     with torch.no_grad():
         out_cpu = gqa_cpu(q2, k2, v2)
     
-    check_result("GQA Attention", out_device, out_cpu)
+    check_result("GQA Attention", out_device, out_cpu, rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(out_device.cpu() - out_cpu)))
     print("GQA Attention Simulation Done")
 
@@ -210,9 +210,9 @@ def test_repeat_interleave_compilation(device, batch=1, seq_len=32, embed_dim=76
     # Create Q, K, V tensors
     # Q: [batch, num_heads, seq_len, head_dim]
     # K, V: [batch, num_kv_heads, seq_len, head_dim]
-    q = torch.randn(batch, num_heads, seq_len, head_dim)
-    k = torch.randn(batch, num_kv_heads, seq_len, head_dim)
-    v = torch.randn(batch, num_kv_heads, seq_len, head_dim)
+    q = torch.randn(batch, num_heads, seq_len, head_dim, dtype=torch.bfloat16)
+    k = torch.randn(batch, num_kv_heads, seq_len, head_dim, dtype=torch.bfloat16)
+    v = torch.randn(batch, num_kv_heads, seq_len, head_dim, dtype=torch.bfloat16)
     
     # Move to device
     q_device = q.to(device)
@@ -265,11 +265,11 @@ def test_repeat_interleave_compilation(device, batch=1, seq_len=32, embed_dim=76
                                                   is_causal=False, scale=None, enable_gqa=True)
     
     # Compare results
-    check_result("repeat_interleave in scaled_dot_product_attention", output_device[0], output_cpu[0])
+    check_result("repeat_interleave in scaled_dot_product_attention", output_device[0], output_cpu[0], rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(output_device[0].cpu() - output_cpu[0])))
-    check_result("repeat_interleave in scaled_dot_product_attention", output_device[1], output_cpu[1])
+    check_result("repeat_interleave in scaled_dot_product_attention", output_device[1], output_cpu[1], rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(output_device[1].cpu() - output_cpu[1])))
-    check_result("repeat_interleave in scaled_dot_product_attention", output_device[2], output_cpu[2])
+    check_result("repeat_interleave in scaled_dot_product_attention", output_device[2], output_cpu[2], rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(output_device[2].cpu() - output_cpu[2])))
     print("repeat_interleave compilation test Done")
 

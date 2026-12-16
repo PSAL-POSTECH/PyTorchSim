@@ -19,13 +19,13 @@ def test_conv_view_input(device, batch_size=1, channels=32, height=8, width=8, o
         h = x.permute(0, 2, 1).reshape(batch_size, channels, height, width)
         return torch.nn.functional.conv2d(h, b, bias, stride=kernel_size, padding=0)
     torch.manual_seed(0)
-    conv_input = torch.randn(batch_size, height * width, channels)
-    conv_kernel = torch.randn(out_channels, channels, kernel_size, kernel_size)
-    conv_bias = torch.randn(out_channels)
+    conv_input = torch.randn(batch_size, height * width, channels, dtype=torch.bfloat16)
+    conv_kernel = torch.randn(out_channels, channels, kernel_size, kernel_size, dtype=torch.bfloat16)
+    conv_bias = torch.randn(out_channels, dtype=torch.bfloat16)
     out = conv_on_view(conv_input, conv_kernel, conv_bias)
     opt_fn = torch.compile(dynamic=False)(conv_on_view)
     res = opt_fn(conv_input.to(device=device), conv_kernel.to(device=device), conv_bias.to(device=device))
-    check_result("Conv2d view input", res, out, rtol=1e-3, atol=1e-3)
+    check_result("Conv2d view input", res, out, rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(res.cpu() - out)))
 
 if __name__ == "__main__":

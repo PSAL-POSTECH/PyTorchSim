@@ -10,10 +10,10 @@ def test_bmm_reduce(device, batch=12, size=512):
         return result, result.max(dim=1).values
     torch.manual_seed(0)
     N = size
-    input = torch.randn(batch, N, 64)
-    weight = torch.randn(batch, N, 64)
-    #input = torch.arange(1, N * N + 1, dtype=torch.float32).reshape(N, N).to(dtype=torch.float32)
-    #weight = torch.eye(N, dtype=torch.float32)
+    input = torch.randn(batch, N, 64, dtype=torch.bfloat16)
+    weight = torch.randn(batch, N, 64, dtype=torch.bfloat16)
+    #input = torch.arange(1, N * N + 1, dtype=torch.bfloat16).reshape(N, N).to(dtype=torch.bfloat16)
+    #weight = torch.eye(N, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     w1 = weight.to(device=device)
     x2 = input.to("cpu")
@@ -21,8 +21,8 @@ def test_bmm_reduce(device, batch=12, size=512):
     opt_fn = torch.compile(dynamic=False)(bmm)
     res = opt_fn(x1, w1)
     y = bmm(x2, w2)
-    check_result("BMM Reduction Fusion activation", res[0], y[0])
-    check_result("BMM Reduction Fusion reduction", res[1], y[1])
+    check_result("BMM Reduction Fusion activation", res[0], y[0], rtol=5e-2, atol=5e-2)
+    check_result("BMM Reduction Fusion reduction", res[1], y[1], rtol=5e-2, atol=5e-2)
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

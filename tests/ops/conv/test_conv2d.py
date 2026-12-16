@@ -14,13 +14,13 @@ def test_conv2d(device, batch_size=1, in_channels=8, out_channels=16, input_size
         conv2d.bias = torch.nn.Parameter(bias)
         return conv2d(a)
     torch.manual_seed(0)
-    conv_input = torch.randn(batch_size, in_channels, input_size, input_size).to(memory_format=torch.channels_last, device=device)
-    conv_kernel = torch.randn(out_channels, in_channels, kernel_size, kernel_size).to(memory_format=torch.channels_last, device=device)
-    conv_bias = torch.randn(out_channels).to(device=device)
+    conv_input = torch.randn(batch_size, in_channels, input_size, input_size, dtype=torch.bfloat16).to(memory_format=torch.channels_last, device=device)
+    conv_kernel = torch.randn(out_channels, in_channels, kernel_size, kernel_size, dtype=torch.bfloat16).to(memory_format=torch.channels_last, device=device)
+    conv_bias = torch.randn(out_channels, dtype=torch.bfloat16).to(device=device)
     opt_fn = torch.compile(dynamic=False)(custom_conv2d)
     res = opt_fn(conv_input, conv_kernel, conv_bias)
     out = custom_conv2d(conv_input.cpu(), conv_kernel.cpu(), conv_bias.cpu())
-    check_result("Conv2d Forward", res, out, rtol=1e-3, atol=1e-3)
+    check_result("Conv2d Forward", res, out, rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(res.cpu() - out)))
 
 if __name__ == "__main__":

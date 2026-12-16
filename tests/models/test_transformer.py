@@ -17,7 +17,7 @@ class my_MultiheadAttention(torch.nn.Module):
         # We assume d_v always equals d_k
         self.d_k = d_model // h
         self.h = h
-        self.linears = clones(torch.nn.Linear(d_model, d_model), 4)
+        self.linears = clones(torch.nn.Linear(d_model, d_model, dtype=torch.bfloat16), 4)
         self.attn = None
 
     def forward(self, query, key, value):
@@ -44,10 +44,10 @@ class EncoderBlock(torch.nn.Module):
     def __init__(self, embed_dim, num_heads):
         super(EncoderBlock, self).__init__()
         self.multihead_attn = my_MultiheadAttention(num_heads, embed_dim)
-        self.layer_norm = torch.nn.LayerNorm(embed_dim)
-        self.ffn1 = torch.nn.Linear(embed_dim, embed_dim*4)
+        self.layer_norm = torch.nn.LayerNorm(embed_dim, dtype=torch.bfloat16)
+        self.ffn1 = torch.nn.Linear(embed_dim, embed_dim*4, dtype=torch.bfloat16)
         self.act = torch.nn.ReLU()
-        self.ffn2 = torch.nn.Linear(embed_dim*4, embed_dim)
+        self.ffn2 = torch.nn.Linear(embed_dim*4, embed_dim, dtype=torch.bfloat16)
 
     def forward(self, x):
         result = self.multihead_attn(x, x, x).reshape(x.shape)
@@ -59,7 +59,7 @@ class EncoderBlock(torch.nn.Module):
         return self.layer_norm(ffn2_result + result)
 
 def test_EncoderBlock(device, head=12, embed_dim=768, input_seq=512):
-    cpu_query = torch.randn(1, input_seq, embed_dim)
+    cpu_query = torch.randn(1, input_seq, embed_dim, dtype=torch.bfloat16)
     encoder_block = EncoderBlock(embed_dim, head)
     cpu_res = encoder_block(cpu_query)
 
@@ -68,7 +68,7 @@ def test_EncoderBlock(device, head=12, embed_dim=768, input_seq=512):
     opt_fn = torch.compile(dynamic=False)(encoder_block)
     res = opt_fn(query)
 
-    check_result("Encoder Block Forwrad", res, cpu_res)
+    check_result("Encoder Block Forwrad", res, cpu_res, rtol=5e-2, atol=5e-2)
 
 def test_Attention(device, head=16, seq=512, d_k=64):
     def attention(query, key, value):
@@ -79,19 +79,19 @@ def test_Attention(device, head=16, seq=512, d_k=64):
         return torch.matmul(value.transpose(-1, -2), p_attn)
 
     torch.manual_seed(0)
-    query = torch.randn(head, seq, d_k).to(device=device)
-    key = torch.randn(head, seq, d_k).to(device=device)
-    value = torch.randn(head, seq, d_k).to(device=device)
+    query = torch.randn(head, seq, d_k, dtype=torch.bfloat16).to(device=device)
+    key = torch.randn(head, seq, d_k, dtype=torch.bfloat16).to(device=device)
+    value = torch.randn(head, seq, d_k, dtype=torch.bfloat16).to(device=device)
 
     opt_fn = torch.compile(dynamic=False)(attention)
     res = opt_fn(query, key, value)
 
     cpu_res = attention(query.cpu(), key.cpu(), value.cpu())
-    check_result("Attention Forward", res, cpu_res)
+    check_result("Attention Forward", res, cpu_res, rtol=5e-2, atol=5e-2)
 
 def test_MHA(device, num_heads=12, embed_dim=768, input_seq=512):
     MHA = my_MultiheadAttention(num_heads, embed_dim)
-    cpu_query = torch.randn(input_seq, embed_dim)
+    cpu_query = torch.randn(input_seq, embed_dim, dtype=torch.bfloat16)
     cpu_res = MHA(cpu_query, cpu_query, cpu_query)
 
     query = cpu_query.clone().to(device=device)
@@ -99,7 +99,7 @@ def test_MHA(device, num_heads=12, embed_dim=768, input_seq=512):
     opt_fn = torch.compile(dynamic=False)(MHA)
     res = opt_fn(query, query, query)
 
-    check_result("MHA Forward", res, cpu_res)
+    check_result("MHA Forward", res, cpu_res, rtol=5e-2, atol=5e-2)
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

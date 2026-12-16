@@ -1,12 +1,12 @@
-"""The functional path: a launch's tensors -> runtime/*.raw -> Spike (spike.py) -> its tensors.
-run writes the inputs, runs Spike and reads the outputs back; a launch whose shapes differ from the
+"""The functional path: a launch's tensors -> runtime/*.raw -> QEMU (qemu.py) -> its tensors.
+run writes the inputs, runs QEMU and reads the outputs back; a launch whose shapes differ from the
 compiled ones is refused; replay returns a saved run's outputs, opt-in (TORCHSIM_TRITON_REPLAY=1)."""
 
 import os
 
 from pytorchsim import config, contract
 from pytorchsim.backend import compiler_bridge
-from pytorchsim.simulator.functional import spike
+from pytorchsim.simulator.functional import qemu
 from pytorchsim.simulator.placement import ShapeMismatch, tensor_args, write_tensor_addrs
 
 logger = config.setup_logger()
@@ -23,7 +23,7 @@ def run(workdir, meta, args):
     if os.environ.get("TORCHSIM_TRITON_REPLAY", "0") == "1":
         key = _replay_key(workdir, meta, runtime)
         if key and _replay(workdir, meta, runtime, key):
-            logger.info("[Spike] %s replayed %s (same ELF, same inputs)",
+            logger.info("[QEMU] %s replayed %s (same ELF, same inputs)",
                         meta["kernel_name"], key)
             return read_outputs(workdir, meta, args)
 
@@ -35,10 +35,10 @@ def run(workdir, meta, args):
                  for a in manifest["args"]}
     values = dict(zip(meta.get("call_params", ()), args))
     try:
-        spike.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
+        qemu.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
                      grid=meta.get("launch_grid"))
-    except spike.launcher().SpikeError as e:
-        raise RuntimeError(f"[Spike] {meta['kernel_name']} failed:\n{e}") from None
+    except qemu.launcher().QEMUError as e:
+        raise RuntimeError(f"[QEMU] {meta['kernel_name']} failed:\n{e}") from None
 
     if key:
         _save_replay(workdir, meta, runtime, key)
@@ -73,7 +73,7 @@ def flat_input(m, t):
 
 
 def read_outputs(workdir, meta, args):
-    """Copy the .raw files Spike wrote back into the launch's output tensors, gathered through
+    """Copy the .raw files QEMU wrote back into the launch's output tensors, gathered through
     their strides as they were scattered."""
     import numpy as np
     import torch
@@ -88,7 +88,7 @@ def read_outputs(workdir, meta, args):
         if flat.size != m["numel"]:
             raise RuntimeError(
                 f"{path} holds {flat.size} element(s), expected {m['numel']} "
-                f"-- Spike did not write the whole tensor")
+                f"-- QEMU did not write the whole tensor")
         stored = torch.from_numpy(flat)
         if stored.dtype != t.dtype:
             stored = stored.view(t.dtype)

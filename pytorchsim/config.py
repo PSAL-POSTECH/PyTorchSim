@@ -10,7 +10,7 @@ import logging
 from torch._inductor.runtime.cache_dir_utils import default_cache_dir
 
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
-CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
+CONFIG_QEMU_JOBS = os.environ.get("TORCHSIM_QEMU_JOBS", "").strip()
 CONFIG_KVCACHE_LAYOUT = os.environ.get("TORCHSIM_KVCACHE_LAYOUT", "headwise").strip() or "headwise"
 if CONFIG_KVCACHE_LAYOUT not in ("headwise", "tokenwise"):
     raise ValueError(f"TORCHSIM_KVCACHE_LAYOUT={CONFIG_KVCACHE_LAYOUT!r}: headwise or tokenwise")

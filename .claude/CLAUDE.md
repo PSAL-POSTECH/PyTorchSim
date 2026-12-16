@@ -151,7 +151,7 @@ Read in `pytorchsim/config.py` unless noted:
 | `TORCHSIM_DUMP_PATH` | `$TORCHSIM_DIR/outputs` | per-kernel workdirs; Inductor's cache (`.torchinductor`) when `TORCHINDUCTOR_CACHE_DIR` is unset, fixed at import |
 | `TORCHSIM_LOG_PATH` | `$TORCHSIM_DIR/togsim_results` | TOGSim results, logs and traces |
 | `TORCHSIM_RUNTIME_DIR` | unset | node-local directory for launch tensors (`contract.runtime_dir`) |
-| `TORCHSIM_SPIKE_JOBS` | unset | Spike processes a launch's grid is split across |
+| `TORCHSIM_QEMU_JOBS` | unset | Spike processes a launch's grid is split across |
 | `TORCHSIM_DEBUG_MODE` | `0` | DEBUG log level |
 | `TORCHSIM_COMPILE_DIR`, `TORCHSIM_COMPILE_PYTHON` | compiler checkout, `sys.executable` | the compiler and its interpreter |
 | `TOGSIM_DIR`, `TOGSIM_DEBUG_LEVEL` | the compiler's `third_party/TOGSim`, unset | TOGSim's checkout; its `--log_level` |

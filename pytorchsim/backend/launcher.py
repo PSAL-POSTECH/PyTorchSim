@@ -1,5 +1,5 @@
 """The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the ELF and
-kernel.json it is handed become a workdir, and the launch runs on Spike and, in timing mode, TOGSim. Inductor's
+kernel.json it is handed become a workdir, and the launch runs on QEMU and, in timing mode, TOGSim. Inductor's
 benchmarker for npu (benchmark) times a choice's launch on TOGSim alone."""
 
 import base64
@@ -50,7 +50,7 @@ def name_launch(names):
 
 
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
-    """One launch over `grid`: Spike first, so the tensors hold real values even if TOGSim fails, then (timing
+    """One launch over `grid`: QEMU first, so the tensors hold real values even if TOGSim fails, then (timing
     mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open simulator."""
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
@@ -62,11 +62,11 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     names = [named.get(p) for p in meta["call_params"]]
     kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
-        with wallclock.span(wallclock.SPIKE, kernel_name):
+        with wallclock.span(wallclock.QEMU, kernel_name):
             written = functional.run(workdir, meta, args)
-        logger.info("[Spike] %s wrote %s", kernel_name, written)
+        logger.info("[QEMU] %s wrote %s", kernel_name, written)
     else:
-        logger.warning("[Spike] %s: functional mode is off, so the output tensors keep "
+        logger.warning("[QEMU] %s: functional mode is off, so the output tensors keep "
                        "whatever they held", kernel_name)
 
     if not config.pytorchsim_timing_mode:
@@ -84,7 +84,7 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
 
 def _measure(workdir, meta, args):
     """The cycles of a launch being benchmarked: timing.run as a benchmark (TOGSim alone, never queued on an open
-    session, no log or npuwattch entry), no Spike (its operands are random); inf when it does not simulate."""
+    session, no log or npuwattch entry), no QEMU (its operands are random); inf when it does not simulate."""
     try:
         return timing.run(workdir, meta, args, benchmark=True)["total_cycles"]
     except (RuntimeError, FileNotFoundError) as e:

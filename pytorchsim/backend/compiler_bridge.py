@@ -35,7 +35,7 @@ def compiler_contract(name):
 
 
 def toolchain():
-    """The compiler's toolchain module: Spike, pk, gem5 and the Coprocessor models, where it put them."""
+    """The compiler's toolchain module: QEMU, gem5 and the Coprocessor models, where it put them."""
     return compiler_module("toolchain")
 
 
@@ -84,7 +84,7 @@ def runtime_attribute_dir(workdir):
 
 
 def run_options(obj_dir, manifest, keys=None):
-    """Spike's --isa and -m, the model library, its --machine-config and the gem5 script (or only
+    """QEMU's -cpu, the model library, its --machine-config and the gem5 script (or only
     `keys` of them) for the kernel object in `obj_dir`: the compiler's kernel_object.run_options() of
     the machine it was compiled for."""
     ko, cp = compiler_contract("kernel_object"), compiler_contract("cp_model")

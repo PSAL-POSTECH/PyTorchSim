@@ -54,6 +54,7 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open simulator."""
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
+    args = _by_value(args)
     meta = _get_meta(manifest, grid, args)
     if getattr(_MEASURED, "cycles", None) is not None:
         _MEASURED.cycles.append(_measure(workdir, meta, args))
@@ -127,6 +128,13 @@ def _get_workdir(binary, kernel_object, manifest, artifacts):
                 os.chmod(path + ".tmp", 0o755)
                 os.replace(path + ".tmp", path)
     return workdir
+
+
+def _by_value(args):
+    """`args` with each CPU scalar tensor as its Python number: Inductor passes one by value, and the kernel
+    object lists it among the scalars."""
+    import torch
+    return tuple(a.item() if torch.is_tensor(a) and a.device.type == "cpu" and a.dim() == 0 else a for a in args)
 
 
 def _get_meta(manifest, grid, args):

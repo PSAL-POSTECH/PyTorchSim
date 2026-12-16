@@ -13,7 +13,7 @@ sys.path.insert(0, os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim
 from pytorchsim import config
 from pytorchsim.backend import launcher
 from pytorchsim.simulator import timing
-from pytorchsim.simulator.timing.togsim import PLACEMENT_VERSION, TOGSimProcess
+from pytorchsim.simulator.timing.togsim import TOGSimProcess, required_version
 
 RESULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "togsim_tpuv6e.json")
 SAID = "[info] [TOGSim] the stub ran"
@@ -35,7 +35,7 @@ def _checkout(root, writes=True):
     simulator = config.togsim_simulator(root)
     with open(simulator, "w") as f:
         f.write(STUB.format(said=SAID, write=f'cp {RESULT} "$2"' if writes else "true",
-                            version=".".join(map(str, PLACEMENT_VERSION))))
+                            version=".".join(map(str, required_version()))))
     os.chmod(simulator, os.stat(simulator).st_mode | stat.S_IXUSR)
     machine = os.path.join(root, "machine.yml")
     with open(machine, "w") as f:

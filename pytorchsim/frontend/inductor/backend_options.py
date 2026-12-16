@@ -14,13 +14,14 @@ from pytorchsim.frontend.inductor import graph_memory
 
 
 def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=(), scalar_values=None):
-    """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as
-    mutated is inout, another in or out by the kernel's buffers; its span is its layout's storage size. on_chip is
-    graph_memory's."""
+    """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as mutated is
+    inout, another in or out by the kernel's buffers; its span is its layout's storage size. on_chip is graph_memory's.
+    A tensor passed by value (a CPU scalar) is a scalar of the kernel, not a tensor of the spec."""
     buffers = kernel.args
+    signature = (kernel.triton_meta or {}).get("signature", {})
     args, placed = [], []
     for arg in buffers.python_argdefs()[2]:
-        if not isinstance(arg, TensorArg):
+        if not isinstance(arg, TensorArg) or not str(signature.get(arg.name, "*")).startswith("*"):
             continue
         if arg.buffer in buffers.inplace_buffers or arg.name in mutated_arg_names:
             role = "inout"

@@ -37,7 +37,7 @@ def run(workdir, meta, args):
     try:
         qemu.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
                      grid=meta.get("launch_grid"))
-    except qemu.launcher().QEMUError as e:
+    except qemu.launcher().QemuError as e:
         raise RuntimeError(f"[QEMU] {meta['kernel_name']} failed:\n{e}") from None
 
     if key:

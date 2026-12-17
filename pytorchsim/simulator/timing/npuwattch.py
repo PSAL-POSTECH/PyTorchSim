@@ -209,8 +209,8 @@ def run_config(machine, result_path):
     y = machine["yaml"]
     text = open(_log_of(result_path), errors="ignore").read()
     lanes = int(y["vpu_num_lanes"])
-    vcix = y.get("vcix") or {}
-    dim = int(vcix.get("tpu_mxu_registers", 1)) * lanes
+    cp = y.get("cp") or {}
+    dim = int(cp.get("tpu_mxu_registers", 1)) * lanes
     zvl = next((int(e[3:-1]) for e in y.get("isa", []) if str(e).startswith("zvl") and str(e).endswith("b")),
                None)
     echo = DRAM_ECHO.search(text)
@@ -429,7 +429,6 @@ def _check_units(dumps, runs, result, lanes, arrays, mxu_unit):
 def kernel_entry(workdir, launch_dir, machine, cfg, result_path, copy_result_paths, index):
     """One kernels[] entry: the launch's TOG and its copy nodes, totalled."""
     meta = json.load(open(os.path.join(workdir, "meta.json")))
-    manifest = contract.kernel_object(workdir) or {}
     y = machine["yaml"]
     lanes, dim = cfg["vpu_num_lanes"], cfg["systolic_array"]["width"]
     arrays = cfg["systolic_array"]["per_core"]

@@ -10,9 +10,9 @@ def test_matmul_scalar(device):
     def matmul_fused(a, b, c):
         return torch.matmul(a, b) * c
     torch.manual_seed(0)
-    input = torch.randn(128, 128)
-    weight = torch.randn(128, 128)
-    bias = torch.randn(128)
+    input = torch.randn(128, 128, dtype=torch.bfloat16)
+    weight = torch.randn(128, 128, dtype=torch.bfloat16)
+    bias = torch.randn(128, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     w1 = weight.to(device=device)
     x2 = input.to("cpu")
@@ -21,7 +21,7 @@ def test_matmul_scalar(device):
     opt_fn = torch.compile(dynamic=False)(matmul_fused)
     res = opt_fn(x1, w1, c)
     y = matmul_fused(x2, w2, c)
-    check_result("Matmul Scalar Fusion Forward", res, y)
+    check_result("Matmul Scalar Fusion Forward", res, y, rtol=5e-2, atol=5e-2)
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

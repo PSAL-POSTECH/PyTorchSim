@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 
 project(TORCH_OPENREG CXX C)
 
-
 set(LIBRARY_NAME openreg)
 
 file(GLOB_RECURSE SOURCE_FILES

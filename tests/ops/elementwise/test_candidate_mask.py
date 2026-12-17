@@ -1,8 +1,7 @@
-"""Every tile a generated kernel is offered must be one Inductor's source is right for: Inductor drops an axis's
-mask when numel divides its max block, so a candidate larger than that max block, not dividing numel, runs the
-last program past the tensor. Breaks if a candidate outgrows TritonNPUKernel.max_block (MobileNet's 401408 and
-Yolov5's 3 x 409600 channels-last copy fault or are refused). A y axis past one y grid keeps its mask; reading
-it as dropped left Diffusion's bf16 channels-last silu (ynumel 102400) with no tile and a None YBLOCK."""
+"""Every block a generated kernel runs with must be one Inductor's source is right for: Inductor drops an axis's
+mask when numel divides its max block, so a block larger than that max block, not dividing numel, runs the
+last program past the tensor (MobileNet's 401408 and Yolov5's 3 x 409600 channels-last copy fault or are
+refused). A y axis past one y grid keeps its mask (Diffusion's bf16 channels-last silu, ynumel 102400)."""
 import os
 import sys
 

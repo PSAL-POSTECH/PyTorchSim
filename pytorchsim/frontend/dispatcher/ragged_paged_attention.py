@@ -176,7 +176,7 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
             base = (pg[:, None, None] * PS + tl.arange(0, PS)[None, :, None]) * (2 * HKV * D)
             kb = tl.reshape(tl.load(c_ptr + base + (2 * h) * D + rd[None, None, :]), (BKV, D))
             vb = tl.reshape(tl.load(c_ptr + base + (2 * h + 1) * D + rd[None, None, :]), (BKV, D))
-            vb = tl.where(live[:, None], vb.to(tl.bfloat16), 0.0)
+            vb = tl.where(live[:, None], vb, 0.0)
             s = tl.dot(q, tl.trans(kb.to(tl.bfloat16)), out_dtype=tl.float32) * SCALE
             s = tl.where(live[None, :], s, -1.0e30)
             m_new = tl.maximum(m_i, tl.max(s, axis=1))

@@ -164,15 +164,14 @@ def write_cycle_tables(workdir, meta):
             f"the tog step (--tog), which is what builds the TOG")
     with open(types_path) as fh:
         tiles = json.load(fh)
-    offsets = tiles["overlap_offset"]
-    n_tiles = len(offsets)
+    n_tiles = len(tiles["compute_types"])
 
     m5out = gem5.run_cycle_binary(workdir, meta)
     if m5out is None:
         raise RuntimeError(
             f"[Gem5] sampling failed for {kernel}, so compute latency would "
             f"not be modelled at all")
-    table, rows = gem5.tile_tables(m5out, offsets)
+    table, rows = gem5.tile_tables(m5out, n_tiles)
 
     if os.path.abspath(so_path) != os.path.abspath(os.path.join(workdir, TOG_SO)):
         shutil.copyfile(so_path, os.path.join(workdir, TOG_SO))

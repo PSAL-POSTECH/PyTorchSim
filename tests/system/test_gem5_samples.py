@@ -25,7 +25,7 @@ def _dump(tile, call, cycles, admitted):
 
 def _refusal(m5out, n_tiles):
     try:
-        gem5.tile_tables(m5out, [None] * n_tiles)
+        gem5.tile_tables(m5out, n_tiles)
     except ValueError as e:
         return str(e)
     return "no refusal"
@@ -42,8 +42,8 @@ def _m5out(keys):
 
 def test_every_call_on_its_row():
     m5out = _m5out([(1, 0, 900, 9), (0, 0, 800, 8), (1, 1, 300, 3), (0, 1, 200, 2)])
-    table, rows = gem5.tile_tables(m5out, [None, 100])
-    assert table == [(800, 0), (900, 800), (200, 0), (300, 200)]
+    table, rows = gem5.tile_tables(m5out, 2)
+    assert table == [(800, 0), (900, 0), (200, 0), (300, 0)]
     assert rows == [(0, "Issue", "micro-ops", 8, 8), (0, "Vpu", "cycles", 4, 8),
                     (1, "Issue", "micro-ops", 8, 9), (1, "Vpu", "cycles", 4, 9),
                     (2, "Issue", "micro-ops", 8, 2), (2, "Vpu", "cycles", 4, 2),

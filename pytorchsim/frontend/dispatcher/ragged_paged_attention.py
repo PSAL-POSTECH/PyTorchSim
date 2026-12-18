@@ -7,6 +7,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import pytorchsim
 from torch.library import wrap_triton
 
 from pytorchsim import config
@@ -209,10 +210,13 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
             live = start + tl.arange(0, BKV) < pos
             pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKV // PS))
             base = (pg[:, None, None] * PS + tl.arange(0, PS)[None, :, None]) * (2 * HKV * D)
-            kba = tl.reshape(tl.load(c_ptr + base + (2 * ha) * D + rd[None, None, :]), (BKV, D))
-            vba = tl.reshape(tl.load(c_ptr + base + (2 * ha + 1) * D + rd[None, None, :]), (BKV, D))
-            kbb = tl.reshape(tl.load(c_ptr + base + (2 * hb) * D + rd[None, None, :]), (BKV, D))
-            vbb = tl.reshape(tl.load(c_ptr + base + (2 * hb + 1) * D + rd[None, None, :]), (BKV, D))
+            r2 = tl.arange(0, 2 * D)
+            kva = tl.reshape(tl.load(c_ptr + base + (2 * ha) * D + r2[None, None, :]), (BKV, 2, D))
+            kba, vba = tl.split(pytorchsim.layout_constraint(tl.permute(kva, (0, 2, 1)),
+                                                             pytorchsim.lane_layout(1, 3, (0, 2))))
+            kvb = tl.reshape(tl.load(c_ptr + base + (2 * hb) * D + r2[None, None, :]), (BKV, 2, D))
+            kbb, vbb = tl.split(pytorchsim.layout_constraint(tl.permute(kvb, (0, 2, 1)),
+                                                             pytorchsim.lane_layout(1, 3, (0, 2))))
             pa, aa, ma, la = _rpa_qk(qa, kba, live, ma, la, SCALE)
             pb, ab, mb, lb = _rpa_qk(qb, kbb, live, mb, lb, SCALE)
             acca = _rpa_pv(pa, tl.where(live[:, None], vba, 0.0), acca, aa, HAS_V_SCALE, V_SCALE)

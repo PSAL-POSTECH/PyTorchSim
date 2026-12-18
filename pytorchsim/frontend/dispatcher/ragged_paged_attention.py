@@ -34,7 +34,7 @@ class RaggedPagedAttentionDecode(CustomFusedKernel):
 
     def plan(self, q, k, v, kv_cache, kv_lens, page_indices, sm_scale, k_scale, v_scale):
         """v3's decode block (rpa_block_tokens) over the sequence's pages, declined where a tile is not a power
-        of two, the pages do not divide into blocks, or the block overruns the scratchpad budget."""
+        of two, the pages do not divide into blocks, the KV heads are odd, or the block overruns the budget."""
         why = _refuse(q, k, v, kv_cache, kv_lens, page_indices)
         if why is not None:
             return why
@@ -44,6 +44,8 @@ class RaggedPagedAttentionDecode(CustomFusedKernel):
         BKV = rpa_block_tokens(kv_cache.dtype, HKV, D, PS, PPS * PS)
         if BKV & (BKV - 1) or (PPS * PS) % BKV:
             return Decline(f"a block of {BKV} tokens over {PPS * PS}: not a power of two dividing it")
+        if HKV % 2:
+            return Decline(f"{HKV} KV heads: the kernel carries two at a time")
         GP = next_pow2(HQ // HKV)
         if not fits_scratchpad(_tiles(GP, BKV, D, q.dtype.itemsize, kv_cache.dtype.itemsize)):
             return Decline(f"a block of {BKV} tokens overruns the scratchpad budget")
@@ -135,10 +137,48 @@ def _refuse(q, k, v, kv_cache, kv_lens, page_indices):
 
 
 def _tiles(GP, BKV, D, qsize, kvsize):
-    """One block's tiles: q, K and its bf16, V and its f32, the page rows, f32 scores and probabilities,
-    the f32 accumulators."""
-    return ([(GP, D, qsize), (BKV, D, kvsize), (BKV, D, 2), (BKV, D, kvsize), (BKV, D, 4), (1, BKV, 4), (1, BKV, 4)]
+    """One block's tiles for the two KV heads it carries at once: per head q, K, V and its bf16, the f32 scores
+    and probabilities, the f32 accumulators; and the page rows they share."""
+    head = ([(GP, D, qsize), (BKV, D, kvsize), (BKV, D, kvsize), (BKV, D, 2)]
             + [(GP, BKV, 4)] * 4 + [(GP, D, 4)] * 3)
+    return head * 2 + [(1, BKV, 4), (1, BKV, 4)]
+
+
+@triton.jit
+def _rpa_head(q_ptr, k_ptr, v_ptr, b, h, HKV: tl.constexpr, G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr,
+              SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr):
+    """KV head h of sequence b before its first block: (q, running max, running sum, accumulator), the max, sum
+    and accumulator over its new token alone."""
+    rd = tl.arange(0, D)
+    rg = tl.arange(0, GP)
+    q = tl.load(q_ptr + ((b * HKV + h) * G + rg[:, None]) * D + rd[None, :], mask=rg[:, None] < G, other=0.0)
+    kn = tl.load(k_ptr + (b * HKV + h) * D + rd).to(tl.float32)
+    vn = tl.load(v_ptr + (b * HKV + h) * D + rd).to(tl.float32)
+    acc = tl.zeros((GP, D), dtype=tl.float32) + vn[None, :]
+    if HAS_V_SCALE:
+        acc = acc * V_SCALE
+    return q, tl.sum(q.to(tl.float32) * kn[None, :], axis=1) * SCALE, tl.full((GP,), 1.0, dtype=tl.float32), acc
+
+
+@triton.jit
+def _rpa_qk(q, kb, live, m_i, l_i, SCALE: tl.constexpr):
+    """One block's scores q @ K^T of a head, masked to its live tokens: (probabilities, the running sum's and
+    accumulator's rescale, new running max, new running sum)."""
+    s = tl.dot(q, tl.trans(kb.to(tl.bfloat16)), out_dtype=tl.float32) * SCALE
+    s = tl.where(live[None, :], s, -1.0e30)
+    m_new = tl.maximum(m_i, tl.max(s, axis=1))
+    alpha = tl.exp(m_i - m_new)
+    p = tl.exp(s - m_new[:, None])
+    return p, alpha, m_new, l_i * alpha + tl.sum(p, axis=1)
+
+
+@triton.jit
+def _rpa_pv(p, vb, acc, alpha, HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr):
+    """The accumulator rescaled by alpha plus one block's p @ V, scaled by V_SCALE."""
+    pv = tl.dot(p.to(tl.bfloat16), vb.to(tl.bfloat16), out_dtype=tl.float32)
+    if HAS_V_SCALE:
+        pv = pv * V_SCALE
+    return acc * alpha[:, None] + pv
 
 
 @triton.jit
@@ -146,9 +186,9 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
                        G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, PS: tl.constexpr,
                        PPS: tl.constexpr, BKV: tl.constexpr, SCALE: tl.constexpr,
                        HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr):
-    """Sequence pid: its new K and V stored at token kv_len - 1, then per KV head its G query heads over that
-    token and the cache's earlier ones in BKV-token blocks gathered through the page table: q @ K and p @ V as
-    bf16 (v6e's f32 matrix mode multiplies at bf16), the score scaled by SCALE and p @ V by V_SCALE."""
+    """Sequence pid: its new K and V stored at token kv_len - 1, then two KV heads at a time, their steps
+    interleaved as v3 overlaps one head's p @ V with the next's q @ K, over BKV-token blocks of pages
+    gathered through the page table; the score scaled by SCALE and p @ V by V_SCALE."""
     b = tl.program_id(0)
     rd = tl.arange(0, D)
     rg = tl.arange(0, GP)
@@ -160,33 +200,24 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
     tl.store(row0 + (2 * rh[:, None]) * D + rd[None, :], tl.load(k_ptr + (b * HKV + rh[:, None]) * D + rd[None, :]))
     tl.store(row0 + (2 * rh[:, None] + 1) * D + rd[None, :],
              tl.load(v_ptr + (b * HKV + rh[:, None]) * D + rd[None, :]))
-    for h in range(HKV):
-        q = tl.load(q_ptr + ((b * HKV + h) * G + rg[:, None]) * D + rd[None, :], mask=rows, other=0.0)
-        kn = tl.load(k_ptr + (b * HKV + h) * D + rd).to(tl.float32)
-        vn = tl.load(v_ptr + (b * HKV + h) * D + rd).to(tl.float32)
-        m_i = tl.sum(q.to(tl.float32) * kn[None, :], axis=1) * SCALE
-        l_i = tl.full((GP,), 1.0, dtype=tl.float32)
-        acc = tl.zeros((GP, D), dtype=tl.float32) + vn[None, :]
-        if HAS_V_SCALE:
-            acc = acc * V_SCALE
+    for hp in range(HKV // 2):
+        ha = 2 * hp
+        hb = ha + 1
+        qa, ma, la, acca = _rpa_head(q_ptr, k_ptr, v_ptr, b, ha, HKV, G, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
+        qb, mb, lb, accb = _rpa_head(q_ptr, k_ptr, v_ptr, b, hb, HKV, G, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
         for start in tl.static_range(0, PPS * PS, BKV):
-            t = start + tl.arange(0, BKV)
-            live = t < pos
+            live = start + tl.arange(0, BKV) < pos
             pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKV // PS))
             base = (pg[:, None, None] * PS + tl.arange(0, PS)[None, :, None]) * (2 * HKV * D)
-            kb = tl.reshape(tl.load(c_ptr + base + (2 * h) * D + rd[None, None, :]), (BKV, D))
-            vb = tl.reshape(tl.load(c_ptr + base + (2 * h + 1) * D + rd[None, None, :]), (BKV, D))
-            vb = tl.where(live[:, None], vb, 0.0)
-            s = tl.dot(q, tl.trans(kb.to(tl.bfloat16)), out_dtype=tl.float32) * SCALE
-            s = tl.where(live[None, :], s, -1.0e30)
-            m_new = tl.maximum(m_i, tl.max(s, axis=1))
-            alpha = tl.exp(m_i - m_new)
-            p = tl.exp(s - m_new[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            pv = tl.dot(p.to(tl.bfloat16), vb.to(tl.bfloat16), out_dtype=tl.float32)
-            if HAS_V_SCALE:
-                pv = pv * V_SCALE
-            acc = acc * alpha[:, None] + pv
-            m_i = m_new
-        out = (acc / l_i[:, None]).to(o_ptr.dtype.element_ty)
-        tl.store(o_ptr + ((b * HKV + h) * G + rg[:, None]) * D + rd[None, :], out, mask=rows)
+            kba = tl.reshape(tl.load(c_ptr + base + (2 * ha) * D + rd[None, None, :]), (BKV, D))
+            vba = tl.reshape(tl.load(c_ptr + base + (2 * ha + 1) * D + rd[None, None, :]), (BKV, D))
+            kbb = tl.reshape(tl.load(c_ptr + base + (2 * hb) * D + rd[None, None, :]), (BKV, D))
+            vbb = tl.reshape(tl.load(c_ptr + base + (2 * hb + 1) * D + rd[None, None, :]), (BKV, D))
+            pa, aa, ma, la = _rpa_qk(qa, kba, live, ma, la, SCALE)
+            pb, ab, mb, lb = _rpa_qk(qb, kbb, live, mb, lb, SCALE)
+            acca = _rpa_pv(pa, tl.where(live[:, None], vba, 0.0), acca, aa, HAS_V_SCALE, V_SCALE)
+            accb = _rpa_pv(pb, tl.where(live[:, None], vbb, 0.0), accb, ab, HAS_V_SCALE, V_SCALE)
+        tl.store(o_ptr + ((b * HKV + ha) * G + rg[:, None]) * D + rd[None, :],
+                 (acca / la[:, None]).to(o_ptr.dtype.element_ty), mask=rows)
+        tl.store(o_ptr + ((b * HKV + hb) * G + rg[:, None]) * D + rd[None, :],
+                 (accb / lb[:, None]).to(o_ptr.dtype.element_ty), mask=rows)

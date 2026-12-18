@@ -75,19 +75,18 @@ def _gem5_failure(proc, log_path):
             + "\n  ".join(h[:300] for h in hits[:3]))
 
 
-def tile_tables(m5out, overlap_offsets):
+def tile_tables(m5out, n_tiles):
     """The cycle table and the unit rows of a gem5 run: a row per dump the compiler's gem5_samples
-    reads, in the order it returns them; whatever that reader refuses is raised, not sampled around."""
-    dumps = compiler_bridge.compiler_contract("gem5_samples").read(m5out, len(overlap_offsets))
-    return cycle_table(overlap_offsets, dumps), unit_rows(dumps)
+    reads for n_tiles tiles, in the order it returns them; whatever that reader refuses is raised,
+    not sampled around."""
+    dumps = compiler_bridge.compiler_contract("gem5_samples").read(m5out, n_tiles)
+    return cycle_table(dumps), unit_rows(dumps)
 
 
-def cycle_table(overlap_offsets, dumps):
-    """[(cycle, overlapping_cycle), ...], one per gem5 dump in row order. The compiler states each
-    tile's overlap offset (None where nothing of it overlaps), and each dump names its tile."""
-    return [(int(d["cycles"]), 0 if (off := overlap_offsets[d["tile"]]) is None
-             else max(int(d["cycles"]) - int(off), 0))
-            for d in dumps]
+def cycle_table(dumps):
+    """[(cycle, overlapping_cycle), ...], one per gem5 dump in row order. The overlapping cycle is 0
+    for every row; the column stays because TOGSim's cycle table has two columns."""
+    return [(int(d["cycles"]), 0) for d in dumps]
 
 
 def unit_rows(dumps):

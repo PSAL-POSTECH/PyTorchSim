@@ -146,31 +146,32 @@ def _tiles(GP, BKV, D, qsize, kvsize):
 
 
 @triton.jit
-def _rpa_head(q_ptr, k_ptr, v_ptr, b, h, HKV: tl.constexpr, G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr,
-              SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr):
-    """KV head h of sequence b before its first block: (q, running max, running sum, accumulator), the max, sum
-    and accumulator over its new token alone."""
+def _rpa_new_token(q_ptr, k_ptr, v_ptr, b, h, HKV: tl.constexpr, G: tl.constexpr, GP: tl.constexpr,
+                   D: tl.constexpr):
+    """KV head h of sequence b: its query rows (GP, past G zero) and its new token's key and value in f32."""
     rd = tl.arange(0, D)
     rg = tl.arange(0, GP)
     q = tl.load(q_ptr + ((b * HKV + h) * G + rg[:, None]) * D + rd[None, :], mask=rg[:, None] < G, other=0.0)
     kn = tl.load(k_ptr + (b * HKV + h) * D + rd).to(tl.float32)
     vn = tl.load(v_ptr + (b * HKV + h) * D + rd).to(tl.float32)
-    acc = tl.zeros((GP, D), dtype=tl.float32) + vn[None, :]
-    if HAS_V_SCALE:
-        acc = acc * V_SCALE
-    return q, tl.sum(q.to(tl.float32) * kn[None, :], axis=1) * SCALE, tl.full((GP,), 1.0, dtype=tl.float32), acc
+    return q, kn, vn
 
 
 @triton.jit
-def _rpa_qk(q, kb, live, m_i, l_i, SCALE: tl.constexpr):
-    """One block's scores q @ K^T of a head, masked to its live tokens: (probabilities, the running sum's and
-    accumulator's rescale, new running max, new running sum)."""
+def _rpa_start(q, kn, vn, GP: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr,
+               V_SCALE: tl.constexpr):
+    """A head before its first block, over its new token alone: (running max, running sum, accumulator)."""
+    acc = tl.zeros((GP, D), dtype=tl.float32) + vn[None, :]
+    if HAS_V_SCALE:
+        acc = acc * V_SCALE
+    return tl.sum(q.to(tl.float32) * kn[None, :], axis=1) * SCALE, tl.full((GP,), 1.0, dtype=tl.float32), acc
+
+
+@triton.jit
+def _rpa_scores(q, kb, live, SCALE: tl.constexpr):
+    """One block's scores q @ K^T of a head, scaled and masked to its live tokens."""
     s = tl.dot(q, tl.trans(kb.to(tl.bfloat16)), out_dtype=tl.float32) * SCALE
-    s = tl.where(live[None, :], s, -1.0e30)
-    m_new = tl.maximum(m_i, tl.max(s, axis=1))
-    alpha = tl.exp(m_i - m_new)
-    p = tl.exp(s - m_new[:, None])
-    return p, alpha, m_new, l_i * alpha + tl.sum(p, axis=1)
+    return tl.where(live[None, :], s, -1.0e30)
 
 
 @triton.jit
@@ -187,9 +188,9 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
                        G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, PS: tl.constexpr,
                        PPS: tl.constexpr, BKV: tl.constexpr, SCALE: tl.constexpr,
                        HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr):
-    """Sequence pid: its new K and V stored at token kv_len - 1, then two KV heads at a time, their steps
-    interleaved as v3 overlaps one head's p @ V with the next's q @ K, over BKV-token blocks of pages
-    gathered through the page table; the score scaled by SCALE and p @ V by V_SCALE."""
+    """Sequence pid: its new K and V stored at token kv_len - 1, then two KV heads at a time, step by step as v3
+    interleaves its heads, over BKV-token blocks of pages gathered through the page table; the score scaled by
+    SCALE and p @ V by V_SCALE."""
     b = tl.program_id(0)
     rd = tl.arange(0, D)
     rg = tl.arange(0, GP)
@@ -204,8 +205,10 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
     for hp in range(HKV // 2):
         ha = 2 * hp
         hb = ha + 1
-        qa, ma, la, acca = _rpa_head(q_ptr, k_ptr, v_ptr, b, ha, HKV, G, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
-        qb, mb, lb, accb = _rpa_head(q_ptr, k_ptr, v_ptr, b, hb, HKV, G, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
+        qa, kna, vna = _rpa_new_token(q_ptr, k_ptr, v_ptr, b, ha, HKV, G, GP, D)
+        qb, knb, vnb = _rpa_new_token(q_ptr, k_ptr, v_ptr, b, hb, HKV, G, GP, D)
+        ma, la, acca = _rpa_start(qa, kna, vna, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
+        mb, lb, accb = _rpa_start(qb, knb, vnb, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
         for start in tl.static_range(0, PPS * PS, BKV):
             live = start + tl.arange(0, BKV) < pos
             pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKV // PS))
@@ -217,8 +220,14 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
             kvb = tl.reshape(tl.load(c_ptr + base + (2 * hb) * D + r2[None, None, :]), (BKV, 2, D))
             kbb, vbb = tl.split(pytorchsim.layout_constraint(tl.permute(kvb, (0, 2, 1)),
                                                              pytorchsim.lane_layout(1, 3, (0, 2))))
-            pa, aa, ma, la = _rpa_qk(qa, kba, live, ma, la, SCALE)
-            pb, ab, mb, lb = _rpa_qk(qb, kbb, live, mb, lb, SCALE)
+            sa = _rpa_scores(qa, kba, live, SCALE)
+            sb = _rpa_scores(qb, kbb, live, SCALE)
+            na = tl.maximum(ma, tl.max(sa, axis=1))
+            nb = tl.maximum(mb, tl.max(sb, axis=1))
+            aa, ab = tl.exp(ma - na), tl.exp(mb - nb)
+            pa, pb = tl.exp(sa - na[:, None]), tl.exp(sb - nb[:, None])
+            la, lb = la * aa + tl.sum(pa, axis=1), lb * ab + tl.sum(pb, axis=1)
+            ma, mb = na, nb
             acca = _rpa_pv(pa, tl.where(live[:, None], vba, 0.0), acca, aa, HAS_V_SCALE, V_SCALE)
             accb = _rpa_pv(pb, tl.where(live[:, None], vbb, 0.0), accb, ab, HAS_V_SCALE, V_SCALE)
         tl.store(o_ptr + ((b * HKV + ha) * G + rg[:, None]) * D + rd[None, :],

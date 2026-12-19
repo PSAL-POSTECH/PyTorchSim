@@ -158,13 +158,18 @@ def _rpa_new_token(q_ptr, k_ptr, v_ptr, b, h, HKV: tl.constexpr, G: tl.constexpr
 
 
 @triton.jit
-def _rpa_start(q, kn, vn, GP: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr, HAS_V_SCALE: tl.constexpr,
-               V_SCALE: tl.constexpr):
-    """A head before its first block, over its new token alone: (running max, running sum, accumulator)."""
+def _rpa_start(vn, GP: tl.constexpr, D: tl.constexpr, HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr):
+    """A head before its first block, over its new token alone: (running sum, accumulator)."""
     acc = tl.zeros((GP, D), dtype=tl.float32) + vn[None, :]
     if HAS_V_SCALE:
         acc = acc * V_SCALE
-    return tl.sum(q.to(tl.float32) * kn[None, :], axis=1) * SCALE, tl.full((GP,), 1.0, dtype=tl.float32), acc
+    return tl.full((GP,), 1.0, dtype=tl.float32), acc
+
+
+@triton.jit
+def _rpa_new_score(q, kn, SCALE: tl.constexpr):
+    """A head's score of its new token, the running max before its first block."""
+    return tl.sum(q.to(tl.float32) * kn[None, :], axis=1) * SCALE
 
 
 @triton.jit
@@ -207,8 +212,8 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
         hb = ha + 1
         qa, kna, vna = _rpa_new_token(q_ptr, k_ptr, v_ptr, b, ha, HKV, G, GP, D)
         qb, knb, vnb = _rpa_new_token(q_ptr, k_ptr, v_ptr, b, hb, HKV, G, GP, D)
-        ma, la, acca = _rpa_start(qa, kna, vna, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
-        mb, lb, accb = _rpa_start(qb, knb, vnb, GP, D, SCALE, HAS_V_SCALE, V_SCALE)
+        la, acca = _rpa_start(vna, GP, D, HAS_V_SCALE, V_SCALE)
+        lb, accb = _rpa_start(vnb, GP, D, HAS_V_SCALE, V_SCALE)
         for start in tl.static_range(0, PPS * PS, BKV):
             live = start + tl.arange(0, BKV) < pos
             pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKV // PS))
@@ -222,6 +227,9 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
                                                              pytorchsim.lane_layout(1, 3, (0, 2))))
             sa = _rpa_scores(qa, kba, live, SCALE)
             sb = _rpa_scores(qb, kbb, live, SCALE)
+            if start == 0:
+                ma = _rpa_new_score(qa, kna, SCALE)
+                mb = _rpa_new_score(qb, knb, SCALE)
             na = tl.maximum(ma, tl.max(sa, axis=1))
             nb = tl.maximum(mb, tl.max(sb, axis=1))
             aa, ab = tl.exp(ma - na), tl.exp(mb - nb)

@@ -8,7 +8,7 @@ from result_check import check_result
 class Matmul_ActivationFn(torch.nn.Module):
     def __init__(self, input_size, output_size, activation_fn):
         super(Matmul_ActivationFn, self).__init__()
-        self.linear1 = torch.nn.Linear(input_size, output_size)
+        self.linear1 = torch.nn.Linear(input_size, output_size, dtype=torch.bfloat16)
         if activation_fn == "relu":
             self.activation_fn = torch.nn.ReLU()
         elif activation_fn == "sigmoid":
@@ -24,7 +24,7 @@ class Matmul_ActivationFn(torch.nn.Module):
 class Matmul_Residual_ActivationFn(torch.nn.Module):
     def __init__(self, input_size, output_size, activation_fn):
         super(Matmul_Residual_ActivationFn, self).__init__()
-        self.linear1 = torch.nn.Linear(input_size, output_size)
+        self.linear1 = torch.nn.Linear(input_size, output_size, dtype=torch.bfloat16)
         if activation_fn == "relu":
             self.activation_fn = torch.nn.ReLU()
         elif activation_fn == "sigmoid":
@@ -39,7 +39,7 @@ class Matmul_Residual_ActivationFn(torch.nn.Module):
 
 def test_matmul_activation(device, batch_size=16, input_size=32, output_size=8, activation_fn="relu"):
     torch.manual_seed(0)
-    input = torch.randn(batch_size, input_size)
+    input = torch.randn(batch_size, input_size, dtype=torch.bfloat16)
     if device:
         x1 = copy.deepcopy(input).to(device=device)
     x2 = copy.deepcopy(input).to("cpu")
@@ -51,7 +51,7 @@ def test_matmul_activation(device, batch_size=16, input_size=32, output_size=8, 
     cpu_model = copy.deepcopy(model).to("cpu")
     cpu_y = cpu_model(x2)
     if device:
-        check_result(f"Matmul_ActivationFn {activation_fn}", y, cpu_y)
+        check_result(f"Matmul_ActivationFn {activation_fn}", y, cpu_y, rtol=5e-2, atol=5e-2)
     else:
         print("CPU output > ", cpu_y)
 

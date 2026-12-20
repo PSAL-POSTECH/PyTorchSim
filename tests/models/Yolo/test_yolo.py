@@ -493,14 +493,13 @@ def run_yolo(device, version="v8", batch=1, imgsz=None, compile_model=True, rtol
     print(f"  blocks: {', '.join(sorted(set(top)))}")
 
     _assert_character(version, model_cpu, cfg, imgsz)
-    model_cpu.to(_DTYPES[dtype])
-
     g = torch.Generator().manual_seed(0)
-    x = torch.randn(batch, 3, imgsz, imgsz, generator=g).to(_DTYPES[dtype])
+    x = torch.randn(batch, 3, imgsz, imgsz, generator=g)
+    _cache_anchors(model_cpu, x)
+    model_cpu.to(_DTYPES[dtype])
+    x = x.to(_DTYPES[dtype])
 
     cpu_out = _tensors(f32_reference(model_cpu)(x.float()))
-
-    _cache_anchors(model_cpu, x)
     model_npu = copy.deepcopy(model_cpu).to(device).eval()
     if compile_model:
         model_npu = torch.compile(model_npu, dynamic=False)

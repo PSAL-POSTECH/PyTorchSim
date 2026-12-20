@@ -47,14 +47,15 @@ def test_a_compiled_chain_states_on_chip():
         return options
 
     g = torch.Generator().manual_seed(0)
-    x, w1, w2 = (torch.randn(128, 128, generator=g) for _ in range(3))
+    x, w1, w2 = (torch.randn(128, 128, generator=g, dtype=torch.bfloat16) for _ in range(3))
     fn = lambda x, w1, w2: torch.relu(x @ w1) @ w2  # noqa: E731
     torch._dynamo.reset()
     with mock.patch.object(kernel, "backend_options", record), \
             mock.patch.object(backend_options, "backend_options", record), \
             inductor_config.patch(force_disable_caches=True):
         got = torch.compile(fn, dynamic=False)(*[t.to("npu:0") for t in (x, w1, w2)])
-    torch.testing.assert_close(got.cpu(), fn(x, w1, w2), rtol=1e-3, atol=1e-3)
+    want = (torch.relu(x.float() @ w1.float()).bfloat16().float() @ w2.float()).bfloat16()
+    torch.testing.assert_close(got.cpu(), want, rtol=5e-2, atol=5e-2)
     kept = [{s["args"][i]["role"] for i in s.get("on_chip", ())} for s in specs]
     assert all("graph_prefetch" not in s for s in specs), specs
     assert {"out"} in kept and {"in"} in kept and kept[-1] == {"in"}, kept

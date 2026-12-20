@@ -16,7 +16,7 @@ class my_MultiheadAttention(torch.nn.Module):
         # We assume d_v always equals d_k
         self.d_k = d_model // h
         self.h = h
-        self.linear = torch.nn.Linear(d_model, d_model)
+        self.linear = torch.nn.Linear(d_model, d_model, dtype=torch.bfloat16)
         self.attn = None
 
     def forward(self, query, key, value):
@@ -42,9 +42,9 @@ class my_MultiheadAttention(torch.nn.Module):
 
 def test_MHA(device, num_heads=12, embed_dim=768, input_seq=512):
     MHA = my_MultiheadAttention(num_heads, embed_dim)
-    cpu_query = torch.randn(num_heads, input_seq, embed_dim//num_heads)
-    cpu_key = torch.randn(num_heads, input_seq, embed_dim//num_heads)
-    cpu_value = torch.randn(num_heads, input_seq, embed_dim//num_heads)
+    cpu_query = torch.randn(num_heads, input_seq, embed_dim//num_heads, dtype=torch.bfloat16)
+    cpu_key = torch.randn(num_heads, input_seq, embed_dim//num_heads, dtype=torch.bfloat16)
+    cpu_value = torch.randn(num_heads, input_seq, embed_dim//num_heads, dtype=torch.bfloat16)
     cpu_res = MHA(cpu_query, cpu_key, cpu_value)
 
     query = cpu_query.clone().to(device=device)
@@ -54,7 +54,7 @@ def test_MHA(device, num_heads=12, embed_dim=768, input_seq=512):
     opt_fn = torch.compile(dynamic=False)(MHA)
     res = opt_fn(query, key, value)
 
-    check_result("MHA Forward", res, cpu_res)
+    check_result("MHA Forward", res, cpu_res, rtol=5e-2, atol=5e-2)
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

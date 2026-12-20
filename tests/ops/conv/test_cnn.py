@@ -7,9 +7,9 @@ from result_check import check_result
 class CNN(torch.nn.Module):
     def __init__(self):
         super(CNN, self).__init__()
-        self.conv1 = torch.nn.Conv2d(8, 16, 3, padding=1)
-        self.conv2 = torch.nn.Conv2d(16, 16, 3, padding=1)
-        self.norm = torch.nn.BatchNorm2d(16)
+        self.conv1 = torch.nn.Conv2d(8, 16, 3, padding=1, dtype=torch.bfloat16)
+        self.conv2 = torch.nn.Conv2d(16, 16, 3, padding=1, dtype=torch.bfloat16)
+        self.norm = torch.nn.BatchNorm2d(16, dtype=torch.bfloat16)
         self.maxpool = torch.nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         self.avgpool = torch.nn.AdaptiveAvgPool2d((1, 1))
 
@@ -23,7 +23,7 @@ class CNN(torch.nn.Module):
 
 def test_CNN(device):
     torch.manual_seed(0)
-    input = torch.randn(1, 8, 64, 64)
+    input = torch.randn(1, 8, 64, 64, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     x2 = input.to("cpu")
     model = CNN().eval()

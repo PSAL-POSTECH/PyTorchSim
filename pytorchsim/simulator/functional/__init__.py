@@ -47,10 +47,31 @@ def run(workdir, meta, args):
                         grid=meta.get("launch_grid"))
     except launcher.error() as e:
         raise RuntimeError(f"[{launcher.TAG}] {meta['kernel_name']} failed:\n{e}") from None
+    prepare_togsim(manifest, runtime, values)
 
     if key:
         _save_replay(workdir, meta, runtime, key)
     return read_outputs(workdir, meta, args)
+
+
+def prepare_togsim(manifest, runtime, scalar_values):
+    """Turn the raw runtime-attribute records the run left (runtime/runtime_attribute/<worker>.rec) into the files
+    TOGSim reads, a gather's index into its positions (the compiler's runtime.togsim_input), and remove the
+    records, which TOGSim refuses beside them; nothing for a kernel that declares no runtime attributes."""
+    if not manifest.get("runtime_attributes"):
+        return
+    ko = compiler_bridge.compiler_contract("kernel_object")
+    togsim_input = compiler_bridge.compiler_module("runtime.togsim_input")
+    out = os.path.join(runtime, ko.RUNTIME_ATTRIBUTE_DIR)
+    workers = sorted(int(n[:-len(".rec")]) for n in os.listdir(out) if n.endswith(".rec"))
+    try:
+        records = togsim_input.collect_records(manifest, runtime, workers)
+        records = togsim_input.expand_gather_positions(records, manifest, scalar_values)
+    except ko.ObjectError as e:
+        raise RuntimeError(f"[prepare-togsim] {manifest['name']}: {e}") from None
+    togsim_input.write_togsim_files(records, out)
+    for w in workers:
+        os.remove(os.path.join(runtime, ko.record_file(w)))
 
 
 def write_inputs(workdir, meta, args):

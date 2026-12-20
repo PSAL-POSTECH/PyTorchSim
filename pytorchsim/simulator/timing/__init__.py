@@ -100,8 +100,8 @@ def build_launch_record(meta, args, names=None):
 
 
 def attribute_dir(workdir):
-    """The runtime attribute records this launch's functional run left, which TOGSim reads, or None when
-    the kernel declares none; refused when it declares some and no functional run left them."""
+    """The runtime attribute files this launch's functional run left (functional.prepare_togsim), which TOGSim
+    reads, or None when the kernel declares none; refused when it declares some and no functional run left them."""
     d = compiler_bridge.runtime_attribute_dir(workdir)
     if d is not None and not os.path.isdir(d):
         raise FileNotFoundError(

@@ -1,6 +1,6 @@
-"""The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the ELF and
-kernel.json it is handed become a workdir, and the launch runs on Spike and, in timing mode, TOGSim. Inductor's
-benchmarker for npu (benchmark) times a choice's launch on TOGSim alone."""
+"""The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the binary and
+kernel.json it is handed become a workdir, and the launch runs on the functional device and, in timing mode,
+TOGSim. Inductor's benchmarker for npu (benchmark) times a choice's launch on TOGSim alone."""
 
 import base64
 import hashlib
@@ -50,8 +50,9 @@ def name_launch(names):
 
 
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
-    """One launch over `grid`: Spike first, so the tensors hold real values even if TOGSim fails, then (timing
-    mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open simulator."""
+    """One launch over `grid`: the functional device first, so the tensors hold real values even if TOGSim fails,
+    then (timing mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open
+    simulator."""
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
     meta = _get_meta(manifest, grid, args)
@@ -62,12 +63,12 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     names = [named.get(p) for p in meta["call_params"]]
     kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
-        with wallclock.span(wallclock.SPIKE, kernel_name):
+        with wallclock.span(wallclock.FUNCTIONAL, kernel_name):
             written = functional.run(workdir, meta, args)
-        logger.info("[Spike] %s wrote %s", kernel_name, written)
+        logger.info("[%s] %s wrote %s", functional.device().TAG, kernel_name, written)
     else:
-        logger.warning("[Spike] %s: functional mode is off, so the output tensors keep "
-                       "whatever they held", kernel_name)
+        logger.warning("[%s] %s: functional mode is off, so the output tensors keep "
+                       "whatever they held", functional.device().TAG, kernel_name)
 
     if not config.pytorchsim_timing_mode:
         logger.warning("[timing] %s: timing mode is off, so no cycles are reported", kernel_name)
@@ -84,7 +85,7 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
 
 def _measure(workdir, meta, args):
     """The cycles of a launch being benchmarked: timing.run as a benchmark (TOGSim alone, never queued on an open
-    session, no log or npuwattch entry), no Spike (its operands are random); inf when it does not simulate."""
+    session, no log or npuwattch entry), no functional run (its operands are random); inf when it does not simulate."""
     try:
         return timing.run(workdir, meta, args, benchmark=True)["total_cycles"]
     except (RuntimeError, FileNotFoundError) as e:
@@ -114,7 +115,7 @@ def _get_workdir(binary, kernel_object, manifest, artifacts):
     workdir = os.path.join(config.get_dump_path(), f"triton_{key}")
     os.makedirs(workdir, exist_ok=True)
     arts = manifest["artifacts"]
-    files = {arts["elf"]: bytes(binary), "kernel.json": kernel_object.encode()}
+    files = {arts[functional.device().EXECUTABLE]: bytes(binary), "kernel.json": kernel_object.encode()}
     for item in json.loads(artifacts).values() if artifacts else ():
         files[item["name"]] = base64.b64decode(item["data"])
     with FileLock(os.path.join(workdir, ".launch.lock"), timeout=LOCK_TIMEOUT):

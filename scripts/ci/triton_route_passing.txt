@@ -270,5 +270,5 @@ tests/ops/view/test_view3D_2D.py
 tests/system/test_graph_memory.py
 tests/system/test_launch_record.py
 tests/system/test_session_cycles.py
-tests/system/test_spike_placement.py
+tests/system/test_qemu_placement.py
 tests/system/test_tensor_placement.py

@@ -7,7 +7,7 @@ A map for development sessions; user-facing docs are `README.md`.
 PyTorchSim simulates an NPU under `torch.compile`. The `npu` device (PrivateUse1, `device/`) takes the graph,
 PyTorchSim's frontend (`pytorchsim/frontend/`) plugs npu into Dynamo, AOTAutograd and Inductor, and
 PyTorchSim-Triton-Backend (the compiler, a separate repository pinned in `third_party/`) lowers each Triton
-kernel to a RISC-V ELF and a tile-operation graph (TOG). A launch then runs on Spike (values) and, with
+kernel to a RISC-V ELF and a tile-operation graph (TOG). A launch then runs on QEMU (values) and, with
 `TORCHSIM_TIMING_MODE=1`, gem5 (tile cycles) and TOGSim (the machine's timeline).
 
 ## State of the frontend
@@ -40,7 +40,8 @@ machine file).
   `z`, `y`, `x` (the largest of its configs'), `grid_rule` true; its integer scalars. A kernel in a subgraph's
   wrapper (upstream's) has none.
 - **Launch.** `inductor.install()` registers `pytorchsim.backend.launcher.run_launch` with the compiler's Triton
-  driver; the wrapper's `kernel.run(...)` ends there: Spike, then (timing mode) gem5 tile cycles and TOGSim.
+  driver; the wrapper's `kernel.run(...)` ends there: the functional device (QEMU by default), then (timing mode)
+  gem5 tile cycles and TOGSim.
   A launch's npu tensors sit in simulated DRAM where the device allocated their storage (`torch.npu.sim_address`).
 - **Session.** Inside `with torch.npu.TOGSimulator()` one TOGSim process times the whole block: each timed launch
   is queued on it (`torch.npu.launch_kernel`, at `torch.npu.launch_context`'s stream and timestamp), and the block
@@ -74,7 +75,7 @@ the rest and builds the fastest. conv keeps its first tile (upstream's conv lowe
   the offered tiles. The kernel built from the pick gets its own through `TemplateMeta`.
 - **Timing.** `launcher.install()` registers `launcher.benchmark` with `register_benchmarker("npu", ...)`; it calls
   the choice once, and `run_launch` then simulates it alone (`launcher._measure`: `timing.run` as a
-  benchmark; no Spike, never queued on an open session, TOGSim's results left in the launch directory, not in
+  benchmark; no functional run, never queued on an open session, TOGSim's results left in the launch directory, not in
   `togsim_results/` or npuwattch, and the names
   `name_launch` left stay for the real launch), its cycles returned as Inductor's ms. A launch that does not
   simulate is inf.
@@ -113,7 +114,7 @@ is dropped): its programs are every tensor's blocks side by side. `is_big_gpu` i
 
 ## Every op runs on the NPU
 
-Work that runs on the host is absent from the TOG, so it is timed at zero and Spike never checks it; a model
+Work that runs on the host is absent from the TOG, so it is timed at zero and the functional device never checks it; a model
 with such an op has not run on this NPU. On npu an extern call (an op Inductor would hand to aten) is refused
 while lowering (`pytorchsim/frontend/inductor/extern.py`, `ExternOnNpu`), so it cannot pass silently. The fix
 is an `NpuLowering` in `pytorchsim/frontend/inductor/triton_kernels/`: a Triton kernel of its own launched through
@@ -127,7 +128,7 @@ reach the CPU to make a test pass; if one cannot be removed, say so and name it.
 | `device/` | The `npu` device: torch_openreg of PyTorch 2.15 (C++ backend, `torch_openreg/` Python package), installed with `pip install -e device`. `torch_openreg/openreg/__init__.py` holds `_inductor_backend_init`, Inductor's hook into the frontend, and what the simulator asks of the device: `sim_address` and `sim_address_alignment` (a storage's range in simulated DRAM, `SimDram` in `third_party/openreg/csrc/memory.cpp`), `torch.npu`'s TOGSim session (`TOGSimulator`, `launch_kernel`, `launch_context`, `launch_model`, `get_tog_simulator` / `set_tog_simulator`, `synchronize`) is `pytorchsim/simulator/timing/session.py`'s, imported at first use |
 | `pytorchsim/frontend/` | One package per layer npu plugs into; `install()` applies them in order (the floor `__init__.py` holds only `install()`, `append_pass`, `GraphPasses` and `GraphModulePasses`): `dynamo/` (`device_interface.py`, npu's DeviceInterface: a core is a multiprocessor), `pregrad/` (one file per pass before AOTAutograd), `decomposition/` (`preserved.py`, the ops npu preserves; `histc.py` and `zero_size_matmul.py`, the decompositions only npu has), `postgrad/` (one file per pass after it, run as npu's `device_custom_pass`: `complex_to_real.py`, `should_reinplace_scatter.py`), `inductor/` (`scheduling.py`, the `register_backend_for_device` call and `NpuScheduling`; `kernel.py`, `NpuKernel`; `wrapper.py`, `NpuWrapperCodegen`; `backend_options.py`, the spec and options a kernel hands the compiler; `graph_memory.py`, the buffers a graph keeps on chip between kernels; `extern.py`; `lowering.py`, `NpuLowering` and `Decline`; `triton_kernels/`, one module per op family: attention headwise and tokenwise, sort, topk, grouped_mm, depthwise conv; `templates/`, the configs the mm and conv templates are offered: `mm.py`, `conv.py`; `gemm_tiles.py`, the mm tiles this machine takes) |
 | `pytorchsim/backend/` | Building and launching a kernel: `compiler_bridge.py` (the compiler's contract modules, the target machine), `launcher.py` (the runner PTB's Triton driver launches through, its `name_launch`, and npu's benchmarker) |
-| `pytorchsim/simulator/` | What runs a kernel object: `functional/` (Spike, `.raw` tensors, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
+| `pytorchsim/simulator/` | What runs a kernel object: `functional/` (the functional devices QEMU, host and Spike, `.raw` tensors, the TOGSim input files from the run's records, replay), `timing/` (gem5 tile tables, TOGSim and its session, NPUWattch counters), `placement.py` (where a launch's tensors sit in simulated DRAM), `wallclock.py` (where the run's time went) |
 | `pytorchsim/contract.py`, `config.py` | What the stages share (the kernel workdir and its launch directories); the settings reader |
 | `tests/` | `ops/<family>/`, `models/<name>/`, `system/`; `scripts/ci/triton_route_passing.txt` lists which pass |
 | `scripts/` | `build_from_source.sh`, `util_viewer.py`, `trace_timeline.py`, `clear_codegen_cache.sh`, `setup_worktree.sh`; `ci/` for the workflows |
@@ -143,23 +144,24 @@ Read in `pytorchsim/config.py` unless noted:
 | `TORCHSIM_DIR` | `/workspace/PyTorchSim` | repo root |
 | `TORCHSIM_TARGET` | `tpuv6e` | the machine: a name under `$TOGSIM_DIR/configs` or a YAML path; the compiler and TOGSim both read it |
 | `TORCHSIM_TIMING_MODE` | `0` | `1` times each launch on gem5 + TOGSim |
-| `TORCHSIM_FUNCTIONAL_MODE` | `1` | `0` skips Spike (outputs are not computed) |
+| `TORCHSIM_FUNCTIONAL_MODE` | `1` | `0` skips the functional device (outputs are not computed) |
+| `TORCHSIM_FUNCTIONAL_DEVICE` | `qemu` | what computes the values: `qemu`; `host`, the kernel's native build (the Triton option `pytorchsim_lowering=host`; functional only, an error with `TORCHSIM_TIMING_MODE=1`); `spike`, Spike and pk on the ELF QEMU runs. No fallback between them |
 | `TORCHSIM_CODEGEN_MAPPING_STRATEGY` | `heuristic` | a template's tile: `heuristic` the first; `autotune` the top k timed on TOGSim (timing mode) |
 | `TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK` | `4` | the tiles `autotune` offers |
 | `TORCHSIM_KVCACHE_LAYOUT` | `headwise` | `tokenwise` takes the tokenwise decode attention kernel |
 | `TORCHSIM_DUMP_PATH` | `$TORCHSIM_DIR/outputs` | per-kernel workdirs; Inductor's cache (`.torchinductor`) when `TORCHINDUCTOR_CACHE_DIR` is unset, fixed at import |
 | `TORCHSIM_LOG_PATH` | `$TORCHSIM_DIR/togsim_results` | TOGSim results, logs and traces |
 | `TORCHSIM_RUNTIME_DIR` | unset | node-local directory for launch tensors (`contract.runtime_dir`) |
-| `TORCHSIM_SPIKE_JOBS` | unset | Spike processes a launch's grid is split across |
+| `TORCHSIM_QEMU_JOBS` | unset | QEMU or Spike processes a launch's grid is split across |
 | `TORCHSIM_DEBUG_MODE` | `0` | DEBUG log level |
 | `TORCHSIM_COMPILE_DIR`, `TORCHSIM_COMPILE_PYTHON` | compiler checkout, `sys.executable` | the compiler and its interpreter |
 | `TOGSIM_DIR`, `TOGSIM_DEBUG_LEVEL` | the compiler's `third_party/TOGSim`, unset | TOGSim's checkout; its `--log_level` |
 | `TORCHSIM_NPUWATTCH` | `0` | `1` writes NPUWattch counters beside the TOGSim results (`simulator/timing/npuwattch.py`) |
 | `TORCHSIM_BREAKDOWN` | `0` | `1` reports where the run's wall clock went (`simulator/wallclock.py`) |
-| `TORCHSIM_TRITON_REPLAY` | `0` | `1` returns a saved run's outputs instead of running Spike (`simulator/functional`) |
+| `TORCHSIM_TRITON_REPLAY` | `0` | `1` returns a saved run's outputs instead of running the functional device (`simulator/functional`) |
 
 `COPROCESSOR_ENV_ROOT` (default `/opt/coprocessor-env`) is the compiler's: where it finds the RISC-V toolchain,
-pk, Spike and gem5.
+QEMU, gem5 and, for the Spike device, Spike and pk.
 
 ## Tests and CI
 

@@ -1,6 +1,7 @@
 """A kernel's triton_meta["backend_options"], which Inductor hands to PTB's Triton backend: the JSON spec of what
 the Triton IR does not say (tensors' roles, dtypes and spans, grid, grid rule, launch axes, scalars, what stays
-on chip), the TOG flag and machine file; TemplateMeta adds them to a template kernel."""
+on chip), the TOG flag, the machine file and, on the host device, the host lowering; TemplateMeta adds them to a
+template kernel."""
 
 import json
 
@@ -46,7 +47,8 @@ def options(args, grid, parallel_axes, grid_rule, scalar_values=None, on_chip=()
     if on_chip:
         spec["on_chip"] = list(on_chip)
     return {"pytorchsim_spec": json.dumps(spec), "pytorchsim_tog": bool(config.pytorchsim_timing_mode),
-            "pytorchsim_target": config.CONFIG_MACHINE_FILE}
+            "pytorchsim_target": config.CONFIG_MACHINE_FILE,
+            "pytorchsim_lowering": "host" if config.pytorchsim_functional_device == "host" else ""}
 
 
 class TemplateMeta(dict):

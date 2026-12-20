@@ -10,7 +10,7 @@ import logging
 from torch._inductor.runtime.cache_dir_utils import default_cache_dir
 
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
-CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
+CONFIG_QEMU_JOBS = os.environ.get("TORCHSIM_QEMU_JOBS", "").strip()
 CONFIG_KVCACHE_LAYOUT = os.environ.get("TORCHSIM_KVCACHE_LAYOUT", "headwise").strip() or "headwise"
 if CONFIG_KVCACHE_LAYOUT not in ("headwise", "tokenwise"):
     raise ValueError(f"TORCHSIM_KVCACHE_LAYOUT={CONFIG_KVCACHE_LAYOUT!r}: headwise or tokenwise")
@@ -47,12 +47,15 @@ _set_inductor_cache_dir()
 
 RUN_SETTINGS = {
     "pytorchsim_functional_mode": ("TORCHSIM_FUNCTIONAL_MODE", 1, int),
+    "pytorchsim_functional_device": ("TORCHSIM_FUNCTIONAL_DEVICE", "qemu", str),
     "pytorchsim_timing_mode": ("TORCHSIM_TIMING_MODE", 0, int),
     "codegen_mapping_strategy": ("TORCHSIM_CODEGEN_MAPPING_STRATEGY", "heuristic", str),
     "codegen_autotune_template_topk": ("TORCHSIM_CODEGEN_AUTOTUNE_TEMPLATE_TOPK", 4, int),
 }
 
 MAPPING_STRATEGIES = ("heuristic", "autotune")
+
+FUNCTIONAL_DEVICES = ("qemu", "host", "spike")
 
 _machine_file_cache = {}
 
@@ -109,6 +112,19 @@ def _mapping_strategy():
     return got
 
 
+def _functional_device():
+    """What runs a launch's values: "qemu" (the default), "host" (the kernel's native build, functional only: it
+    has no TOG, so timing mode refuses it) or "spike" (Spike and pk, on the ELF QEMU runs)."""
+    got = _run_setting("pytorchsim_functional_device")
+    if got not in FUNCTIONAL_DEVICES:
+        raise ValueError(f"pytorchsim_functional_device {got!r} ({run_setting_source('pytorchsim_functional_device')}) "
+                         f"is none of {', '.join(FUNCTIONAL_DEVICES)}")
+    if got == "host" and _run_setting("pytorchsim_timing_mode"):
+        raise ValueError("pytorchsim_functional_device host is functional only, as the host build has no TOG for "
+                         "TOGSim: run it with pytorchsim_timing_mode 0 (TORCHSIM_TIMING_MODE=0)")
+    return got
+
+
 def __getattr__(name):
     """The settings read on each access: TORCHSIM_TARGET names a TOGSim machine file
     ($TOGSIM_DIR/configs/<name>.yml) or a path to one, which the compiler compiles for and TOGSim times on."""
@@ -123,6 +139,8 @@ def __getattr__(name):
 
     if name == "codegen_mapping_strategy":
         return _mapping_strategy()
+    if name == "pytorchsim_functional_device":
+        return _functional_device()
     if name in RUN_SETTINGS:
         return _run_setting(name)
 

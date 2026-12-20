@@ -13,10 +13,10 @@ from pathlib import Path
 from tqdm import tqdm
 
 from pytorchsim import config
+from pytorchsim.backend import compiler_bridge
 
 logger = config.setup_logger()
 
-PLACEMENT_VERSION = (1, 1, 0)
 _VERSIONS = {}
 
 
@@ -192,7 +192,7 @@ class TOGSimProcess():
             raise FileNotFoundError(
                 f"{bin} not found: TOGSIM_DIR must name a TOGSim checkout that has been built "
                 f"(the compiler's setup/toolchain.sh togsim builds the one it carries)")
-        require_placement(bin)
+        require_version(bin)
         config_file = os.path.join(togsim_path, config_path)
         cmd = f"{bin} --config {config_file}"
         return cmd
@@ -280,23 +280,28 @@ class TOGSimProcess():
             return json.load(f)
 
 
-def require_placement(bin):
-    """Refuse a Simulator older than PLACEMENT_VERSION, which ignores tog_tensor_addrs.txt and lays every
-    launch's tensors out from 0; what `bin --version` printed is kept per binary and mtime."""
-    from pytorchsim.simulator.placement import tensor_addrs_file
+def required_version():
+    """The TOGSim version the compiler writes TOGs and runtime attribute records for (its kernel_object contract's
+    TOGSIM_VERSION): the Simulator must be of that major and no older."""
+    return tuple(compiler_bridge.compiler_contract("kernel_object").TOGSIM_VERSION)
+
+
+def require_version(bin):
+    """Refuse a Simulator of another major than required_version(), or older than it, or with no --version; what
+    `bin --version` printed is kept per binary and mtime."""
     key = (bin, os.path.getmtime(bin))
     if key not in _VERSIONS:
         got = subprocess.run([bin, "--version"], capture_output=True, text=True)
         said = got.stdout.strip().split(".")
         _VERSIONS[key] = tuple(int(v) for v in said) if got.returncode == 0 and all(
             v.isdigit() for v in said) and len(said) == 3 else None
-    have = _VERSIONS[key]
-    if have is None or have[0] != PLACEMENT_VERSION[0] or have < PLACEMENT_VERSION:
+    have, need = _VERSIONS[key], required_version()
+    if have is None or have[0] != need[0] or have < need:
         shown = "no version (it has no --version)" if have is None else ".".join(map(str, have))
         raise RuntimeError(
-            f"{bin} reports {shown}; the timing path needs TOGSim "
-            f"{'.'.join(map(str, PLACEMENT_VERSION))} or newer of the same major, which places each tensor at "
-            f"the address {tensor_addrs_file()} gives instead of laying every launch out from 0. Rebuild TOGSIM_DIR")
+            f"{bin} reports {shown}; the compiler writes TOGs and records for TOGSim "
+            f"{'.'.join(map(str, need))}, so the timing path needs that or newer of the same major. "
+            f"Rebuild TOGSIM_DIR")
 
 
 def _stamp():

@@ -62,8 +62,6 @@ def run_togsim(workdir, meta, args=(), names=None, benchmark=False):
     attribute = attribute_dir(workdir)
     sim = torch.npu.get_tog_simulator()
     if sim is not None and not benchmark:
-        for handle in copy_node_handles(workdir, mine):
-            torch.npu.launch_kernel(handle, "")
         torch.npu.launch_kernel(os.path.join(mine, "tile_graph.onnx"),
                                 _held_for_the_session(sim, mine, attribute) if attribute else "")
         return None
@@ -71,42 +69,16 @@ def run_togsim(workdir, meta, args=(), names=None, benchmark=False):
 
 
 def simulate_standalone(workdir, mine, attribute, benchmark=False):
-    """read_result of the launch in `mine`, run alone: its copy nodes, then its TOG; total_cycles is their sum. A
-    `benchmark` leaves its results in `mine` (TOGSim's autotune mode), not in the run's logs or npuwattch."""
+    """read_result of the launch in `mine`, run alone. A `benchmark` leaves its results in `mine` (TOGSim's
+    autotune mode), not in the run's logs or npuwattch."""
     from pytorchsim.simulator.timing import npuwattch
     from pytorchsim.simulator.timing.togsim import TOGSimProcess
 
-    copy_paths = [TOGSimProcess.run_standalone(h, "", benchmark) for h in copy_node_handles(workdir, mine)]
-    copies = [TOGSimProcess.read_result(p)["total_cycles"] for p in copy_paths]
     result_path = TOGSimProcess.run_standalone(os.path.join(mine, "tile_graph.onnx"), attribute, benchmark)
     result = TOGSimProcess.read_result(result_path)
     if not benchmark:
-        npuwattch.record(workdir, mine, str(result_path), [str(p) for p in copy_paths])
-    if copies:
-        result = dict(result, kernel_cycles=result["total_cycles"], copy_node_cycles=copies,
-                      total_cycles=result["total_cycles"] + sum(copies))
+        npuwattch.record(workdir, mine, str(result_path))
     return result
-
-
-def copy_node_handles(workdir, mine):
-    """The handle of each copy node the kernel object lists (the compiler's kernel_object.copy_nodes), in
-    the launch directory `mine` beside the tensors it moves: a TOG that only loads, empty tables."""
-    ko = compiler_bridge.compiler_contract("kernel_object")
-    handles = []
-    for node in ko.copy_nodes(contract.kernel_object(workdir) or {}):
-        so = os.path.join(workdir, node["tog_so"])
-        d = os.path.join(mine, os.path.dirname(node["tog_so"]))
-        os.makedirs(d, exist_ok=True)
-        if os.path.lexists(os.path.join(d, TOG_SO)):
-            os.remove(os.path.join(d, TOG_SO))
-        os.symlink(so, os.path.join(d, TOG_SO))
-        for name in (CYCLE_TSV, UNITS_TSV):
-            open(os.path.join(d, name), "w").close()
-        for name in (TENSORS_TXT, TENSOR_SHAPES_TXT, placement.tensor_addrs_file()):
-            if os.path.isfile(os.path.join(mine, name)):
-                shutil.copyfile(os.path.join(mine, name), os.path.join(d, name))
-        handles.append(os.path.join(d, "tile_graph.onnx"))
-    return handles
 
 
 def build_launch_record(meta, args, names=None):

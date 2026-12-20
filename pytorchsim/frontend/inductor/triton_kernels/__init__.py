@@ -22,7 +22,7 @@ def install():
 
 def fits_scratchpad(tiles):
     """Whether the [rows, cols, bytes] `tiles`, no buffer reused, fit one lane's scratchpad budget (PTB's
-    copy_node.tile_lane_bytes per tile), and each is a tensor Triton builds."""
-    lanes, tile_lane_bytes = int(config.CONFIG_MACHINE.vector_lanes), compiler_contract("copy_node").tile_lane_bytes
+    scratchpad.tile_lane_bytes per tile), and each is a tensor Triton builds."""
+    lanes, tile_lane_bytes = int(config.CONFIG_MACHINE.vector_lanes), compiler_contract("scratchpad").tile_lane_bytes
     return (all(r * c <= TRITON_MAX_TENSOR_NUMEL for r, c, _ in tiles)
             and sum(tile_lane_bytes((r, c), b, lanes) for r, c, b in tiles) <= int(config.CONFIG_MACHINE.spad_budget))

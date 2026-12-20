@@ -28,8 +28,7 @@ def _add_one(x: torch.Tensor) -> torch.Tensor:
 
 
 def _launch_dirs(trace_path):
-    """The launch directory of each launch in a session's trace, in order; a copy node's handle is in its
-    kernel's."""
+    """The launch directory of each launch in a session's trace, in order."""
     out = []
     with open(trace_path) as f:
         for line in f:

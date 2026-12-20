@@ -36,7 +36,7 @@ def compiler_contract(name):
 
 def toolchain():
     """The compiler's toolchain module: QEMU, gem5 and the Coprocessor models, where it put them."""
-    return compiler_module("toolchain")
+    return compiler_module("pipeline.toolchain")
 
 
 def compiler_module(name):

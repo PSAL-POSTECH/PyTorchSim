@@ -52,7 +52,7 @@ machine file).
 - **Graph-level memory.** `inductor/graph_memory.py` plans, once per graph from the
   scheduler's final nodes, which buffers one npu kernel writes and later ones read stay in the scratchpad (XLA's
   memory space assignment): taken by saved DMAs over interval length while the lane bytes held at every kernel fit
-  the compiler's resident budget (`contract/copy_node.resident_lane_bytes`, `resident_budget`). Readers state such
+  the compiler's resident budget (`contract/scratchpad.resident_lane_bytes`, `resident_budget`). Readers state such
   a buffer in `on_chip`, and its producer too unless a reader moves DRAM (an extern call, a `wrap_triton` kernel,
   another device) or the graph returns it; the TOG moves none of it, the binary still does. A choice benchmarked
   while lowering states none.

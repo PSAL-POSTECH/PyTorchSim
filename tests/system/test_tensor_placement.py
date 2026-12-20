@@ -13,7 +13,7 @@ ADDRS = "tog_tensor_addrs.txt"
 
 
 def _launch_dirs(trace_path):
-    """Each launch's directory in a session's trace, in order; a copy node's is its kernel's."""
+    """Each launch's directory in a session's trace, in order."""
     out = []
     with open(trace_path) as f:
         for line in f:

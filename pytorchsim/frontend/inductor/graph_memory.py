@@ -92,7 +92,7 @@ def _plan(nodes):
 
     from pytorchsim.backend import compiler_bridge
 
-    copy_node, target = compiler_bridge.compiler_contract("copy_node"), compiler_bridge.target()
+    scratchpad, target = compiler_bridge.compiler_contract("scratchpad"), compiler_bridge.target()
     hint = V.graph.sizevars.optimization_hint
     kernels, sizes = [], {}
     for node in nodes:
@@ -106,8 +106,8 @@ def _plan(nodes):
             layout = getattr(V.graph.try_get_buffer(name), "layout", None)
             if isinstance(layout, ir.Layout):
                 span = int(hint(layout.storage_size()))
-                sizes[name] = copy_node.resident_lane_bytes(target, (span,), layout.dtype.itemsize)
-    plan = assign(kernels, sizes, copy_node.resident_budget(target), set(V.graph.get_output_names()))
+                sizes[name] = scratchpad.resident_lane_bytes(target, (span,), layout.dtype.itemsize)
+    plan = assign(kernels, sizes, scratchpad.resident_budget(target), set(V.graph.get_output_names()))
     for buffer, (first, last) in sorted(plan.intervals.items(), key=lambda kv: kv[1]):
         logger.info("[graph_memory] %s on chip over kernels %d..%d (%s..%s)", buffer, first, last,
                     kernels[first].name, kernels[last].name)

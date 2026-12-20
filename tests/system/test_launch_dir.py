@@ -1,5 +1,5 @@
-"""new_launch_dir: a repeated pid and count get new directories, workdir_of finds the workdir from one and
-from its copy node's, remove_launch_dir removes this process's alone, and exit removes them unless
+"""new_launch_dir: a repeated pid and count get new directories, workdir_of finds the workdir from one,
+remove_launch_dir removes this process's alone, and exit removes them unless
 TORCHSIM_KEEP_LAUNCHES=1. Breaks on a launch-<pid>-<n> name alone, or launches piling up across runs."""
 import itertools
 import os
@@ -21,8 +21,7 @@ def test_a_repeated_pid_and_count_gets_new_directories():
             first = contract.new_launch_dir(workdir, (), {"kernel": "k"})
             second = contract.new_launch_dir(workdir, (), {"kernel": "k"})
             assert len({earlier, first, second}) == 3, (first, second)
-            for handle in ("tile_graph.onnx", "copy_node_1/tile_graph.onnx"):
-                assert contract.workdir_of(os.path.join(first, handle)) == workdir, handle
+            assert contract.workdir_of(os.path.join(first, "tile_graph.onnx")) == workdir
             contract.remove_launch_dir(workdir)
         assert os.path.isdir(earlier) and not os.path.exists(first) and not os.path.exists(second)
 

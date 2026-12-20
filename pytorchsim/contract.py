@@ -17,7 +17,7 @@ class KernelObjectMismatch(RuntimeError):
 KERNEL_MANIFEST = "kernel.json"
 
 
-KERNEL_FORMAT = 10
+KERNEL_FORMAT = 16
 
 
 def kernel_object(workdir):
@@ -64,13 +64,10 @@ def dir_for(workdir):
 
 
 def workdir_of(path):
-    """The kernel workdir `path` is in: the one holding the launch directory `path` is in, or whose copy-node
-    directory it is in (launch-*/copy_node_1/), else `path`'s own directory."""
+    """The kernel workdir `path` is in: the one holding the launch directory `path` is in, else `path`'s own
+    directory."""
     d = os.path.dirname(os.path.abspath(path))
-    for up in (d, os.path.dirname(d)):
-        if os.path.basename(up).startswith(f"{LAUNCH_DIR_PREFIX}-"):
-            return os.path.dirname(up)
-    return d
+    return os.path.dirname(d) if os.path.basename(d).startswith(f"{LAUNCH_DIR_PREFIX}-") else d
 
 
 RUNTIME_ROOT_ENV = "TORCHSIM_RUNTIME_DIR"

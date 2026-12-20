@@ -7,7 +7,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import pytorchsim
+from triton.language.extra.pytorchsim import lane_layout, layout_constraint
 from torch.library import wrap_triton
 
 from pytorchsim import config
@@ -220,11 +220,9 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
             base = (pg[:, None, None] * PS + tl.arange(0, PS)[None, :, None]) * (2 * HKV * D)
             r2 = tl.arange(0, 2 * D)
             kva = tl.reshape(tl.load(c_ptr + base + (2 * ha) * D + r2[None, None, :]), (BKV, 2, D))
-            kba, vba = tl.split(pytorchsim.layout_constraint(tl.permute(kva, (0, 2, 1)),
-                                                             pytorchsim.lane_layout(1, 3, (0, 2))))
+            kba, vba = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
             kvb = tl.reshape(tl.load(c_ptr + base + (2 * hb) * D + r2[None, None, :]), (BKV, 2, D))
-            kbb, vbb = tl.split(pytorchsim.layout_constraint(tl.permute(kvb, (0, 2, 1)),
-                                                             pytorchsim.lane_layout(1, 3, (0, 2))))
+            kbb, vbb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout(1, 3, (0, 2))))
             sa = _rpa_scores(qa, kba, live, SCALE)
             sb = _rpa_scores(qb, kbb, live, SCALE)
             if start == 0:

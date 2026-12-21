@@ -14,8 +14,8 @@ _logger = config.setup_logger()
 
 def user_kernel_spec(kernel, kwargs, grids):
     """The spec JSON of one launch of a user-defined Triton kernel: each tensor argument (kernel parameter
-    order) by role, where torch's mutation analysis says the launch writes it (every pointer without that
-    analysis), and storage span; the grid of the config with the most programs per axis."""
+    order) by role and storage span, the grid of the config with the most programs per axis, and as prefetch
+    the inputs the kernel names in its pytorchsim_prefetch (read ahead of its programs, Pallas' scalar prefetch)."""
     import json
     from torch._inductor import ir
     from pytorchsim.backend import compiler_input
@@ -23,7 +23,7 @@ def user_kernel_spec(kernel, kwargs, grids):
 
     hint = V.graph.sizevars.optimization_hint
     writes = _user_kernel_writes(kwargs)
-    tensors = []
+    tensors, names = [], []
     for p in kernel.params:
         arg = kwargs.get(p.name)
         if not isinstance(arg, (ir.Buffer, ir.ReinterpretView)):
@@ -32,8 +32,13 @@ def user_kernel_spec(kernel, kwargs, grids):
         tensors.append(("inout" if writes is None or p.name in writes else "in",
                         storage_span([int(hint(s)) for s in layout.size],
                                      [int(hint(s)) for s in layout.stride])))
+        names.append(p.name)
     extents = [max(([int(hint(g)) for g in grid] + [1, 1, 1])[i] for grid in grids) for i in range(3)]
-    return json.dumps(compiler_input.spec_dict(tensors, extents, axes=("z", "y", "x")))
+    spec = compiler_input.spec_dict(tensors, extents, axes=("z", "y", "x"))
+    prefetch = [names.index(n) for n in getattr(kernel, "pytorchsim_prefetch", ()) if n in names]
+    if prefetch:
+        spec["prefetch"] = prefetch
+    return json.dumps(spec)
 
 
 def _user_kernel_writes(kwargs):

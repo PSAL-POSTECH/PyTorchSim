@@ -35,10 +35,15 @@ def user_kernel_spec(kernel, kwargs, grids):
         names.append(p.name)
     extents = [max(([int(hint(g)) for g in grid] + [1, 1, 1])[i] for grid in grids) for i in range(3)]
     spec = compiler_input.spec_dict(tensors, extents, axes=("z", "y", "x"))
-    prefetch = [names.index(n) for n in getattr(kernel, "pytorchsim_prefetch", ()) if n in names]
+    prefetch = _prefetch(kernel, names)
     if prefetch:
         spec["prefetch"] = prefetch
     return json.dumps(spec)
+
+
+def _prefetch(kernel, names):
+    """The indices in `names`, its tensor arguments, of the inputs `kernel` names in its pytorchsim_prefetch."""
+    return [names.index(n) for n in getattr(kernel, "pytorchsim_prefetch", ()) if n in names]
 
 
 def _user_kernel_writes(kwargs):
@@ -133,4 +138,5 @@ def user_kernel_meta(kernel, kwargs, triton_meta, grid):
         "template_grid": ([int(hint(g)) for g in grid] + [1, 1, 1])[:3],
         "user_defined": True, "user_kernel": user_kernel_id(kernel),
         "graph_prefetch": graph_prefetch.statement(kernel, args),
+        "prefetch": _prefetch(kernel, [a["name"] for a in args]),
     }

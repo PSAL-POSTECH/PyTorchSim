@@ -6,7 +6,7 @@ from result_check import check_result
 
 
 def _widen(device, name, src_dtype, dst_dtype, lo, hi):
-    # Widening conversions lower to vsext.vf*/vzext.vf* (VI_VV_EXT). A Spike bug
+    # Widening conversions lower to vsext.vf*/vzext.vf* (VI_VV_EXT). A QEMU bug
     # wrote every lane's result to lane 1 (vu_idx dropped), zeroing the rest; this
     # guards against that regression. Signed / uint8<128 only, so the sign-extension
     # is correct independent of the separate uint8->int8 dtype issue (#238).

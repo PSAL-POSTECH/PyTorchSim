@@ -32,13 +32,11 @@ def run_cycle_binary(workdir, meta):
 def _simulate(target_binary, obj_dir, manifest, silent_mode=False):
     """gem5 over one tile of the kernel object in `obj_dir`, under what it was compiled for."""
     dir_path = os.path.join(os.path.dirname(target_binary), "m5out")
-    machine = compiler_bridge.compiled_for(manifest)
     run = compiler_bridge.run_options(obj_dir, manifest)
     gem5_cmd = [compiler_bridge.toolchain().GEM5, "-r", "--stdout-file=sto.log", "-d", dir_path,
                 run["gem5_script"], "-c", target_binary,
                 "--model", run["model"],
-                "--machine-config", run["machine_config"],
-                "--vlane", str(machine.vector_lanes), "--vlen", str(machine.vlen_bits)]
+                "--machine-config", run["machine_config"]]
 
     if not silent_mode:
         logger.debug(f"[Gem5] cmd> {' '.join(gem5_cmd)}")

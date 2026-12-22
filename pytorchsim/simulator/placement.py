@@ -1,6 +1,6 @@
-"""Where a launch's tensors sit in simulated DRAM, the one file Spike and TOGSim both read: per kernel argument in
+"""Where a launch's tensors sit in simulated DRAM, the one file QEMU and TOGSim both read: per kernel argument in
 order, the address the device allocator gave its storage plus its offset (the compiler's TENSOR_ADDRS_FILE).
-Spike's copy goes beside the .raw files in runtime/, TOGSim's into the launch directory beside tog.so."""
+QEMU's copy goes beside the .raw files in runtime/, TOGSim's into the launch directory beside tog.so."""
 
 import os
 
@@ -15,7 +15,7 @@ class ShapeMismatch(RuntimeError):
 
 
 def write_tensor_addrs(workdir, meta, args, launch_dir=None):
-    """Write tensor_addrs_file() for Spike (runtime/) or, given `launch_dir`, for TOGSim (there). Refused past the
+    """Write tensor_addrs_file() for QEMU (runtime/) or, given `launch_dir`, for TOGSim (there). Refused past the
     machine's dram_size; no file (a stale one removed, the reason logged) when a tensor is not an npu one."""
     into = contract.runtime_dir(workdir) if launch_dir is None else launch_dir
     path = os.path.join(into, tensor_addrs_file())

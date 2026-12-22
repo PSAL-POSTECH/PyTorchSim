@@ -13,7 +13,7 @@ prefill of ``--seq`` tokens, batch 1, at most n_positions 1024. ``--part layer``
 runs the first block alone (tests/one_layer.py), on ``--seq S`` or on one
 ``--decode S`` step after a KV cache.
 
-Judgement is spike's, against the same model's float32 copy on the CPU. Run it with the Triton
+Judgement is QEMU's, against the same model's float32 copy on the CPU. Run it with the Triton
 route on and timing off (rule 13a):
 
     source .envrc

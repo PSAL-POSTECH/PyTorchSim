@@ -5,7 +5,7 @@ name: Docker image CI
 # commit (ghcr.io/psal-postech/pytorchsim-triton-backend:<ref>, one tag per commit from that
 # repository's images workflow) plus PyTorch and the test stack, built once per pin and reused
 # (scripts/ci/third_party_base_pin.sh) -- the app image for this commit, and one container per
-# allowlisted test (pytorchsim_test.yml). Nothing of the compiler, Triton, Spike or gem5 is
+# allowlisted test (pytorchsim_test.yml). Nothing of the compiler, Triton, QEMU or gem5 is
 # built here. The compiler's package grants this repository read access, so the default Actions
 # token is all the registry needs.
 on:

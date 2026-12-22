@@ -27,6 +27,8 @@ class CustomFusedKernel:
     takes = ()
     #: (ctx, *grads) -> input grads, with setup_context; without it a gradient declines the kernel.
     backward = None
+    #: Names of launch's arguments the kernel writes in place (a KV cache), as triton_op's mutates_args.
+    mutates = ()
 
     def __init__(self):
         self.calls = {}
@@ -76,7 +78,7 @@ class CustomFusedKernel:
             return self.launch(self.plan(*args), *args)
 
         body.__signature__ = sig.replace(parameters=list(sig.parameters.values())[1:])
-        op = triton_op(self.name, body, mutates_args=())
+        op = triton_op(self.name, body, mutates_args=tuple(self.mutates))
         op.register_kernel("npu")(self._eager)
         if self.backward is not None:
             op.register_autograd(self.backward, setup_context=self.setup_context)

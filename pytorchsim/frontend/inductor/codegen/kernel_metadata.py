@@ -16,7 +16,7 @@ _logger = config.setup_logger()
 #: dtypes the compiler's contract (kernel_object.ITEMSIZE) carries.
 TOKEN_DTYPE = {
     "*fp64": "float64", "*fp32": "float32", "*fp16": "float16",
-    "*bf16": "bfloat16",
+    "*bf16": "bfloat16", "*fp8e4nv": "float8_e4m3fn", "*fp8e5": "float8_e5m2",
     "*i64": "int64", "*i32": "int32", "*i16": "int16", "*i8": "int8",
     "*u64": "uint64", "*u32": "uint32", "*u16": "uint16", "*u8": "uint8",
     "*i1": "bool",

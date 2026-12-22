@@ -4,8 +4,8 @@ import yaml
 import logging
 
 CONFIG_TORCHSIM_DIR = os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim')
-#: How many Spike processes a launch's grid is split across; empty lets the launcher choose.
-CONFIG_SPIKE_JOBS = os.environ.get("TORCHSIM_SPIKE_JOBS", "").strip()
+#: How many QEMU processes a launch's grid is split across; empty lets the launcher choose.
+CONFIG_QEMU_JOBS = os.environ.get("TORCHSIM_QEMU_JOBS", "").strip()
 #: How grouped_mm runs a MoE's experts -- "pergroup" (the default: a program a group with rows, its weight read
 #: once) or "megablox" (torch_xla's Pallas gmm on v6e: a program a (row tile, group) visit, the weight read again
 #: at each, the whole row tile computed).

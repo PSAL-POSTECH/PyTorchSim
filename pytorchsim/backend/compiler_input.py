@@ -67,7 +67,7 @@ def make_inputs(torch, seed=0):
 
 def reference(inputs):
     """None per kernel: the test that ran torch.compile checks the graph, so the pipeline stops at
-    stage 6 (spike), before the compiler's stage 7."""
+    stage 6 (qemu), before the compiler's stage 7."""
     return {{}}
 
 
@@ -82,6 +82,7 @@ SPEC = KernelSpec(
     grid={grid!r},
     parallel_axes={parallel_axes!r},
     graph_prefetch={graph_prefetch!r},
+    prefetch={prefetch!r},
     reference=reference,
     make_inputs=make_inputs,
     extra={{"scalar_args": {scalar_decls!r},
@@ -174,6 +175,7 @@ def write(src_code, meta, path, recorded=None, scalars=None):
         grid=contract.grid_xyz(meta),
         parallel_axes=tuple(contract.launch_axes(meta)),
         graph_prefetch=graph_prefetch(meta),
+        prefetch=tuple(meta.get("prefetch", ())),
         scalar_decls=[(n, c) for n, c, _ in scalars],
         scalar_values={n: v if v is not None else given[n] for n, _, v in scalars if v is not None or n in given},
     )

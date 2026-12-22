@@ -1,4 +1,4 @@
-"""Where a run's wall clock went: torchsim-compile, Spike, gem5, TOGSim. Off unless
+"""Where a run's wall clock went: torchsim-compile, QEMU, gem5, TOGSim. Off unless
 TORCHSIM_BREAKDOWN=1: a table at exit and a stamped breakdown_<run-id>.json beside it; nested spans
 are charged self time."""
 
@@ -19,12 +19,12 @@ ENV = "TORCHSIM_BREAKDOWN"
 PREFIX = "breakdown"
 
 TORCHSIM_COMPILE = "torchsim-compile"
-SPIKE = "spike"
+QEMU = "qemu"
 GEM5_RUN = "gem5/run"
 TOGSIM_TABLES = "togsim/tables"
 TOGSIM_RUN = "togsim/run"
 
-ORDER = [TORCHSIM_COMPILE, SPIKE, GEM5_RUN, TOGSIM_TABLES, TOGSIM_RUN]
+ORDER = [TORCHSIM_COMPILE, QEMU, GEM5_RUN, TOGSIM_TABLES, TOGSIM_RUN]
 GROUPS = tuple(dict.fromkeys(c.split("/")[0] for c in ORDER))
 
 
@@ -206,7 +206,7 @@ def render(rec):
     entries = rec.get(TORCHSIM_COMPILE) or []
     compiles = [e["timing"] for e in entries if e.get("kind", "compile") == "compile"]
     launch = [e["timing"] for e in entries
-              if e.get("kind") in ("spike", "cycle")]
+              if e.get("kind") in ("qemu", "cycle")]
 
     out = [f"BREAKDOWN  {rec.get('run') or '?'}  pid {rec.get('pid')}",
            f"           {wall:.2f}s since the npu backend loaded, "
@@ -236,7 +236,7 @@ def render(rec):
             for name, dt in stages:
                 out.append(_line(name, dt, wall, indent=4))
     for records, stage in ((compiles, "transform"), (compiles, "lower"),
-                           (launch, "spike")):
+                           (launch, "qemu")):
         passes = _compile_passes(records, stage)
         if not passes:
             continue
@@ -251,7 +251,7 @@ def render(rec):
 
     tools = _compile_tools(compiles + launch)
     if tools:
-        out += ["", "  external tools, summed over calls -- Spike splits one "
+        out += ["", "  external tools, summed over calls -- QEMU splits one "
                     "grid over several processes,", "  so its sum can exceed "
                     "the wall clock it ran inside"]
         for name, (calls, dt) in tools:

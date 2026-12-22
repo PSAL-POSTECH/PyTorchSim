@@ -56,7 +56,7 @@ def _too_big(exc):
 
 def _records(workdir, meta):
     """The runtime attribute records the TOG of the kernel in `workdir` reads: "" when it declares none, else a
-    Spike run's on zeros, the launch's own when no record reads an input (its sources); records that read one
+    QEMU run's on zeros, the launch's own when no record reads an input (its sources); records that read one
     have no values to be timed by here, a RuntimeError naming those inputs."""
     import torch
     from pytorchsim.simulator import functional

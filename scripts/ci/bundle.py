@@ -72,6 +72,25 @@ def _attention(kind, Hq, Hkv, S):
     return sdpa, randn((1, Hq, L, HEAD_DIM), (1, Hkv, S, HEAD_DIM), (1, Hkv, S, HEAD_DIM))
 
 
+def _rpa3(kind, Hq, Hkv, S):
+    """One decode step of ragged paged attention v3 (kind rpa3_<KV type>_<n>seq): the new K and V already in the
+    cache's type, n sequences of S tokens over a shuffled table of 16-token pages, as the measurement drew them."""
+    _, kv, seqs = kind.split("_")
+    B, page, dtype = int(seqs.removesuffix("seq")), 16, {"bf16": torch.bfloat16, "e4m3": torch.float8_e4m3fn}[kv]
+    scale = None if kv == "bf16" else 1.0
+
+    def step(q, k, v, cache, lens, table):
+        return torch.ops.torchsim.rpa_decode(q, k, v, cache, lens, table, HEAD_DIM ** -0.5, scale, scale)
+
+    def make(g):
+        pages = B * S // page
+        q, k, v, cache = randn((B, Hq, HEAD_DIM), (B, Hkv, HEAD_DIM), (B, Hkv, HEAD_DIM),
+                               (pages, page, 2 * Hkv, HEAD_DIM))(g)
+        return [q, k.to(dtype), v.to(dtype), cache.to(dtype), torch.full((B,), S, dtype=torch.int32),
+                torch.randperm(pages, generator=g).to(torch.int32)]
+    return step, make
+
+
 #: The vector programs, as the compiler's measurements name them.
 PROGRAMS = {
     "softmax": lambda x: torch.softmax(x, dim=-1),
@@ -311,6 +330,8 @@ SUITES = [
      lambda d: (PROGRAMS[d["program"]], randn((d["R"], d["C"])))),
     ("attention", "tpu_v6e_attention_torchxla.csv", ("kind", "Hq", "Hkv", "S"), None,
      lambda d: _attention(**d)),
+    ("attention", "tpu_v6e_rpa3_kv.csv", ("kind", "Hq", "Hkv", "S"), None,
+     lambda d: _rpa3(**d)),
     ("layer", "tpu_v6e_qwen3moe_layer_torchxla.csv", ("section", "name", "T", "S"), None,
      lambda d: _qwen_layer(**d)),
     ("qwen3_8b", "tpu_v6e_qwen3_8b_layer_torchxla.csv", ("section", "name", "T", "S"), None,

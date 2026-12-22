@@ -1,0 +1,672 @@
+"""Write the kernels PyTorchSim builds for the compiler's validation workloads (its tpu_v6e_*.csv rows):
+    python scripts/ci/bundle.py OUT [SUITE...] [--jobs N] [--reuse PREV] [--keys KEYS] [--where COL=VALUE...]
+OUT/bundle.json, and per workload OUT/<workload>/manifest.json and <NN>_<kernel>/ (spec, module, inputs)."""
+
+import argparse
+import csv
+import hashlib
+import importlib.util
+import json
+import math
+import multiprocessing
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import torch  # noqa: E402  (first: its device autoload installs pytorchsim)
+
+from pytorchsim import config, contract  # noqa: E402
+from pytorchsim.backend import compiler_bridge, launcher  # noqa: E402
+from pytorchsim.simulator import placement  # noqa: E402
+from pytorchsim.simulator.functional import flat_input  # noqa: E402
+
+#: The head dimension the compiler's attention measurements were taken at.
+HEAD_DIM = 128
+
+DTYPE = "bf16"
+
+
+def randn(*shapes, scale=1.0):
+    """The maker of a workload's inputs: from a generator, one bf16 normal tensor per shape, in order."""
+    return lambda g: [(torch.randn(*s, generator=g) * scale).to(torch.bfloat16) for s in shapes]
+
+
+def _attention(kind, Hq, Hkv, S):
+    """SDPA as a model calls it: prefill is causal over S queries, decode is one query over S keys."""
+    def sdpa(q, k, v):
+        return torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, is_causal=kind == "prefill", enable_gqa=True)
+    L = S if kind == "prefill" else 1
+    return sdpa, randn((1, Hq, L, HEAD_DIM), (1, Hkv, S, HEAD_DIM), (1, Hkv, S, HEAD_DIM))
+
+
+#: The vector programs, as the compiler's measurements name them.
+PROGRAMS = {
+    "softmax": lambda x: torch.softmax(x, dim=-1),
+    "max": lambda x: torch.max(x).float(),
+    "sum": lambda x: x.float().sum(),
+    "add1": lambda x: x + 1,
+    "slice": lambda x: x[:1, :1].float() + 1,
+}
+
+#: Qwen3-30B-A3B's decoder layer as validation/layer measured it (tpu-perf-archive
+#: harness/qwen_moe_layer_v1.py): its config, and each piece written as that harness writes it.
+HID, HQ, HKV, E, TOPK, FF = 2048, 32, 4, 128, 8, 768
+EPS, THETA = 1e-6, 1e6
+
+
+def rmsnorm(x, w):
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()).to(x.dtype)
+
+
+def rope(x, cos, sin):
+    """x [T, H, 128], cos / sin [T, 128] (each half repeated): x * cos + rotate_half(x) * sin."""
+    h = x.shape[-1] // 2
+    rot = torch.cat([-x[..., h:], x[..., :h]], dim=-1)
+    return (x.float() * cos[:, None, :] + rot.float() * sin[:, None, :]).to(x.dtype)
+
+
+def rope_tables(t, start=0):
+    inv = 1.0 / (THETA ** (torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM))
+    ang = torch.outer(torch.arange(start, start + t, dtype=torch.float32), inv)
+    ang = torch.cat([ang, ang], dim=-1)
+    return [ang.cos(), ang.sin()]
+
+
+def router_post(logits):
+    p = torch.softmax(logits.float(), dim=-1)
+    w, ids = torch.topk(p, TOPK, dim=-1)
+    return (w / w.sum(-1, keepdim=True)).to(logits.dtype), ids
+
+
+def uniform_ids(t):
+    """[T, 8] expert ids: token i takes experts (8i .. 8i+7) mod 128, so every expert gets T*8/128 rows."""
+    i = torch.arange(t, dtype=torch.int64)[:, None] * TOPK + torch.arange(TOPK, dtype=torch.int64)[None, :]
+    return i % E
+
+
+def group_sizes(t):
+    return torch.bincount(uniform_ids(t).reshape(-1), minlength=E).to(torch.int32)
+
+
+def dispatch(x, ids):
+    """(x's rows in expert order [T*8, 2048], the order, rows per expert)."""
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    sizes = (flat[:, None] == torch.arange(E, device=flat.device)[None, :]).sum(0).to(torch.int32)
+    return x.index_select(0, order // TOPK), order, sizes
+
+
+def inverse(ids):
+    """Where each (token, expert) pair sits in expert order, counted as the harness's `positions` unsort
+    (the csv's unsort column): its expert's offset plus the pairs of that expert before it."""
+    flat = ids.reshape(-1)
+    oh = (flat[:, None] == torch.arange(E, device=flat.device)[None, :]).to(torch.int32)
+    within = (torch.cumsum(oh, 0) * oh).sum(1) - 1
+    sizes = oh.sum(0)
+    start = torch.cumsum(sizes, 0) - sizes
+    return start.index_select(0, flat) + within
+
+
+def combine(y, ids, w):
+    """y [T*8, 2048] in expert order back to token order, weighted, summed over the 8."""
+    t = w.shape[0]
+    return (y.index_select(0, inverse(ids)).view(t, TOPK, -1).float() * w.float()[..., None]).sum(1).to(y.dtype)
+
+
+def silu_mul(gu):
+    f = gu.shape[-1] // 2
+    g, u = gu[:, :f], gu[:, f:]
+    return (torch.nn.functional.silu(g.float()) * u.float()).to(gu.dtype)
+
+
+def gmm(x, w, sizes):
+    """torch_xla's gmm (rows of x grouped by `sizes`, group e times w[e]) as PyTorch states it."""
+    return torch.nn.functional.grouped_mm(x, w, offs=torch.cumsum(sizes, 0, dtype=torch.int32))
+
+
+#: The layer's weights in the order the harness draws them, each (shape, scale, offset).
+WEIGHTS = {"ln1": ((HID,), 0.1, 1), "ln2": ((HID,), 0.1, 1), "qn": ((HEAD_DIM,), 0.1, 1),
+           "kn": ((HEAD_DIM,), 0.1, 1), "wq": ((HID, HQ * HEAD_DIM), HID ** -0.5, 0),
+           "wk": ((HID, HKV * HEAD_DIM), HID ** -0.5, 0), "wv": ((HID, HKV * HEAD_DIM), HID ** -0.5, 0),
+           "wo": ((HQ * HEAD_DIM, HID), (HQ * HEAD_DIM) ** -0.5, 0), "wr": ((HID, E), HID ** -0.5, 0),
+           "wgu": ((E, HID, 2 * FF), HID ** -0.5, 0), "wd": ((E, FF, HID), FF ** -0.5, 0)}
+
+
+def _weights(g):
+    return [randn(s, scale=k)(g)[0] + b for s, k, b in WEIGHTS.values()]
+
+
+def _layer(name, T, S):
+    """The decoder layer, inputs (x, cos, sin, uniform ids, weights..., decode's K and V cache). Decode is one
+    token over a cache of S, its own K/V not written; the cache is [1, 4, S, 128] each, the layout the
+    decode kernel reads as ragged paged attention reads its pages."""
+    def run(x, cos, sin, ids, *rest):
+        W = dict(zip(WEIGHTS, rest))
+        t = x.shape[0]
+        h = rmsnorm(x, W["ln1"])
+        q = (h @ W["wq"]).view(t, HQ, HEAD_DIM)
+        k = (h @ W["wk"]).view(t, HKV, HEAD_DIM)
+        v = (h @ W["wv"]).view(t, HKV, HEAD_DIM)
+        q = rope(rmsnorm(q, W["qn"]), cos, sin)
+        k = rope(rmsnorm(k, W["kn"]), cos, sin)
+        if name == "prefill":
+            k, v = k.transpose(0, 1)[None], v.transpose(0, 1)[None]
+        else:
+            k, v = rest[len(WEIGHTS):]
+        a = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(0, 1)[None], k, v, is_causal=name == "prefill", enable_gqa=True)
+        a = a[0].transpose(0, 1).reshape(t, HQ * HEAD_DIM)
+        x2 = x + a @ W["wo"]
+        h2 = rmsnorm(x2, W["ln2"])
+        w, _ = router_post(h2 @ W["wr"])
+        xs, order, sizes = dispatch(h2, ids)
+        y = gmm(silu_mul(gmm(xs, W["wgu"], sizes)), W["wd"], sizes)
+        return x2 + combine(y, ids, w)
+
+    def make(g):
+        W = _weights(g)
+        cos_sin = rope_tables(T, start=S - T)
+        cache = randn((1, HKV, S, HEAD_DIM), (1, HKV, S, HEAD_DIM))(g) if name == "decode" else []
+        return randn((T, HID))(g) + cos_sin + [uniform_ids(T)] + W + cache
+    return run, make
+
+
+def _op(name, T):
+    """One piece of the layer alone at the layer's shapes for T tokens, with the harness's operands."""
+    m = T * TOPK
+    norm = lambda g: randn((HEAD_DIM,), scale=0.1)(g)[0] + 1
+    return {
+        "rmsnorm": (rmsnorm, lambda g: randn((T, HID))(g) + [randn((HID,), scale=0.1)(g)[0] + 1]),
+        "q_norm": (rmsnorm, lambda g: randn((T, HQ, HEAD_DIM))(g) + [norm(g)]),
+        "k_norm": (rmsnorm, lambda g: randn((T, HKV, HEAD_DIM))(g) + [norm(g)]),
+        "rope_q": (rope, lambda g: randn((T, HQ, HEAD_DIM))(g) + rope_tables(T)),
+        "rope_k": (rope, lambda g: randn((T, HKV, HEAD_DIM))(g) + rope_tables(T)),
+        "residual": (lambda a, b: a + b, randn((T, HID), (T, HID))),
+        "router_post": (lambda lg: router_post(lg)[0], randn((T, E))),
+        "dispatch": (lambda x, ids: dispatch(x, ids)[0], lambda g: randn((T, HID))(g) + [uniform_ids(T)]),
+        "gmm_gate_up": (gmm, lambda g: randn((m, HID))(g) + randn((E, HID, 2 * FF), scale=HID ** -0.5)(g)
+                        + [group_sizes(T)]),
+        "silu_mul": (silu_mul, randn((m, 2 * FF))),
+        "gmm_down": (gmm, lambda g: randn((m, FF))(g) + randn((E, FF, HID), scale=FF ** -0.5)(g)
+                     + [group_sizes(T)]),
+        "combine": (combine, lambda g: randn((m, HID))(g) + [uniform_ids(T), randn((T, TOPK), scale=0.1)(g)[0].abs()]),
+    }[name]
+
+
+def _qwen_layer(section, name, T, S):
+    return _layer(name, T, S) if section == "layer" else _op(name, T)
+
+
+#: Qwen3-8B's decoder layer as validation/qwen3_8b measured it (tpu-perf-archive harness/qwen3_8b_layer_v1.py):
+#: its config, and each piece written as that harness writes it; rmsnorm, rope and silu_mul are the 30B's.
+D8_HID, D8_HQ, D8_HKV, D8_FF = 4096, 32, 8, 12288
+D8_GEMMS = {"q_proj": (D8_HID, D8_HQ * HEAD_DIM), "k_proj": (D8_HID, D8_HKV * HEAD_DIM),
+            "v_proj": (D8_HID, D8_HKV * HEAD_DIM), "o_proj": (D8_HQ * HEAD_DIM, D8_HID),
+            "gate_up": (D8_HID, 2 * D8_FF), "down": (D8_FF, D8_HID)}
+D8_WEIGHTS = {"ln1": ((D8_HID,), 0.1, 1), "ln2": ((D8_HID,), 0.1, 1), "qn": ((HEAD_DIM,), 0.1, 1),
+              "kn": ((HEAD_DIM,), 0.1, 1), "wq": ((D8_HID, D8_HQ * HEAD_DIM), D8_HID ** -0.5, 0),
+              "wk": ((D8_HID, D8_HKV * HEAD_DIM), D8_HID ** -0.5, 0),
+              "wv": ((D8_HID, D8_HKV * HEAD_DIM), D8_HID ** -0.5, 0),
+              "wo": ((D8_HQ * HEAD_DIM, D8_HID), (D8_HQ * HEAD_DIM) ** -0.5, 0),
+              "wgu": ((D8_HID, 2 * D8_FF), D8_HID ** -0.5, 0), "wd": ((D8_FF, D8_HID), D8_FF ** -0.5, 0)}
+
+
+def _dense_layer(name, T, S):
+    """Qwen3-8B's decoder layer, inputs (x, cos, sin, weights..., decode's K and V cache): the 30B's attention
+    half, cache layout and decode as _layer has them, then one dense MLP."""
+    def run(x, cos, sin, *rest):
+        W = dict(zip(D8_WEIGHTS, rest))
+        t = x.shape[0]
+        h = rmsnorm(x, W["ln1"])
+        q = (h @ W["wq"]).view(t, D8_HQ, HEAD_DIM)
+        k = (h @ W["wk"]).view(t, D8_HKV, HEAD_DIM)
+        v = (h @ W["wv"]).view(t, D8_HKV, HEAD_DIM)
+        q = rope(rmsnorm(q, W["qn"]), cos, sin)
+        k = rope(rmsnorm(k, W["kn"]), cos, sin)
+        if name == "prefill":
+            k, v = k.transpose(0, 1)[None], v.transpose(0, 1)[None]
+        else:
+            k, v = rest[len(D8_WEIGHTS):]
+        a = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(0, 1)[None], k, v, is_causal=name == "prefill", enable_gqa=True)
+        a = a[0].transpose(0, 1).reshape(t, D8_HQ * HEAD_DIM)
+        x2 = x + a @ W["wo"]
+        return x2 + silu_mul(rmsnorm(x2, W["ln2"]) @ W["wgu"]) @ W["wd"]
+
+    def make(g):
+        W = [randn(s, scale=k)(g)[0] + b for s, k, b in D8_WEIGHTS.values()]
+        cache = randn((1, D8_HKV, S, HEAD_DIM), (1, D8_HKV, S, HEAD_DIM))(g) if name == "decode" else []
+        return randn((T, D8_HID))(g) + rope_tables(T, start=S - T) + W + cache
+    return run, make
+
+
+def _dense_op(name, T, S):
+    """One piece of Qwen3-8B's layer alone for T tokens (an attention op over S), with the harness's operands."""
+    if name in D8_GEMMS:
+        k, n = D8_GEMMS[name]
+        return torch.matmul, lambda g: randn((T, k))(g) + randn((k, n), scale=k ** -0.5)(g)
+    if name in ("attn_prefill", "attn_decode"):
+        return _attention(name[len("attn_"):], D8_HQ, D8_HKV, S)
+    norm = lambda g: randn((HEAD_DIM,), scale=0.1)(g)[0] + 1
+    return {
+        "rmsnorm": (rmsnorm, lambda g: randn((T, D8_HID))(g) + [randn((D8_HID,), scale=0.1)(g)[0] + 1]),
+        "q_norm": (rmsnorm, lambda g: randn((T, D8_HQ, HEAD_DIM))(g) + [norm(g)]),
+        "k_norm": (rmsnorm, lambda g: randn((T, D8_HKV, HEAD_DIM))(g) + [norm(g)]),
+        "rope_q": (rope, lambda g: randn((T, D8_HQ, HEAD_DIM))(g) + rope_tables(T)),
+        "rope_k": (rope, lambda g: randn((T, D8_HKV, HEAD_DIM))(g) + rope_tables(T)),
+        "residual": (lambda a, b: a + b, randn((T, D8_HID), (T, D8_HID))),
+        "silu_mul": (silu_mul, randn((T, 2 * D8_FF))),
+    }[name]
+
+
+def _dense_qwen_layer(section, name, T, S):
+    return _dense_layer(name, T, S) if section == "layer" else _dense_op(name, T, S)
+
+
+#: (suite, the csv under validation/<suite>/, the columns that name a workload, the program a row
+#: without a `program` column runs, the function and the maker of its inputs from a generator). The
+#: suite is the compiler's.
+SUITES = [
+    ("gemm", "tpu_v6e_torchxla.csv", ("M", "K", "N"), None,
+     lambda d: (torch.matmul, randn((d["M"], d["K"]), (d["K"], d["N"])))),
+    ("gemm", "tpu_v6e_qwen3moe_torchxla.csv", ("M", "K", "N"), None,
+     lambda d: (torch.matmul, randn((d["M"], d["K"]), (d["K"], d["N"])))),
+    ("vector", "tpu_v6e_softmax_torchxla.csv", ("program", "R", "C"), "softmax",
+     lambda d: (PROGRAMS[d["program"]], randn((d["R"], d["C"])))),
+    ("vector", "tpu_v6e_load_torchxla.csv", ("program", "R", "C"), None,
+     lambda d: (PROGRAMS[d["program"]], randn((d["R"], d["C"])))),
+    ("attention", "tpu_v6e_attention_torchxla.csv", ("kind", "Hq", "Hkv", "S"), None,
+     lambda d: _attention(**d)),
+    ("layer", "tpu_v6e_qwen3moe_layer_torchxla.csv", ("section", "name", "T", "S"), None,
+     lambda d: _qwen_layer(**d)),
+    ("qwen3_8b", "tpu_v6e_qwen3_8b_layer_torchxla.csv", ("section", "name", "T", "S"), None,
+     lambda d: _dense_qwen_layer(**d)),
+]
+
+#: Columns that name a program, a kind or a piece of a model rather than a size.
+TEXT_COLUMNS = {"program", "kind", "section", "name"}
+
+
+def compiler_suite(suite):
+    """The compiler's validation/<suite>/simulate_shapes.py, which defines its CI cap and rank."""
+    path = os.path.join(compiler_bridge.compiler_dir(), "validation", suite, "simulate_shapes.py")
+    spec = importlib.util.spec_from_file_location(f"{suite}_simulate_shapes", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+#: The suites the bundle holds only under the compiler's CI cap, by the compiler's own definition.
+CAPPED = ("layer", "qwen3_8b")
+
+
+def workloads(suites=None):
+    """(name, suite, dims, fn, inputs maker, csv) per measured row of `suites` (default all); a CAPPED
+    suite's rows over the compiler's CI cap are left out."""
+    for suite, csv_name, keys, program, call in SUITES:
+        if suites and suite not in suites:
+            continue
+        under_cap = compiler_suite(suite).under_cap if suite in CAPPED else None
+        with open(os.path.join(compiler_bridge.compiler_dir(), "validation", suite, csv_name)) as f:
+            for row in csv.DictReader(f):
+                if row["dtype_in"] != DTYPE:
+                    continue
+                row = dict(row, program=program) if program else row
+                dims = {k: row[k] if k in TEXT_COLUMNS else int(row[k]) for k in keys}
+                if under_cap and not under_cap(dims):
+                    continue
+                fn, make = call(dims)
+                name = "_".join([suite, *(dims[k] for k in keys if k in TEXT_COLUMNS),
+                                 "x".join(str(dims[k]) for k in keys if k not in TEXT_COLUMNS), DTYPE])
+                yield name, suite, dims, fn, make, csv_name
+
+
+
+LAUNCHED = []
+RUNNING = []
+
+
+def remember_autotuners():
+    """Keep the Triton kernel Inductor is running (its triton_meta and its @triton.jit function, which the
+    launch does not carry) in RUNNING while its run() launches it."""
+    from torch._inductor.runtime import triton_heuristics
+    run = triton_heuristics.CachingAutotuner.run
+
+    def record(self, *args, **kwargs):
+        RUNNING.append(self)
+        try:
+            return run(self, *args, **kwargs)
+        finally:
+            RUNNING.pop()
+    triton_heuristics.CachingAutotuner.run = record
+
+
+def launch_values(manifest, meta, args):
+    """({runtime attribute source: its launch tensor}, {scalar the manifest gives no value: its launch value})
+    of a launch, which a kernel file run on its own needs."""
+    sources = {s for a in manifest.get("runtime_attributes", {}).get("attributes", ()) for s in a["sources"]}
+    tensors = {m["name"]: flat_input(m, t) for m, t in placement.tensor_args(meta, args) if m["name"] in sources}
+    unset = {x["name"] for x in manifest.get("scalars", ()) if x["default"] is None}
+    return tensors, {n: a for n, a in zip(meta["call_params"], args) if n in unset}
+
+
+def record_launches():
+    """Put a recorder between PTB's driver and the launcher: each launch that is not an Inductor benchmark is
+    appended to LAUNCHED with its manifest, workdir and launch values, then runs as it would."""
+    run = launcher.run_launch
+
+    def record(binary, kernel_object, grid, args, artifacts=None):
+        if getattr(launcher._MEASURED, "cycles", None) is None:
+            manifest = json.loads(kernel_object)
+            args_by_value = launcher._by_value(args)
+            meta = launcher._get_meta(manifest, grid, args_by_value)
+            LAUNCHED.append({"manifest": manifest, "grid": tuple(grid),
+                             "workdir": launcher._get_workdir(binary, kernel_object, manifest, artifacts),
+                             "values": launch_values(manifest, meta, args_by_value),
+                             "tuner": RUNNING[-1]})
+        return run(binary, kernel_object, grid, args, artifacts=artifacts)
+    launcher.run_launch = record
+    from triton.backends.pytorchsim.driver import set_launcher
+    set_launcher(record)
+
+
+remember_autotuners()
+record_launches()
+
+SPEC_TEMPLATE = '''\
+"""Generated by scripts/ci/bundle.py -- do not edit.
+
+Inductor kernel {name!r}: the compiler takes its @triton.jit function, with the block
+sizes pinned as constexprs, so the launch shape is static.
+"""
+import importlib.util
+import os
+
+from {spec_module} import KernelSpec, Arg
+
+#: The kernel's module, beside this file: a real file, as triton's @jit reads the function back with
+#: inspect.getsourcefile.
+TRITON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           {triton_module!r})
+
+
+def kernel():
+    """The kernel, loaded as torch/_inductor/runtime/compile_tasks.py loads it."""
+    from torch._inductor.runtime.triton_helpers import skip_gpu_driver_setup
+    spec = importlib.util.spec_from_file_location(
+        {name!r} + "_triton", TRITON_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    with skip_gpu_driver_setup():
+        spec.loader.exec_module(mod)
+    return getattr(mod, {name!r}).fn
+
+
+def make_inputs(torch, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    out = {{}}
+{make_inputs_body}
+    return out
+
+
+def reference(inputs):
+    """None per kernel: the test that ran torch.compile checks the graph, so the pipeline stops at
+    stage 6 (spike), before the compiler's stage 7."""
+    return {{}}
+
+
+SPEC = KernelSpec(
+    name={name!r},
+    kernel=kernel,
+    signature={signature!r},
+    constexprs={constexprs!r},
+    args=[
+{args_body}
+    ],
+    grid={grid!r},
+    parallel_axes={parallel_axes!r},
+    grid_rule={grid_rule!r},
+    on_chip={on_chip!r},
+    reference=reference,
+    make_inputs=make_inputs,
+    extra={{"scalar_args": {scalar_decls!r},
+           "scalar_values": {scalar_values!r}}},
+)
+'''
+
+def recorded_file(kernel_name):
+    """The file beside a kernel file holding the launch values of the args it does not draw."""
+    return f"{kernel_name}_inputs.pt"
+
+
+def copy_kernel(launch, dest):
+    """The launch's kernel files into `dest`: its module, and a spec file written from the kernel object the
+    compiler left (args, scalars, constexprs, grid, axes) and the spec Inductor passed it (grid rule, on-chip
+    args), the launch values of its runtime attribute sources and unset scalars beside them."""
+    manifest = launch["manifest"]
+    name = manifest["name"]
+    tuner = launch["tuner"]
+    spec = json.loads(tuner.triton_meta["backend_options"]["pytorchsim_spec"])
+    tensors, scalars = launch["values"]
+    triton_module = f"{name}_triton.py"
+    shutil.copyfile(tuner.fn.file_name, os.path.join(dest, triton_module))
+    constexprs = dict(manifest.get("constexprs", {}))
+    signature = {k: "constexpr" if k in constexprs else v for k, v in tuner.triton_meta["signature"].items()}
+    args = manifest["args"]
+    load = [f"    recorded = torch.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+            f"{recorded_file(name)!r}), weights_only=True)"] if tensors else []
+    make_inputs_body = "\n".join(load + [
+        f"    out[{a['name']!r}] = recorded[{a['name']!r}]" if a["name"] in tensors else
+        f"    out[{a['name']!r}] = torch.randn({math.prod(a['shape'])}, generator=g).to(torch.{a['dtype']})"
+        for a in args if a["role"] in ("in", "inout")]) or "    pass"
+    declared = manifest.get("scalars", [])
+    text = SPEC_TEMPLATE.format(
+        name=name, spec_module=f"{compiler_bridge.COMPILER_PKG}.contract.kernel_spec", triton_module=triton_module,
+        signature=signature, constexprs=constexprs, make_inputs_body=make_inputs_body,
+        args_body="\n".join(f"        Arg({a['name']!r}, {a['role']!r}, {a['dtype']!r}, {tuple(a['shape'])!r}),"
+                            for a in args),
+        grid=tuple(manifest["grid"]), parallel_axes=tuple(manifest["abi"]["parallel_axes"]),
+        grid_rule=bool(spec.get("grid_rule", True)), on_chip=tuple(spec.get("on_chip", ())),
+        scalar_decls=[(s["name"], s["ctype"]) for s in declared],
+        scalar_values={s["name"]: s["default"] if s["default"] is not None else scalars[s["name"]]
+                       for s in declared if s["default"] is not None or s["name"] in scalars})
+    if tensors:
+        torch.save(tensors, os.path.join(dest, recorded_file(name)))
+    with open(os.path.join(dest, f"{name}_spec.py"), "w") as f:
+        f.write(text)
+
+
+def same_values(a, b):
+    """Whether two launches' recorded (tensors, scalars) are the same values."""
+    (ta, sa), (tb, sb) = a, b
+    return ta.keys() == tb.keys() and all(torch.equal(ta[k], tb[k]) for k in ta) and sa == sb
+
+
+def capture(name, fn, make, out):
+    """Run `fn` once on make's inputs and copy each kernel it launches into out/<name>, a directory per set of
+    values its kernel file takes from the launch (launched again on others, another); its launches in order, each
+    naming its directory."""
+    LAUNCHED.clear()
+    torch._dynamo.reset()
+    xs = [x.to("npu:0") for x in make(torch.Generator().manual_seed(0))]
+    torch.compile(fn, dynamic=False)(*xs)
+    kept, launches, made = {}, [], 0
+    for launch in LAUNCHED:
+        kernel = launch["manifest"]["name"]
+        variants = kept.setdefault(launch["workdir"], [])
+        d = next((d for values, d in variants if same_values(values, launch["values"])), None)
+        if d is None:
+            d = f"{made:02d}_{kernel}"
+            made += 1
+            os.makedirs(os.path.join(out, name, d))
+            copy_kernel(launch, os.path.join(out, name, d))
+            variants.append((launch["values"], d))
+        launches.append({"kernel": kernel, "dir": d})
+    for workdir in kept:
+        contract.remove_launch_dir(workdir)
+    return launches
+
+
+def pts_commit():
+    return os.environ.get("PTS_COMMIT") or subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+        cwd=config.CONFIG_TORCHSIM_DIR).stdout.strip()
+
+
+PIN_FILE = os.path.join(config.CONFIG_TORCHSIM_DIR, "third_party", "pytorchsim-triton-backend.json")
+
+
+def identity():
+    """What the kernels were built with: the compiler this tree pins, the machine and TOGSim's API version."""
+    with open(PIN_FILE) as f:
+        pin = json.load(f)["pytorchsim_triton_backend"]["ref"]
+    ko = compiler_bridge.compiler_contract("kernel_object")
+    return {"compiler": pin, "machine": compiler_bridge.target().as_dict(),
+            "tog_abi": {"api": [".".join(map(str, ko.TOGSIM_VERSION)), ko.TOGSIM_VERSION_NUMBER]}}
+
+
+KEYED_ENV = ("TORCHSIM_", "TORCHINDUCTOR_", "TRITON_")
+PER_RUN_ENV = {"TORCHSIM_DUMP_PATH", "TORCHSIM_LOG_PATH", "TORCHSIM_RUNTIME_DIR", "TORCHINDUCTOR_CACHE_DIR",
+               "TRITON_CACHE_DIR"}
+
+
+def keyed_env():
+    """The environment PyTorchSim, Inductor and Triton read, less the cache and output paths each run
+    picks for itself (Inductor sets TORCHINDUCTOR_CACHE_DIR and TRITON_CACHE_DIR while compiling)."""
+    return {k: v for k, v in os.environ.items() if k.startswith(KEYED_ENV) and k not in PER_RUN_ENV}
+
+
+def key_inputs(suite, name, dims, csv_name):
+    """What decides workload `name`'s kernels, as ids and values; None without env PTS_INPUTS."""
+    pts = os.environ.get("PTS_INPUTS", "").split()
+    if not pts:
+        return None
+    return {"pts": pts, "base_image": os.environ.get("BASE_IMAGE", ""), "torch": torch.__version__,
+            "env": keyed_env(), "identity": identity(), "target": config.CONFIG_TORCHSIM_TARGET,
+            "run": {s: getattr(config, s) for s in config.RUN_SETTINGS},
+            "workload": {"suite": suite, "csv": csv_name, "name": name, "dims": dims, "dtype": DTYPE}}
+
+
+def workload_key(inputs):
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def write_key(keys, name, inputs):
+    os.makedirs(keys, exist_ok=True)
+    with open(os.path.join(keys, f"{name}.json"), "w") as f:
+        json.dump({"key": workload_key(inputs), "inputs": inputs}, f, indent=1, sort_keys=True)
+
+
+def build(out, suite, name, keys=None):
+    """Build `suite`'s workload `name` into out/<name>, and its key into keys/<name>.json: (name, kernels
+    launched)."""
+    dims, fn, make, csv_name = next(w[2:] for w in workloads({suite}) if w[0] == name)
+    shutil.rmtree(os.path.join(out, name), ignore_errors=True)
+    if keys:
+        _remove(os.path.join(keys, f"{name}.json"))
+    launches = capture(name, fn, make, out)
+    with open(os.path.join(out, name, "manifest.json"), "w") as f:
+        json.dump({"workload": name, "suite": suite, **dims, "dtype": DTYPE, "launches": launches,
+                   "externs": []}, f, indent=1)
+    inputs = key_inputs(suite, name, dims, csv_name)
+    if keys and inputs is not None:
+        write_key(keys, name, inputs)
+    return name, [la["kernel"] for la in launches]
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def reuse(prev, out, keys, suite, name, dims, csv_name):
+    """Copy prev/out/<name> into out/<name> when prev/keys/<name>.json holds today's key: (name, kernels),
+    else None."""
+    inputs = key_inputs(suite, name, dims, csv_name)
+    try:
+        with open(os.path.join(prev, "keys", f"{name}.json")) as f:
+            old = json.load(f)
+        with open(os.path.join(prev, "out", name, "manifest.json")) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if inputs is None or old.get("key") != workload_key(inputs):
+        return None
+    shutil.rmtree(os.path.join(out, name), ignore_errors=True)
+    shutil.copytree(os.path.join(prev, "out", name), os.path.join(out, name))
+    write_key(keys, name, inputs)
+    return name, [la["kernel"] for la in manifest["launches"]]
+
+
+def largest_first(suites, conditions=None):
+    """(suite, workload name) of `suites`, each suite's ordered by the compiler's rank where it has one; with
+    `conditions` (COL=VALUE) only the workloads the compiler's --where keeps."""
+    names = []
+    for suite in dict.fromkeys(s[0] for s in SUITES if not suites or s[0] in suites):
+        keys = next(s[2] for s in SUITES if s[0] == suite)
+        keep = compiler_suite("gemm").where(conditions, keys)
+        mine = [(w[0], w[2]) for w in workloads({suite}) if keep is None or keep(w[2])]
+        rank = _rank(suite)
+        names += [(suite, n) for n, d in (sorted(mine, key=lambda w: -rank(w[1])) if rank else mine)]
+    return names
+
+
+def _rank(suite):
+    """The compiler's cost of a workload of `suite`: token_pairs for a capped suite, else its pool's `cost`."""
+    mod = compiler_suite(suite)
+    if suite in CAPPED:
+        return getattr(mod, "token_pairs", None)
+    keys = next(s[2] for s in SUITES if s[0] == suite)
+    return (lambda d: mod.cost(d, keys)) if hasattr(mod, "cost") else None
+
+
+def main(out, suites=None, jobs=1, keys=None, prev=None, conditions=None):
+    """Write `suites`' workloads (default all, or those `conditions` keep) into `out`, replacing each one's
+    directory there, in `jobs` processes; each one whose key `prev` holds is copied from it instead of built."""
+    os.makedirs(out, exist_ok=True)
+    keys = keys or os.path.join(os.path.dirname(out), "keys")
+    names, reused = largest_first(suites, conditions), []
+    if prev:
+        rows = {(w[1], w[0]): (w[2], w[5]) for w in workloads(suites)}
+        reused = [r for r in (reuse(prev, out, keys, s, n, *rows[s, n]) for s, n in names) if r]
+        names = [n for n in names if n[1] not in {r[0] for r in reused}]
+    if jobs > 1:
+        pool = multiprocessing.get_context("spawn").Pool(jobs)
+        built = pool.imap_unordered(_build, [(out, *n, keys) for n in names])
+    else:
+        pool, built = None, (build(out, *n, keys) for n in names)
+    for name, kernels in reused:
+        print(f"[bundle] {name}: reused {kernels}", flush=True)
+    for name, kernels in built:
+        print(f"[bundle] {name}: {kernels}", flush=True)
+    print(f"[bundle] {len(reused)} reused, {len(names)} built", flush=True)
+    if pool is not None:
+        pool.close()
+        pool.join()
+    with open(os.path.join(out, "bundle.json"), "w") as f:
+        json.dump({"pytorchsim": pts_commit(), "torch": torch.__version__, **identity()}, f, indent=1,
+                  sort_keys=True)
+
+
+def _build(args):
+    return build(*args)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    ap.add_argument("suites", nargs="*", help="suites to build (default: all)")
+    ap.add_argument("--jobs", type=int, default=1, help="processes building workloads at once")
+    ap.add_argument("--keys", help="where the workloads' keys are written (default: OUT/../keys)")
+    ap.add_argument("--reuse", metavar="PREV", help="a previous bundle (PREV/out, PREV/keys) to copy matches from")
+    ap.add_argument("--where", nargs="+", metavar="COL=VALUE",
+                    help="only the workloads the compiler's simulate_shapes.py --where keeps")
+    a = ap.parse_args()
+    main(os.path.abspath(a.out), set(a.suites), a.jobs, a.keys and os.path.abspath(a.keys),
+         a.reuse and os.path.abspath(a.reuse), a.where)

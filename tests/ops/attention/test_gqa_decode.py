@@ -46,7 +46,7 @@ class GQADecodeOptimized(nn.Module):
         Ideal: tile_size = round_up(S * H_kv / num_cores, vpu_num_lanes)
         so that B_total ≈ num_cores.  Must also satisfy the SPAD budget:
             (G*T + T*D + G*D) * bytes ≤ spad_per_core   (for sub-tile occupancy)
-        Default 512 works for (G=5, D=128, fp16, 16-lane × 8 KB/lane SPAD).
+        Default 512 works for (G=5, D=128, bf16, 16-lane × 8 KB/lane SPAD).
     """
 
     def __init__(self, tile_size: int = 512):
@@ -169,7 +169,7 @@ def _make_inputs(cfg, seq_len, dtype):
 def test_gqa_decode_optimized(model, device, seq_len: int = 10240, tile_size: int = 512):
 
     cfg = MODEL_CONFIGS[model] if model is not None else MODEL_CONFIGS["LLAMA4_TP8"]
-    dtype = torch.float16
+    dtype = torch.bfloat16
 
     model = GQADecodeOptimized(tile_size=tile_size).eval()
 

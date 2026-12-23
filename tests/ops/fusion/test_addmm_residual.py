@@ -2,16 +2,16 @@ import os
 import sys
 import torch
 sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"), "tests"))
-from result_check import check_result
+from result_check import check_result, f32
 
 def test_addmm_residual(device, input_size=128, hidden_size=128, output_size=128):
     def addmm_residual(a, b, c, d):
         return torch.addmm(a, b, c) + d
     torch.manual_seed(0)
-    input = torch.randn(input_size, hidden_size)
-    weight = torch.randn(hidden_size, output_size)
-    bias = torch.randn(input_size, output_size)
-    residual = torch.randn(input_size, output_size)
+    input = torch.randn(input_size, hidden_size, dtype=torch.bfloat16)
+    weight = torch.randn(hidden_size, output_size, dtype=torch.bfloat16)
+    bias = torch.randn(input_size, output_size, dtype=torch.bfloat16)
+    residual = torch.randn(input_size, output_size, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     w1 = weight.to(device=device)
     b1 = bias.to(device=device)
@@ -22,8 +22,8 @@ def test_addmm_residual(device, input_size=128, hidden_size=128, output_size=128
     r2 = residual.to("cpu")
     opt_fn = torch.compile(dynamic=False)(addmm_residual)
     res = opt_fn(b1, x1, w1, r1)
-    y = addmm_residual(b2, x2, w2, r2)
-    check_result("Addmm + Residual Fusion Forward", res, y)
+    y = addmm_residual(*f32((b2, x2, w2, r2)))
+    check_result("Addmm + Residual Fusion Forward", res, y, rtol=5e-2, atol=5e-2)
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

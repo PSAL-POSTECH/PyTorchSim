@@ -11,10 +11,10 @@ def test_matmul_reduce(device, M=512, N=512, K=512):
         result = torch.matmul(a, b)
         return result, result.max(dim=-2).values
     torch.manual_seed(0)
-    input = torch.randn(M, K)
-    weight = torch.randn(K, N)
-    #input = torch.arange(1, M * K + 1, dtype=torch.float32).reshape(M, K).to(dtype=torch.float32)
-    #weight = torch.eye(K, dtype=torch.float32)
+    input = torch.randn(M, K, dtype=torch.bfloat16)
+    weight = torch.randn(K, N, dtype=torch.bfloat16)
+    #input = torch.arange(1, M * K + 1, dtype=torch.bfloat16).reshape(M, K).to(dtype=torch.bfloat16)
+    #weight = torch.eye(K, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     w1 = weight.to(device=device)
     x2 = input.to("cpu", torch.float64)
@@ -22,8 +22,8 @@ def test_matmul_reduce(device, M=512, N=512, K=512):
     opt_fn = torch.compile(dynamic=False)(matmul_fused)
     res = opt_fn(x1, w1)
     y = [t.float() for t in matmul_fused(x2, w2)]
-    check_result("Matmul Reduction Fusion activation", res[0], y[0])
-    check_result("Matmul Reduction Fusion reduction", res[1], y[1])
+    check_result("Matmul Reduction Fusion activation", res[0], y[0], rtol=5e-2, atol=5e-2)
+    check_result("Matmul Reduction Fusion reduction", res[1], y[1], rtol=5e-2, atol=5e-2)
 
 def test_matmul_reduce_last_dim(device, M=256, N=96, K=96):
     """Reducing the matmul output's contiguous (last) axis cannot be expressed in the GEMM's
@@ -33,12 +33,12 @@ def test_matmul_reduce_last_dim(device, M=256, N=96, K=96):
         result = torch.matmul(a, b)
         return result - result.mean(dim=-1, keepdim=True)
     torch.manual_seed(0)
-    input = torch.randn(M, K)
-    weight = torch.randn(K, N)
+    input = torch.randn(M, K, dtype=torch.bfloat16)
+    weight = torch.randn(K, N, dtype=torch.bfloat16)
     opt_fn = torch.compile(dynamic=False)(matmul_fused)
     res = opt_fn(input.to(device=device), weight.to(device=device))
     y = matmul_fused(input.to("cpu", torch.float64), weight.to("cpu", torch.float64)).float()
-    check_result("Matmul reduce over contiguous axis", res, y)
+    check_result("Matmul reduce over contiguous axis", res, y, rtol=5e-2, atol=5e-2)
 
 def test_matmul_var_mean(device, size=512):
     def matmul_fused(a, b, c):
@@ -47,10 +47,10 @@ def test_matmul_var_mean(device, size=512):
         return result, var, mean
     torch.manual_seed(0)
     N = size
-    input = torch.randn(1024, 768)
-    weight = torch.randn(512, 768)
-    #input = torch.arange(1, N * N + 1, dtype=torch.float32).reshape(N, N).to(dtype=torch.float32)
-    #weight = torch.eye(N, dtype=torch.float32)
+    input = torch.randn(1024, 768, dtype=torch.bfloat16)
+    weight = torch.randn(512, 768, dtype=torch.bfloat16)
+    #input = torch.arange(1, N * N + 1, dtype=torch.bfloat16).reshape(N, N).to(dtype=torch.bfloat16)
+    #weight = torch.eye(N, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     w1 = weight.to(device=device)
     x2 = input.to("cpu", torch.float64)
@@ -59,9 +59,9 @@ def test_matmul_var_mean(device, size=512):
     opt_fn = torch.compile(dynamic=False)(matmul_fused)
     res = opt_fn(x1, w1, c)
     y = [t.float() for t in matmul_fused(x2, w2, c)]
-    check_result("Matmul var_mean Fusion activation", res[0], y[0])
-    check_result("Matmul var_mean Fusion reduction", res[1], y[1])
-    check_result("Matmul var_mean Fusion reduction", res[2], y[2])
+    check_result("Matmul var_mean Fusion activation", res[0], y[0], rtol=5e-2, atol=5e-2)
+    check_result("Matmul var_mean Fusion reduction", res[1], y[1], rtol=5e-2, atol=5e-2)
+    check_result("Matmul var_mean Fusion reduction", res[2], y[2], rtol=5e-2, atol=5e-2)
 
 def test_matmul_add_var_mean(device, M=768, N=512, K=3072):
     def matmul_fused(a, b, c, d):
@@ -69,10 +69,10 @@ def test_matmul_add_var_mean(device, M=768, N=512, K=3072):
         var, mean = torch.var_mean(result + d, dim=-2)
         return result, var, mean
     torch.manual_seed(0)
-    input = torch.randn(M, K)
-    weight = torch.randn(N, K)
-    bias = torch.zeros(N, M)
-    residual = torch.randn(M,N)
+    input = torch.randn(M, K, dtype=torch.bfloat16)
+    weight = torch.randn(N, K, dtype=torch.bfloat16)
+    bias = torch.zeros(N, M, dtype=torch.bfloat16)
+    residual = torch.randn(M,N, dtype=torch.bfloat16)
     x1 = input.to(device=device)
     w1 = weight.to(device=device)
     b1 = bias.to(device=device)
@@ -84,9 +84,9 @@ def test_matmul_add_var_mean(device, M=768, N=512, K=3072):
     opt_fn = torch.compile(dynamic=False)(matmul_fused)
     res = opt_fn(x1, w1, b1, r1)
     y = [t.float() for t in matmul_fused(x2, w2, b2, r2)]
-    check_result("Matmul+residual+var_mean Fusion activation", res[0], y[0])
-    check_result("Matmul+residual+var_mean Fusion reduction", res[1], y[1])
-    check_result("Matmul+residual+var_mean Fusion reduction", res[2], y[2])
+    check_result("Matmul+residual+var_mean Fusion activation", res[0], y[0], rtol=5e-2, atol=5e-2)
+    check_result("Matmul+residual+var_mean Fusion reduction", res[1], y[1], rtol=5e-2, atol=5e-2)
+    check_result("Matmul+residual+var_mean Fusion reduction", res[2], y[2], rtol=5e-2, atol=5e-2)
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

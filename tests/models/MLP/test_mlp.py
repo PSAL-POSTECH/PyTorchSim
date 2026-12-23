@@ -25,8 +25,8 @@ from result_check import check_result
 class MLP(nn.Module):
     def __init__(self, input_size, output_size, hidden_size):
         super(MLP, self).__init__()
-        self.fc1 = nn.Linear(input_size, hidden_size)
-        self.fc2 = nn.Linear(hidden_size, output_size)
+        self.fc1 = nn.Linear(input_size, hidden_size, dtype=torch.bfloat16)
+        self.fc2 = nn.Linear(hidden_size, output_size, dtype=torch.bfloat16)
         self.relu = nn.ReLU()
         self.soft = nn.Softmax(1)
 
@@ -44,7 +44,7 @@ def test_mlp(device):
     hidden_size = 128
     output_size = 128
 
-    input = torch.randn(batch_size, input_size)
+    input = torch.randn(batch_size, input_size, dtype=torch.bfloat16)
     x1 = copy.deepcopy(input).to(device=device)
     x2 = copy.deepcopy(input).to("cpu")
 
@@ -57,7 +57,7 @@ def test_mlp(device):
     y1 = model_device(x1)
     y2 = model_cpu(x2)
 
-    check_result("MLP", y1, y2)
+    check_result("MLP", y1, y2, rtol=5e-2, atol=5e-2)
 
 def test_train_mlp(device):
     torch.manual_seed(0)
@@ -66,8 +66,8 @@ def test_train_mlp(device):
     hidden_size = 32
     output_size = 10
 
-    input = torch.randn(batch_size, input_size)
-    target = torch.randn(batch_size, output_size)
+    input = torch.randn(batch_size, input_size, dtype=torch.bfloat16)
+    target = torch.randn(batch_size, output_size, dtype=torch.bfloat16)
     x1 = copy.deepcopy(input).to(device=device)
     x2 = copy.deepcopy(input).to("cpu")
     y1 = copy.deepcopy(target).to(device=device)
@@ -93,13 +93,13 @@ def test_train_mlp(device):
     print("Forward")
     y1_hat = model_device(x1)
     y2_hat = model_cpu(x2)
-    check_result("MLP Forward", y1_hat, y2_hat)
+    check_result("MLP Forward", y1_hat, y2_hat, rtol=5e-2, atol=5e-2)
 
     """ Loss """
     print("Loss")
     loss1 = criterion(y1_hat, y1)
     loss2 = criterion(y2_hat, y2)
-    check_result("Loss", loss1, loss2)
+    check_result("Loss", loss1, loss2, rtol=5e-2, atol=5e-2)
 
     """ Backward """
     opt_zero_grad()
@@ -115,11 +115,11 @@ def test_train_mlp(device):
 
     # Check weights and gradients
     # for p1, p2 in zip(model_device.parameters(), model_cpu.parameters()):
-    #     check_result("Gradient", p1.grad, p2.grad)
-    # check_result("FC1 Gradient", model_device.fc1.weight.grad, model_cpu.fc1.weight.grad)
-    # check_result("FC1 Bias Gradient", model_device.fc1.bias.grad, model_cpu.fc1.bias.grad)
-    # check_result("FC2 Gradient", model_device.fc2.weight.grad, model_cpu.fc2.weight.grad)
-    # check_result("FC2 Bias Gradient", model_device.fc2.bias.grad, model_cpu.fc2.bias.grad)
+    #     check_result("Gradient", p1.grad, p2.grad, rtol=5e-2, atol=5e-2)
+    # check_result("FC1 Gradient", model_device.fc1.weight.grad, model_cpu.fc1.weight.grad, rtol=5e-2, atol=5e-2)
+    # check_result("FC1 Bias Gradient", model_device.fc1.bias.grad, model_cpu.fc1.bias.grad, rtol=5e-2, atol=5e-2)
+    # check_result("FC2 Gradient", model_device.fc2.weight.grad, model_cpu.fc2.weight.grad, rtol=5e-2, atol=5e-2)
+    # check_result("FC2 Bias Gradient", model_device.fc2.bias.grad, model_cpu.fc2.bias.grad, rtol=5e-2, atol=5e-2)
     print("Finished")
 
 def train_mlp_mnist(device):

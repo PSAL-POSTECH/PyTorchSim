@@ -28,8 +28,7 @@ def _add_one(x: torch.Tensor) -> torch.Tensor:
 
 
 def _launch_dirs(trace_path):
-    """The launch directory of each launch in a session's trace, in order; a copy node's handle is in its
-    kernel's."""
+    """The launch directory of each launch in a session's trace, in order."""
     out = []
     with open(trace_path) as f:
         for line in f:
@@ -45,12 +44,12 @@ def _launch_dirs(trace_path):
 def test_each_launch_keeps_its_own_record():
     device = torch.device("npu:0")
     g = torch.Generator().manual_seed(0)
-    x, w1, w2 = (torch.randn(*s, generator=g).to(device) for s in ((64, 256), (256, 128), (256, 128)))
+    x, w1, w2 = (torch.randn(*s, generator=g, dtype=torch.bfloat16).to(device) for s in ((64, 256), (256, 128), (256, 128)))
     f = torch.compile(lambda x, w: x @ w, dynamic=False)
     with torch.no_grad(), torch.npu.TOGSimulator() as sim:
         out1, out2 = f(x, w1), f(x, w2)
-    torch.testing.assert_close(out1.cpu(), x.cpu() @ w1.cpu(), rtol=1e-3, atol=1e-3)
-    torch.testing.assert_close(out2.cpu(), x.cpu() @ w2.cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(out1.cpu().float(), x.cpu().float() @ w1.cpu().float(), rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(out2.cpu().float(), x.cpu().float() @ w2.cpu().float(), rtol=5e-2, atol=5e-2)
     dirs = _launch_dirs(sim.trace_path)
     assert len(dirs) == 2, f"two launches of one kernel share {dirs}"
     records = []

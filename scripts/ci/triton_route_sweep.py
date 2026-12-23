@@ -47,7 +47,6 @@ BUCKETS = [
     ("missing_dep",    r"ModuleNotFoundError|No module named"),
     ("device_op",      r"\w+_overrideable not implemented|not implemented\. .*privateuse"),
     ("triton_helpers", r"triton_helpers"),
-    ("wrapper_gap",    r"'TritonNPUWrapperCodegen' object has no attribute"),
     ("spec_incomplete", r"SpecIncomplete"),
     ("compiler_stage",     r"CompilerError|the compiler pipeline failed|triton-shared-opt|"
                        r"\[stage\d\]|\[(transform|lower|binary)\]|failed to legalize"),
@@ -276,12 +275,11 @@ def write_markdown(results, path, regressed=()):
         L += ["| cause | count | owner |", "|---|---|---|"]
         OWNER = {
             "device_op": "device -- op not registered for npu",
-            "triton_helpers": "pytorchsim/codegen -- needs a vendored copy",
-            "wrapper_gap": "pytorchsim/codegen -- TritonNPUWrapperCodegen incomplete",
-            "spec_incomplete": "pytorchsim/codegen -- kernel_metadata cannot describe it",
+            "triton_helpers": "pytorchsim/frontend/inductor -- needs a vendored copy",
+            "spec_incomplete": "pytorchsim/contract -- a field the compiler requires is missing",
             "compiler_stage": "the compiler lowering passes",
             "reduction": "the compiler -- no lane-aware reduction",
-            "dynamic_shape": "pytorchsim/codegen -- shape-specialised launch",
+            "dynamic_shape": "pytorchsim/frontend/inductor -- shape-specialised launch",
             "matmul_timing": "build_tog -- compute node lookup",
             "togsim": "TOGSim / the TOG",
             "wrong_values": "numerics -- investigate",

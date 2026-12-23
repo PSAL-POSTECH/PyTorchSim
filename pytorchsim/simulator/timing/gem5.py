@@ -22,27 +22,20 @@ def run_cycle_binary(workdir, meta):
         return None
     try:
         with wallclock.span(wallclock.GEM5_RUN, kernel_name):
-            return _simulate(
-                elf, workdir, contract.kernel_object(workdir), silent_mode=True)
+            return _simulate(elf, workdir, contract.kernel_object(workdir))
     except Exception as e:
         logger.warning("[Gem5] sampling failed: %s", e)
         return None
 
 
-def _simulate(target_binary, obj_dir, manifest, silent_mode=False):
+def _simulate(target_binary, obj_dir, manifest):
     """gem5 over one tile of the kernel object in `obj_dir`, under what it was compiled for."""
     dir_path = os.path.join(os.path.dirname(target_binary), "m5out")
-    machine = compiler_bridge.compiled_for(manifest)
     run = compiler_bridge.run_options(obj_dir, manifest)
     gem5_cmd = [compiler_bridge.toolchain().GEM5, "-r", "--stdout-file=sto.log", "-d", dir_path,
                 run["gem5_script"], "-c", target_binary,
                 "--model", run["model"],
-                "--machine-config", run["machine_config"],
-                "--vlane", str(machine.vector_lanes), "--vlen", str(machine.vlen_bits)]
-
-    if not silent_mode:
-        logger.debug(f"[Gem5] cmd> {' '.join(gem5_cmd)}")
-        logger.info("[Gem5] Gem5 simulation started")
+                "--machine-config", run["machine_config"]]
 
     proc = subprocess.run(gem5_cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
@@ -51,7 +44,6 @@ def _simulate(target_binary, obj_dir, manifest, silent_mode=False):
     return dir_path
 
 
-#: What gem5 says when it dies, as opposed to the libc backtrace that follows it.
 _GEM5_SIGNAL = re.compile(
     r"^(?:.*\b(?:panic|fatal):.*|.*Assertion.*|Program aborted at tick.*)$", re.M)
 
@@ -75,19 +67,18 @@ def _gem5_failure(proc, log_path):
             + "\n  ".join(h[:300] for h in hits[:3]))
 
 
-def tile_tables(m5out, overlap_offsets):
+def tile_tables(m5out, n_tiles):
     """The cycle table and the unit rows of a gem5 run: a row per dump the compiler's gem5_samples
-    reads, in the order it returns them; whatever that reader refuses is raised, not sampled around."""
-    dumps = compiler_bridge.compiler_contract("gem5_samples").read(m5out, len(overlap_offsets))
-    return cycle_table(overlap_offsets, dumps), unit_rows(dumps)
+    reads for n_tiles tiles, in the order it returns them; whatever that reader refuses is raised,
+    not sampled around."""
+    dumps = compiler_bridge.compiler_contract("gem5_samples").read(m5out, n_tiles)
+    return cycle_table(dumps), unit_rows(dumps)
 
 
-def cycle_table(overlap_offsets, dumps):
-    """[(cycle, overlapping_cycle), ...], one per gem5 dump in row order. The compiler states each
-    tile's overlap offset (None where nothing of it overlaps), and each dump names its tile."""
-    return [(int(d["cycles"]), 0 if (off := overlap_offsets[d["tile"]]) is None
-             else max(int(d["cycles"]) - int(off), 0))
-            for d in dumps]
+def cycle_table(dumps):
+    """[(cycle, overlapping_cycle), ...], one per gem5 dump in row order. The overlapping cycle is 0
+    for every row; the column stays because TOGSim's cycle table has two columns."""
+    return [(int(d["cycles"]), 0) for d in dumps]
 
 
 def unit_rows(dumps):
@@ -103,16 +94,9 @@ def unit_rows(dumps):
     return rows
 
 
-def dump_cycle_table_tsv(table, path, origins=None):
-    """cycle<TAB>overlapping per line, in row order, for TOGSim's loader.
-
-    origins is appended as a trailing comment line, which the loader stops at.
-    """
+def dump_cycle_table_tsv(table, path):
+    """cycle<TAB>overlapping per line, in row order, for TOGSim's loader."""
     with open(path, "w") as fh:
         for cycle, overlapping in table:
             fh.write("%d\t%d\n" % (int(cycle), int(overlapping)))
-        if origins:
-            fh.write("# origins: %s\n" % ", ".join(sorted(str(o) for o in origins)))
     return path
-
-

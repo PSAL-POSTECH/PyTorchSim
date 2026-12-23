@@ -149,14 +149,9 @@ them were the same stop:
     device's global CPU fallback never gets a turn -- which is why erfinv and
     nanmedian fall back and return while conv_transpose2d does not.  Giving it
     a kernel would run the convolution on the HOST and simulate nothing.  The
-    fix is to stop emitting it: a transposed convolution IS a direct one over
-    an input with stride-1 zeros inserted, and that rewrite lives in
-    ``pytorchsim/frontend/inductor/postgrad/convolution.py`` (convolution_transposed),
-    before the convolution LOWERING.  Verified against aten over the product of stride, padding,
-    output_padding, dilation, groups and kernel size before it was wired in,
-    then through the route on twelve shapes.  It costs stride^2 times the
-    multiply-adds, which is a true statement about a machine with no
-    transposed-conv unit.
+    fix is to stop emitting it: on npu an extern call is refused while lowering
+    (``pytorchsim/frontend/inductor/extern.py``), so the convolution has to be
+    lowered by Inductor rather than left to raise in the device.
 
     MEASURED ON triton_shared WITHOUT b6c3e60 OR 99dc6bc -- the develop build,
     not the merge build -- so unlike the other seven, v6 does not depend on
@@ -498,14 +493,13 @@ def run_yolo(device, version="v8", batch=1, imgsz=None, compile_model=True, rtol
     print(f"  blocks: {', '.join(sorted(set(top)))}")
 
     _assert_character(version, model_cpu, cfg, imgsz)
-    model_cpu.to(_DTYPES[dtype])
-
     g = torch.Generator().manual_seed(0)
-    x = torch.randn(batch, 3, imgsz, imgsz, generator=g).to(_DTYPES[dtype])
+    x = torch.randn(batch, 3, imgsz, imgsz, generator=g)
+    _cache_anchors(model_cpu, x)
+    model_cpu.to(_DTYPES[dtype])
+    x = x.to(_DTYPES[dtype])
 
     cpu_out = _tensors(f32_reference(model_cpu)(x.float()))
-
-    _cache_anchors(model_cpu, x)
     model_npu = copy.deepcopy(model_cpu).to(device).eval()
     if compile_model:
         model_npu = torch.compile(model_npu, dynamic=False)

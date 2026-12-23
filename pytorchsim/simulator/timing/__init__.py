@@ -25,9 +25,9 @@ LOCK_NAME = ".timing.lock"
 LOCK_TIMEOUT = 1800
 
 
-def run(workdir, meta, args=(), names=None):
-    """Measure the tiles and write the cycle table if it is missing, then simulate. Returns TOGSim's
-    result, or None for a launch queued on an open TOGSimulator. Only the build is locked."""
+def run(workdir, meta, args=(), names=None, benchmark=False):
+    """Measure the tiles and write the cycle table if it is missing, then simulate (`benchmark`: see run_togsim).
+    Returns TOGSim's result, or None for a launch queued on an open TOGSimulator. Only the build is locked."""
     from filelock import FileLock
 
     kernel = meta["kernel_name"]
@@ -43,12 +43,12 @@ def run(workdir, meta, args=(), names=None):
     else:
         logger.info("[Gem5] tile cycles reused from %s", os.path.join(workdir, CYCLE_TSV))
     with wallclock.span(wallclock.TOGSIM_RUN, kernel):
-        return run_togsim(workdir, meta, args, names)
+        return run_togsim(workdir, meta, args, names, benchmark)
 
 
-def run_togsim(workdir, meta, args=(), names=None):
-    """Simulate the TOG, or hand it to an open TOGSimulator. Standalone returns the result TOGSim wrote,
-    read; a queued launch returns None, as the stream's numbers are whole only when it closes."""
+def run_togsim(workdir, meta, args=(), names=None, benchmark=False):
+    """Simulate the TOG, or hand it to an open TOGSimulator unless it is a `benchmark`. Standalone returns the
+    result TOGSim wrote, read; a queued launch returns None, as the stream's numbers are whole only when it closes."""
     import torch
 
     for need in SHARED:
@@ -61,57 +61,29 @@ def run_togsim(workdir, meta, args=(), names=None):
 
     attribute = attribute_dir(workdir)
     sim = torch.npu.get_tog_simulator()
-    if sim is not None:
-        for handle in copy_node_handles(workdir, mine):
-            torch.npu.launch_kernel(handle, "")
+    if sim is not None and not benchmark:
         torch.npu.launch_kernel(os.path.join(mine, "tile_graph.onnx"),
                                 _held_for_the_session(sim, mine, attribute) if attribute else "")
         return None
-    return simulate_standalone(workdir, mine, attribute or "")
+    return simulate_standalone(workdir, mine, attribute or "", benchmark)
 
 
-def simulate_standalone(workdir, mine, attribute, **kw):
-    """read_result of the launch in `mine`, run alone: the kernel object's copy nodes, then its TOG.
-    total_cycles is the launch's sum; kernel_cycles and copy_node_cycles are the parts."""
+def simulate_standalone(workdir, mine, attribute, benchmark=False):
+    """read_result of the launch in `mine`, run alone. A `benchmark` leaves its results in `mine` (TOGSim's
+    autotune mode), not in the run's logs or npuwattch."""
     from pytorchsim.simulator.timing import npuwattch
     from pytorchsim.simulator.timing.togsim import TOGSimProcess
 
-    copy_paths = [TOGSimProcess.run_standalone(h, "", **kw) for h in copy_node_handles(workdir, mine)]
-    copies = [TOGSimProcess.read_result(p)["total_cycles"] for p in copy_paths]
-    result_path = TOGSimProcess.run_standalone(os.path.join(mine, "tile_graph.onnx"), attribute, **kw)
+    result_path = TOGSimProcess.run_standalone(os.path.join(mine, "tile_graph.onnx"), attribute, benchmark)
     result = TOGSimProcess.read_result(result_path)
-    if not kw.get("autotune_mode"):
-        npuwattch.record(workdir, mine, str(result_path), [str(p) for p in copy_paths])
-    if copies:
-        result = dict(result, kernel_cycles=result["total_cycles"], copy_node_cycles=copies,
-                      total_cycles=result["total_cycles"] + sum(copies))
+    if not benchmark:
+        npuwattch.record(workdir, mine, str(result_path))
     return result
-
-
-def copy_node_handles(workdir, mine):
-    """The handle of each copy node the kernel object lists (the compiler's kernel_object.copy_nodes), in
-    the launch directory `mine` beside the tensors it moves: a TOG that only loads, empty tables."""
-    ko = compiler_bridge.compiler_contract("kernel_object")
-    handles = []
-    for node in ko.copy_nodes(contract.kernel_object(workdir) or {}):
-        so = os.path.join(workdir, node["tog_so"])
-        d = os.path.join(mine, os.path.dirname(node["tog_so"]))
-        os.makedirs(d, exist_ok=True)
-        if os.path.lexists(os.path.join(d, TOG_SO)):
-            os.remove(os.path.join(d, TOG_SO))
-        os.symlink(so, os.path.join(d, TOG_SO))
-        for name in (CYCLE_TSV, UNITS_TSV):
-            open(os.path.join(d, name), "w").close()
-        for name in (TENSORS_TXT, TENSOR_SHAPES_TXT, placement.tensor_addrs_file()):
-            if os.path.isfile(os.path.join(mine, name)):
-                shutil.copyfile(os.path.join(mine, name), os.path.join(d, name))
-        handles.append(os.path.join(d, "tile_graph.onnx"))
-    return handles
 
 
 def build_launch_record(meta, args, names=None):
     """Which call a launch was: the kernel, and per argument its parameter name, the buffer the wrapper's call
-    names (`names`, codegen's torchsim_arg_names), and a tensor's shape, stride, dtype and address."""
+    names (`names`), and a tensor's shape, stride, dtype and address."""
     import torch
     params = list(meta.get("call_params", ()))
     out = []
@@ -128,8 +100,8 @@ def build_launch_record(meta, args, names=None):
 
 
 def attribute_dir(workdir):
-    """The runtime attribute records this launch's functional run left, which TOGSim reads, or None when
-    the kernel declares none; refused when it declares some and no functional run left them."""
+    """The runtime attribute files this launch's functional run left (functional.prepare_togsim), which TOGSim
+    reads, or None when the kernel declares none; refused when it declares some and no functional run left them."""
     d = compiler_bridge.runtime_attribute_dir(workdir)
     if d is not None and not os.path.isdir(d):
         raise FileNotFoundError(
@@ -149,12 +121,8 @@ def _held_for_the_session(sim, mine, attribute):
 
 
 def write_cycle_tables(workdir, meta):
-    """Place the compiler's tog.so in the workdir and write tog_tile_cycles.tsv and tog_unit_table.tsv beside it.
-
-    Returns the number of compute tiles gem5 measured.
-    """
-
-
+    """Place the compiler's tog.so in the workdir and write tog_tile_cycles.tsv and tog_unit_table.tsv beside it;
+    returns the number of compute tiles gem5 measured."""
     kernel = meta["kernel_name"]
     so_path = contract.artifact(workdir, "tog_so")
     types_path = contract.artifact(workdir, "tile_types")
@@ -164,15 +132,14 @@ def write_cycle_tables(workdir, meta):
             f"the tog step (--tog), which is what builds the TOG")
     with open(types_path) as fh:
         tiles = json.load(fh)
-    offsets = tiles["overlap_offset"]
-    n_tiles = len(offsets)
+    n_tiles = len(tiles["compute_types"])
 
     m5out = gem5.run_cycle_binary(workdir, meta)
     if m5out is None:
         raise RuntimeError(
             f"[Gem5] sampling failed for {kernel}, so compute latency would "
             f"not be modelled at all")
-    table, rows = gem5.tile_tables(m5out, offsets)
+    table, rows = gem5.tile_tables(m5out, n_tiles)
 
     if os.path.abspath(so_path) != os.path.abspath(os.path.join(workdir, TOG_SO)):
         shutil.copyfile(so_path, os.path.join(workdir, TOG_SO))
@@ -184,33 +151,10 @@ def write_cycle_tables(workdir, meta):
 
 
 def write_shape(workdir, meta, args=(), into=None):
-    """Write the shape_args the TOG reads: the grid extents, the parallel numels read off `args` by
-    parameter name (a template's trailing arguments are its grid), then the integer scalars in the
-    compiler's order (kernel_object.shape_args)."""
-    numels = dict(meta["numels"])
-    if meta.get("launch_extents") is not None:
-        grid = list(meta["launch_extents"])
-        _write_extents(workdir, grid, "launch grid", meta, args, into)
-        return grid
-    if meta.get("template_grid") is not None:
-        grid = list(contract.launch_extents(meta))
-        _write_extents(workdir, grid, "template grid", meta, args, into)
-        return grid
-
-    passed = [k for k in numels if not k.startswith("r")]
-    bound = dict(zip(meta.get("call_params", ()), args))
-    if bound:
-        for key in passed:
-            if isinstance(bound.get(key), int) and not isinstance(bound[key], bool):
-                numels[key] = bound[key]
-    else:
-        trailing = [a for a in args if isinstance(a, int) and not isinstance(a, bool)]
-        if passed and len(trailing) >= len(passed):
-            for key, val in zip(passed, trailing[-len(passed):]):
-                numels[key] = val
-
-    grid = list(contract.grid_of({**meta, "numels": numels}))
-    _write_extents(workdir, grid, "grid", meta, args, into)
+    """Write the shape_args the TOG reads: the launch grid, then the integer scalars in the compiler's order
+    (kernel_object.shape_args)."""
+    grid = list(meta["launch_extents"])
+    _write_extents(workdir, grid, "launch grid", meta, args, into)
     return grid
 
 

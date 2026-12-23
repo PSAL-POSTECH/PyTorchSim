@@ -13,16 +13,11 @@ from pathlib import Path
 from tqdm import tqdm
 
 from pytorchsim import config
+from pytorchsim.backend import compiler_bridge
 
 logger = config.setup_logger()
 
-#: The first TOGSim that places a launch's tensors at the addresses tog_tensor_addrs.txt gives.
-PLACEMENT_VERSION = (1, 1, 0)
 _VERSIONS = {}
-
-
-class Cut(RuntimeError):
-    """A standalone run its caller stopped; the reason is the message."""
 
 
 class ProgressBar:
@@ -197,7 +192,7 @@ class TOGSimProcess():
             raise FileNotFoundError(
                 f"{bin} not found: TOGSIM_DIR must name a TOGSim checkout that has been built "
                 f"(the compiler's setup/toolchain.sh togsim builds the one it carries)")
-        require_placement(bin)
+        require_version(bin)
         config_file = os.path.join(togsim_path, config_path)
         cmd = f"{bin} --config {config_file}"
         return cmd
@@ -209,11 +204,10 @@ class TOGSimProcess():
         autotune_mode=False,
         config_path=None,
         togsim_path=None,
-        cut=None,
     ):
         """Run one kernel in a TOGSim of its own and wait. Returns the path of the result file it wrote
-        (--result), beside its log. `cut`, polled while it runs, kills it with a reason (raised as Cut); a
-        Simulator that exits non-zero is a RuntimeError carrying its status and its last line."""
+        (--result), beside its log; a Simulator that exits non-zero is a RuntimeError carrying its status and
+        its last line."""
         if config_path is None:
             config_path = config.CONFIG_MACHINE_FILE
         if togsim_path is None:
@@ -257,16 +251,7 @@ class TOGSimProcess():
             with ProgressBar("[TOGSim] Running simulation", silent_mode=autotune_mode):
                 proc = subprocess.Popen(shlex.split(cmd), stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
-                while True:
-                    try:
-                        result, err = proc.communicate(timeout=1)
-                        break
-                    except subprocess.TimeoutExpired:
-                        why = cut() if cut else None
-                        if why:
-                            proc.kill()
-                            proc.communicate()
-                            raise Cut(why) from None
+                result, err = proc.communicate()
                 if proc.returncode:
                     raise subprocess.CalledProcessError(proc.returncode, cmd, result, err)
         except subprocess.CalledProcessError as e:
@@ -295,23 +280,28 @@ class TOGSimProcess():
             return json.load(f)
 
 
-def require_placement(bin):
-    """Refuse a Simulator older than PLACEMENT_VERSION, which ignores tog_tensor_addrs.txt and lays every
-    launch's tensors out from 0; what `bin --version` printed is kept per binary and mtime."""
-    from pytorchsim.simulator.placement import tensor_addrs_file
+def required_version():
+    """The TOGSim version the compiler writes TOGs and runtime attribute records for (its kernel_object contract's
+    TOGSIM_VERSION): the Simulator must be of that major and no older."""
+    return tuple(compiler_bridge.compiler_contract("kernel_object").TOGSIM_VERSION)
+
+
+def require_version(bin):
+    """Refuse a Simulator of another major than required_version(), or older than it, or with no --version; what
+    `bin --version` printed is kept per binary and mtime."""
     key = (bin, os.path.getmtime(bin))
     if key not in _VERSIONS:
         got = subprocess.run([bin, "--version"], capture_output=True, text=True)
         said = got.stdout.strip().split(".")
         _VERSIONS[key] = tuple(int(v) for v in said) if got.returncode == 0 and all(
             v.isdigit() for v in said) and len(said) == 3 else None
-    have = _VERSIONS[key]
-    if have is None or have[0] != PLACEMENT_VERSION[0] or have < PLACEMENT_VERSION:
+    have, need = _VERSIONS[key], required_version()
+    if have is None or have[0] != need[0] or have < need:
         shown = "no version (it has no --version)" if have is None else ".".join(map(str, have))
         raise RuntimeError(
-            f"{bin} reports {shown}; the timing path needs TOGSim "
-            f"{'.'.join(map(str, PLACEMENT_VERSION))} or newer of the same major, which places each tensor at "
-            f"the address {tensor_addrs_file()} gives instead of laying every launch out from 0. Rebuild TOGSIM_DIR")
+            f"{bin} reports {shown}; the compiler writes TOGs and records for TOGSim "
+            f"{'.'.join(map(str, need))}, so the timing path needs that or newer of the same major. "
+            f"Rebuild TOGSIM_DIR")
 
 
 def _stamp():

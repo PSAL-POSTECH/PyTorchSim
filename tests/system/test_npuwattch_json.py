@@ -1,4 +1,4 @@
-"""npuwattch.json from a TPUv3 launch on BookSim2 (a 256^3 bf16 matmul and its copy node), kept as data:
+"""npuwattch.json from a TPUv3 launch on BookSim2 (a 256^3 bf16 matmul), kept as data:
 the counters are totalled by the TOG's rows into the v1.1 form, refreshes are counted in all-bank units,
 and the file is written only when TORCHSIM_NPUWATTCH asks and grows by a kernel per launch."""
 import json
@@ -17,7 +17,6 @@ from pytorchsim.simulator.timing import npuwattch
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "npuwattch_tpuv3")
 KERNEL = os.path.join(DATA, "kernel")
 MAIN = os.path.join(DATA, "togsim", "main.json")
-COPY = os.path.join(DATA, "togsim", "copy.json")
 
 
 def _machine():
@@ -29,7 +28,7 @@ def _machine():
 def _entry():
     machine = _machine()
     cfg = npuwattch.run_config(machine, MAIN)
-    return cfg, npuwattch.kernel_entry(KERNEL, KERNEL, machine, cfg, MAIN, [COPY], 0)
+    return cfg, npuwattch.kernel_entry(KERNEL, KERNEL, machine, cfg, MAIN, 0)
 
 
 def test_config_states_the_machine():
@@ -49,9 +48,9 @@ def test_kernel_entry_totals_the_launch():
     assert "notes" not in e
     core = e["cores"][0]
     assert sum(a["active_cycles"] for a in core["systolic"]) == 1024
-    assert core["inst_count"]["movin"] == 2
-    with open(MAIN) as f, open(COPY) as g:
-        assert e["total_cycles"] == json.load(f)["total_cycles"] + json.load(g)["total_cycles"]
+    assert core["inst_count"]["movin"] == 1
+    with open(MAIN) as f:
+        assert e["total_cycles"] == json.load(f)["total_cycles"]
 
 
 def test_matmul_classes_carry_the_data_volumes():
@@ -64,11 +63,11 @@ def test_matmul_classes_carry_the_data_volumes():
 
 def test_per_bank_refreshes_are_all_bank_units():
     _, e = _entry()
-    with open(MAIN.replace(".json", ".log")) as f, open(COPY.replace(".json", ".log")) as g:
-        texts = f.read(), g.read()
-    raw = [npuwattch._launch_counters(p)["channels"][0]["num_maintenance_reqs"] for p in (MAIN, COPY)]
-    assert all('"impl": "PerBank"' in t for t in texts)
-    assert e["dram"]["per_channel"][0]["refresh_cmds"] == sum(raw) / 16
+    with open(MAIN.replace(".json", ".log")) as f:
+        text = f.read()
+    raw = npuwattch._launch_counters(MAIN)["channels"][0]["num_maintenance_reqs"]
+    assert '"impl": "PerBank"' in text
+    assert e["dram"]["per_channel"][0]["refresh_cmds"] == raw / 16
 
 
 def test_booksim_flits_are_two_per_request():
@@ -83,8 +82,8 @@ def _record(env):
     with mock.patch.dict(os.environ, {"TORCHSIM_LOG_PATH": log, npuwattch.ENV: env}), \
             mock.patch("pytorchsim.backend.compiler_bridge.target", return_value=target), \
             mock.patch.object(npuwattch, "RUN", npuwattch.Run()):
-        npuwattch.record(KERNEL, KERNEL, MAIN, [COPY])
-        npuwattch.record(KERNEL, KERNEL, MAIN, [COPY])
+        npuwattch.record(KERNEL, KERNEL, MAIN)
+        npuwattch.record(KERNEL, KERNEL, MAIN)
     return [os.path.join(log, n) for n in os.listdir(log)]
 
 

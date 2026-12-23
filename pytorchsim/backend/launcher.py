@@ -1,76 +1,104 @@
-"""The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the ELF and
-kernel.json it is handed become a workdir, and the launch runs on Spike and, in timing mode, TOGSim."""
+"""The runner PTB's Triton driver launches a compiled kernel through (driver.set_launcher): the binary and
+kernel.json it is handed become a workdir, and the launch runs on the functional device and, in timing mode,
+TOGSim. Inductor's benchmarker for npu (benchmark) times a choice's launch on TOGSim alone."""
 
 import base64
 import hashlib
 import json
 import math
 import os
+import threading
 
 from filelock import FileLock
 
 from pytorchsim import config
-from pytorchsim.backend import compiler_input, config_pick, launch_hooks
 from pytorchsim.simulator import functional, timing, wallclock
 
 logger = config.setup_logger()
 
 LOCK_TIMEOUT = 600
 _AXES = ("x", "y", "z")
-
-
-class Launch:
-    """What launch_hooks observers see of a launch: the kernel, where its object is, and its meta."""
-
-    def __init__(self, kernel_name, workdir, meta):
-        self.kernel_name = kernel_name
-        self.workdir = workdir
-        self.meta = meta
+META_JSON = "meta.json"
+_MEASURED = threading.local()
+_named = []
 
 
 def install():
-    """Register run_launch as the runner of PTB's Triton driver."""
+    """Register run_launch as the runner of PTB's Triton driver, and benchmark as Inductor's benchmarker for npu."""
+    from torch._inductor.runtime.benchmarking import register_benchmarker
     from triton.backends.pytorchsim.driver import set_launcher
 
     set_launcher(run_launch)
+    register_benchmarker("npu", benchmark, override=True)
+
+
+def benchmark(benchmarker, fn, *, warmup, rep, **kwargs):
+    """fn's launches, each run once on TOGSim alone: their cycles, as Inductor's ms (only the order is read); inf
+    when nothing was timed. One call: a simulated launch takes the same cycles every time."""
+    _MEASURED.cycles = []
+    try:
+        fn()
+        cycles = _MEASURED.cycles
+    finally:
+        _MEASURED.cycles = None
+    return sum(cycles) * 1e-6 if cycles else float("inf")
+
+
+def name_launch(names):
+    """The generated wrapper's line before a Triton kernel's call: {parameter: buffer} of the launch that follows."""
+    _named[:] = [names]
 
 
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
-    """One launch over `grid`: Spike first, so the tensors hold real values even if TOGSim fails, then (timing
-    mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open simulator."""
+    """One launch over `grid`: the functional device first, so the tensors hold real values even if TOGSim fails,
+    then (timing mode) TOGSim; returns TOGSim's result, None otherwise or when the launch is queued on the open
+    simulator."""
     manifest = json.loads(kernel_object)
     workdir = _get_workdir(binary, kernel_object, manifest, artifacts)
+    args = _by_value(args)
     meta = _get_meta(manifest, grid, args)
-    launch = Launch(manifest["name"], workdir, meta)
-    if config_pick.measuring():
-        config_pick.report(_simulate_alone(workdir, meta, args))
+    if getattr(_MEASURED, "cycles", None) is not None:
+        _MEASURED.cycles.append(_measure(workdir, meta, args))
         return None
-    launch_hooks.notify_launch(launch, args)
+    named = _named.pop() if _named else {}
+    names = [named.get(p) for p in meta["call_params"]]
+    kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
-        with wallclock.span(wallclock.SPIKE, launch.kernel_name):
+        with wallclock.span(wallclock.FUNCTIONAL, kernel_name):
             written = functional.run(workdir, meta, args)
-        logger.info("[Spike] %s wrote %s", launch.kernel_name, written)
+        logger.info("[%s] %s wrote %s", functional.device().TAG, kernel_name, written)
     else:
-        logger.warning("[Spike] %s: functional mode is off, so the output tensors keep "
-                       "whatever they held", launch.kernel_name)
+        logger.warning("[%s] %s: functional mode is off, so the output tensors keep "
+                       "whatever they held", functional.device().TAG, kernel_name)
 
     if not config.pytorchsim_timing_mode:
-        logger.warning("[timing] %s: timing mode is off, so no cycles are reported", launch.kernel_name)
+        logger.warning("[timing] %s: timing mode is off, so no cycles are reported", kernel_name)
         return None
-    result = timing.run(workdir, meta, args, launch_hooks.take_call_names(len(args)))
+    _store_meta(workdir, meta, args, names)
+    result = timing.run(workdir, meta, args, names)
     if result is None:
         logger.info("[TOGSim] %s queued on the open TOGSimulator; the stream's cycles are reported "
-                    "when the simulator closes", launch.kernel_name)
+                    "when the simulator closes", kernel_name)
     else:
-        logger.info("[TOGSim] %s simulated: %d cycles", launch.kernel_name, result["total_cycles"])
+        logger.info("[TOGSim] %s simulated: %d cycles", kernel_name, result["total_cycles"])
     return result
+
+
+def _measure(workdir, meta, args):
+    """The cycles of a launch being benchmarked: timing.run as a benchmark (TOGSim alone, never queued on an open
+    session, no log or npuwattch entry), no functional run (its operands are random); inf when it does not simulate."""
+    try:
+        return timing.run(workdir, meta, args, benchmark=True)["total_cycles"]
+    except (RuntimeError, FileNotFoundError) as e:
+        logger.warning("[select] %s not timed: %s", meta["kernel_name"], e)
+        return float("inf")
 
 
 def _store_meta(workdir, meta, args, names):
     """workdir/meta.json, once: the launch's meta with each tensor's sizes and buffer, which npuwattch reads."""
     import torch
 
-    path = os.path.join(workdir, compiler_input.META_JSON)
+    path = os.path.join(workdir, META_JSON)
     if os.path.exists(path):
         return
     tensors = [(i, a) for i, a in enumerate(args) if torch.is_tensor(a)]
@@ -81,23 +109,6 @@ def _store_meta(workdir, meta, args, names):
     os.replace(path + ".tmp", path)
 
 
-def _simulate_alone(workdir, meta, args):
-    """TOGSim cycles of this launch run alone (a configuration being timed): inf when it does not simulate."""
-    from pytorchsim import contract
-    from pytorchsim.backend import template_timing
-
-    try:
-        timing.write_cycle_tables(workdir, meta)
-        mine = contract.link_shared(workdir, timing.SHARED)
-        timing.write_shape(workdir, meta, args)
-        timing.write_tensors(workdir)
-        return timing.simulate_standalone(workdir, mine, template_timing._records(workdir, meta),
-                                          autotune_mode=True)["total_cycles"]
-    except (RuntimeError, FileNotFoundError) as exc:
-        logger.info("[select] %s: %s", meta["kernel_name"], exc)
-        return float("inf")
-
-
 def _get_workdir(binary, kernel_object, manifest, artifacts):
     """The directory of this binary's kernel object, one per (ELF, kernel.json) under the dump path, written
     once, with the other files its object names beside it."""
@@ -105,7 +116,7 @@ def _get_workdir(binary, kernel_object, manifest, artifacts):
     workdir = os.path.join(config.get_dump_path(), f"triton_{key}")
     os.makedirs(workdir, exist_ok=True)
     arts = manifest["artifacts"]
-    files = {arts["elf"]: bytes(binary), "kernel.json": kernel_object.encode()}
+    files = {arts[functional.device().EXECUTABLE]: bytes(binary), "kernel.json": kernel_object.encode()}
     for item in json.loads(artifacts).values() if artifacts else ():
         files[item["name"]] = base64.b64decode(item["data"])
     with FileLock(os.path.join(workdir, ".launch.lock"), timeout=LOCK_TIMEOUT):
@@ -118,6 +129,13 @@ def _get_workdir(binary, kernel_object, manifest, artifacts):
                 os.chmod(path + ".tmp", 0o755)
                 os.replace(path + ".tmp", path)
     return workdir
+
+
+def _by_value(args):
+    """`args` with each CPU scalar tensor as its Python number: Inductor passes one by value, and the kernel
+    object lists it among the scalars."""
+    import torch
+    return tuple(a.item() if torch.is_tensor(a) and a.device.type == "cpu" and a.dim() == 0 else a for a in args)
 
 
 def _get_meta(manifest, grid, args):
@@ -135,11 +153,8 @@ def _get_meta(manifest, grid, args):
         "args": [{"name": a["name"], "role": a["role"], "dtype": a["dtype"],
                   "numel": math.prod(a["shape"]), "sizes": None} for a in manifest["args"]],
         "call_params": call_params,
-        "numels": {},
-        "template_grid": None,
         "launch_grid": tuple(int(g) for g in grid),
         "launch_extents": [int(grid[_AXES.index(a)]) for a in axes],
-        "user_kernel": launch_hooks.user_kernel_of(manifest["name"]),
         "scalars": [dict(x) for x in manifest.get("scalars", ())],
         "constexprs": dict(manifest.get("constexprs", {})),
     }

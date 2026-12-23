@@ -1,18 +1,24 @@
-"""The functional path: a launch's tensors -> runtime/*.raw -> Spike (spike.py) -> its tensors.
-run writes the inputs, runs Spike and reads the outputs back; a launch whose shapes differ from the
-compiled ones is refused; replay returns a saved run's outputs, opt-in (TORCHSIM_TRITON_REPLAY=1)."""
+"""The functional path: a launch's tensors -> runtime/*.raw -> the functional device pytorchsim_functional_device
+names (QEMU, the host or Spike: qemu.py, host.py, spike.py) -> its tensors. run writes the inputs, runs the device
+and reads the outputs back; replay returns a saved run's outputs, opt-in (TORCHSIM_TRITON_REPLAY=1)."""
 
 import os
 
 from pytorchsim import config, contract
 from pytorchsim.backend import compiler_bridge
-from pytorchsim.contract import storage_span
-from pytorchsim.simulator.functional import spike
-from pytorchsim.simulator.placement import ShapeMismatch, tensor_args, write_tensor_addrs  # noqa: F401
+from pytorchsim.simulator.functional import host, qemu, spike
+from pytorchsim.simulator.placement import ShapeMismatch, tensor_args, write_tensor_addrs
 
 logger = config.setup_logger()
 
 REPLAY_DIR = ".triton_replay"
+
+DEVICES = {"qemu": qemu, "host": host, "spike": spike}
+
+
+def device():
+    """The launcher module of the functional device the run asks for. No fallback between devices."""
+    return DEVICES[config.pytorchsim_functional_device]
 
 
 def run(workdir, meta, args):
@@ -24,7 +30,7 @@ def run(workdir, meta, args):
     if os.environ.get("TORCHSIM_TRITON_REPLAY", "0") == "1":
         key = _replay_key(workdir, meta, runtime)
         if key and _replay(workdir, meta, runtime, key):
-            logger.info("[Spike] %s replayed %s (same ELF, same inputs)",
+            logger.info("[%s] %s replayed %s (same binary, same inputs)", device().TAG,
                         meta["kernel_name"], key)
             return read_outputs(workdir, meta, args)
 
@@ -35,22 +41,43 @@ def run(workdir, meta, args):
     raw_paths = {a["name"]: os.path.join(runtime, f"{a['name']}.raw")
                  for a in manifest["args"]}
     values = dict(zip(meta.get("call_params", ()), args))
+    launcher = device()
     try:
-        spike.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
-                     grid=meta.get("launch_grid"))
-    except spike.launcher().SpikeError as e:
-        raise RuntimeError(f"[Spike] {meta['kernel_name']} failed:\n{e}") from None
+        launcher.launch(workdir, manifest, runtime, raw_paths, logger.debug, scalar_values=values,
+                        grid=meta.get("launch_grid"))
+    except launcher.error() as e:
+        raise RuntimeError(f"[{launcher.TAG}] {meta['kernel_name']} failed:\n{e}") from None
+    prepare_togsim(manifest, runtime, values)
 
     if key:
         _save_replay(workdir, meta, runtime, key)
     return read_outputs(workdir, meta, args)
 
 
+def prepare_togsim(manifest, runtime, scalar_values):
+    """Turn the raw runtime-attribute records the run left (runtime/runtime_attribute/<worker>.rec) into the files
+    TOGSim reads, a gather's index into its positions (the compiler's runtime.togsim_input), and remove the
+    records, which TOGSim refuses beside them; nothing for a kernel that declares no runtime attributes."""
+    if not manifest.get("runtime_attributes"):
+        return
+    ko = compiler_bridge.compiler_contract("kernel_object")
+    togsim_input = compiler_bridge.compiler_module("runtime.togsim_input")
+    out = os.path.join(runtime, ko.RUNTIME_ATTRIBUTE_DIR)
+    workers = sorted(int(n[:-len(".rec")]) for n in os.listdir(out) if n.endswith(".rec"))
+    try:
+        records = togsim_input.collect_records(manifest, runtime, workers)
+        records = togsim_input.expand_gather_positions(records, manifest, scalar_values)
+    except ko.ObjectError as e:
+        raise RuntimeError(f"[prepare-togsim] {manifest['name']}: {e}") from None
+    togsim_input.write_togsim_files(records, out)
+    for w in workers:
+        os.remove(os.path.join(runtime, ko.record_file(w)))
+
+
 def write_inputs(workdir, meta, args):
     """Write every arg as runtime/<name>.raw, and placement's tensor addresses beside them. Returns
     the runtime directory. Inputs are scattered to the addresses the kernel computes; outputs are zeros."""
     import numpy as np
-    import torch
 
     pairs = tensor_args(meta, args)
     _check(meta, pairs)
@@ -75,7 +102,7 @@ def flat_input(m, t):
 
 
 def read_outputs(workdir, meta, args):
-    """Copy the .raw files Spike wrote back into the launch's output tensors, gathered through
+    """Copy the .raw files the functional device wrote back into the launch's output tensors, gathered through
     their strides as they were scattered."""
     import numpy as np
     import torch
@@ -90,7 +117,7 @@ def read_outputs(workdir, meta, args):
         if flat.size != m["numel"]:
             raise RuntimeError(
                 f"{path} holds {flat.size} element(s), expected {m['numel']} "
-                f"-- Spike did not write the whole tensor")
+                f"-- the functional device did not write the whole tensor")
         stored = torch.from_numpy(flat)
         if stored.dtype != t.dtype:
             stored = stored.view(t.dtype)
@@ -120,7 +147,9 @@ def _check(meta, pairs):
 def _storage_numel(t):
     """How many elements of storage `t` spans, to its last addressable one (not t.numel()):
     the length of its .raw file, as the compile side defines it."""
-    return storage_span(t.shape, t.stride())
+    from torch._prims_common import compute_required_storage_length
+
+    return compute_required_storage_length(t.shape, t.stride(), 0)
 
 
 def _np_name(name):
@@ -185,14 +214,14 @@ def _save_replay(workdir, meta, runtime, key):
 
 
 def _replay_key(workdir, meta, runtime):
-    """What this launch's outputs are a function of: the ELF's bytes and every input's bytes."""
+    """What this launch's outputs are a function of: the binary's bytes and every input's bytes."""
     import hashlib
 
     h = hashlib.sha256()
-    elf = [f for f in sorted(os.listdir(workdir)) if f.endswith(".elf")]
-    if not elf:
+    binary = contract.artifact(workdir, device().EXECUTABLE)
+    if binary is None:
         return None
-    with open(os.path.join(workdir, elf[0]), "rb") as f:
+    with open(binary, "rb") as f:
         h.update(f.read())
     for m in meta["args"]:
         h.update(("%s|%s|%s|%s;" % (m["name"], m["role"], m["dtype"],

@@ -1,43 +1,13 @@
-"""Write the kernels PyTorchSim builds for the compiler's validation workloads:
-    python scripts/ci/bundle.py OUT [SUITE...] [--jobs N]     (every suite when none is named)
-
-The workloads are the rows of the compiler's TPU measurements (validation/<suite>/tpu_v6e_*.csv), so
-the bundle covers what the compiler compares against and nothing else. Each one is compiled and run
-once, and every kernel it launches is copied as the compiler takes it. Run the gemm and layer suites
-in timing mode (TORCHSIM_TIMING_MODE=1, which a process keeps from its start), so a template's config
-is the one Inductor picks by TOGSim cycles, or the one the selection record holds:
-
-  OUT/bundle.json                     the PyTorchSim commit, torch, the compiler pin, the machine
-  OUT/<workload>/manifest.json        suite, shape, dtype, the launches in order, and the externs:
-                                      each call Inductor left to aten (not simulated), with `at`, the
-                                      launches before it
-  OUT/<workload>/<NN>_<kernel>/       <kernel>_spec.py, <kernel>_triton.py, and <kernel>_inputs.pt
-                                      when its manifest reads runtime attributes from args: their
-                                      launch values, which its make_inputs takes instead of drawing
-
-The layer suite holds only the rows under the compiler's CI cap (validation/layer/simulate_shapes.py
-under_cap). --jobs N builds the workloads in N processes, each taking the next one, largest first by
-the compiler's rank for the suite (token_pairs for the layer, its pool's cost, M*K*N, for the
-GEMMs); a process keeps its timing mode.
-
-Only what the compiler builds from: how a config was chosen (timed now, or recorded by an earlier run)
-is not in the bundle, so the same kernels are the same bundle.
-
-A template kernel neither timed nor recorded (tile_source "heuristic") fails the bundle: it is not the
-kernel a timed run picks. One recorded without its fused epilogue ("recorded_unfused") is kept and
-named in a warning. The picks the GEMMs were timed to are appended to selection.jsonl in the dump
-path, for scripts/selection_merge.py.
-
---reuse PREV copies PREV/out/<workload> when PREV/keys/<workload>.json holds the key this run writes to
-KEYS (--keys, default OUT/../keys, not in OUT): a hash of env PTS_INPUTS and BASE_IMAGE, torch, the
-selection identity, the run settings and the row. Without PTS_INPUTS nothing is keyed or reused.
-"""
+"""Write the kernels PyTorchSim builds for the compiler's validation workloads (its tpu_v6e_*.csv rows):
+    python scripts/ci/bundle.py OUT [SUITE...] [--jobs N] [--reuse PREV] [--keys KEYS] [--where COL=VALUE...]
+OUT/bundle.json, and per workload OUT/<workload>/manifest.json and <NN>_<kernel>/ (spec, module, inputs)."""
 
 import argparse
 import csv
 import hashlib
 import importlib.util
 import json
+import math
 import multiprocessing
 import os
 import shutil
@@ -49,8 +19,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import torch  # noqa: E402  (first: its device autoload installs pytorchsim)
 
 from pytorchsim import config, contract  # noqa: E402
-from pytorchsim.backend import compiler_bridge, compiler_input, launch_hooks, template_record  # noqa: E402
-from pytorchsim.simulator import functional  # noqa: E402
+from pytorchsim.backend import compiler_bridge, launcher  # noqa: E402
+from pytorchsim.simulator import placement  # noqa: E402
+from pytorchsim.simulator.functional import flat_input  # noqa: E402
 
 #: The head dimension the compiler's attention measurements were taken at.
 HEAD_DIM = 128
@@ -355,57 +326,158 @@ def workloads(suites=None):
                 yield name, suite, dims, fn, make, csv_name
 
 
+
 LAUNCHED = []
-launch_hooks.observe_every_launch(LAUNCHED.append)
-EXTERNS = []
-launch_hooks.observe_every_extern(lambda call: EXTERNS.append({"call": call, "at": len(LAUNCHED)}))
+RUNNING = []
 
 
-def attribute_inputs(launcher, args):
-    """The launch values, as the kernel sees them, of the args `launcher`'s manifest says its runtime
-    attributes are read from; a kernel with no manifest stops the bundle by name."""
-    manifest = contract.kernel_object(launcher.workdir)
-    if manifest is None:
-        raise RuntimeError(f"[bundle] {launcher.kernel_name}: {launcher.workdir} holds no "
-                           f"{contract.KERNEL_MANIFEST}, so the args its runtime attributes are read from "
-                           f"are unknown")
-    names = contract.attribute_sources(manifest)
-    return {m["name"]: functional.flat_input(m, t) for m, t in functional.tensor_args(launcher.meta, args)
-            if m["name"] in names}
+def remember_autotuners():
+    """Keep the Triton kernel Inductor is running (its triton_meta and its @triton.jit function, which the
+    launch does not carry) in RUNNING while its run() launches it."""
+    from torch._inductor.runtime import triton_heuristics
+    run = triton_heuristics.CachingAutotuner.run
+
+    def record(self, *args, **kwargs):
+        RUNNING.append(self)
+        try:
+            return run(self, *args, **kwargs)
+        finally:
+            RUNNING.pop()
+    triton_heuristics.CachingAutotuner.run = record
 
 
-def launch_scalars(launcher, args):
-    """{name: launch value} of `launcher`'s scalars its meta gives no value for (a user kernel's row count),
-    which a kernel file run on its own needs."""
-    unset = {x["name"] for x in launcher.meta.get("scalars", ()) if x["default"] is None}
-    return {n: a.item() if isinstance(a, torch.Tensor) else a
-            for n, a in zip(launcher.meta["call_params"], args) if n in unset}
+def launch_values(manifest, meta, args):
+    """({runtime attribute source: its launch tensor}, {scalar the manifest gives no value: its launch value})
+    of a launch, which a kernel file run on its own needs."""
+    sources = {s for a in manifest.get("runtime_attributes", {}).get("attributes", ()) for s in a["sources"]}
+    tensors = {m["name"]: flat_input(m, t) for m, t in placement.tensor_args(meta, args) if m["name"] in sources}
+    unset = {x["name"] for x in manifest.get("scalars", ()) if x["default"] is None}
+    return tensors, {n: a for n, a in zip(meta["call_params"], args) if n in unset}
 
 
-RECORDED = []
-launch_hooks.observe_every_launch_inputs(
-    lambda launcher, args: RECORDED.append((attribute_inputs(launcher, args), launch_scalars(launcher, args))))
+def record_launches():
+    """Put a recorder between PTB's driver and the launcher: each launch that is not an Inductor benchmark is
+    appended to LAUNCHED with its manifest, workdir and launch values, then runs as it would."""
+    run = launcher.run_launch
+
+    def record(binary, kernel_object, grid, args, artifacts=None):
+        if getattr(launcher._MEASURED, "cycles", None) is None:
+            manifest = json.loads(kernel_object)
+            args_by_value = launcher._by_value(args)
+            meta = launcher._get_meta(manifest, grid, args_by_value)
+            LAUNCHED.append({"manifest": manifest, "grid": tuple(grid),
+                             "workdir": launcher._get_workdir(binary, kernel_object, manifest, artifacts),
+                             "values": launch_values(manifest, meta, args_by_value),
+                             "tuner": RUNNING[-1]})
+        return run(binary, kernel_object, grid, args, artifacts=artifacts)
+    launcher.run_launch = record
+    from triton.backends.pytorchsim.driver import set_launcher
+    set_launcher(record)
 
 
-def kernel_files(launcher):
-    name = launcher.kernel_name
-    return [f"{name}_spec.py", f"{name}_triton.py"]
+remember_autotuners()
+record_launches()
+
+SPEC_TEMPLATE = '''\
+"""Generated by scripts/ci/bundle.py -- do not edit.
+
+Inductor kernel {name!r}: the compiler takes its @triton.jit function, with the block
+sizes pinned as constexprs, so the launch shape is static.
+"""
+import importlib.util
+import os
+
+from {spec_module} import KernelSpec, Arg
+
+#: The kernel's module, beside this file: a real file, as triton's @jit reads the function back with
+#: inspect.getsourcefile.
+TRITON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           {triton_module!r})
 
 
-def copy_kernel(launcher, recorded, dest):
-    """`launcher`'s kernel files into `dest`, written from the source and meta its definition left
-    (kernel_metadata.KERNEL_SOURCES) with the constexprs it was built with pinned; `recorded` (its attribute
-    args' and unset scalars' launch values) is what its make_inputs takes from the launch."""
-    from pytorchsim.frontend.inductor.codegen import kernel_metadata
-    tensors, scalars = recorded
-    got = kernel_metadata.KERNEL_SOURCES.get(launcher.kernel_name)
-    if got is None:
-        raise RuntimeError(f"{launcher.kernel_name}: launched, but no definition of it left its source")
-    src, meta = got
-    pinned = {**(meta.get("fixed_config") or {}), **launcher.meta.get("constexprs", {})}
-    meta = {**meta, "fixed_config": {k: v for k, v in pinned.items() if k in meta["signature"]}}
-    spec, _ = kernel_files(launcher)
-    compiler_input.write(src, meta, os.path.join(dest, spec), recorded=tensors, scalars=scalars)
+def kernel():
+    """The kernel, loaded as torch/_inductor/runtime/compile_tasks.py loads it."""
+    from torch._inductor.runtime.triton_helpers import skip_gpu_driver_setup
+    spec = importlib.util.spec_from_file_location(
+        {name!r} + "_triton", TRITON_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    with skip_gpu_driver_setup():
+        spec.loader.exec_module(mod)
+    return getattr(mod, {name!r}).fn
+
+
+def make_inputs(torch, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    out = {{}}
+{make_inputs_body}
+    return out
+
+
+def reference(inputs):
+    """None per kernel: the test that ran torch.compile checks the graph, so the pipeline stops at
+    stage 6 (spike), before the compiler's stage 7."""
+    return {{}}
+
+
+SPEC = KernelSpec(
+    name={name!r},
+    kernel=kernel,
+    signature={signature!r},
+    constexprs={constexprs!r},
+    args=[
+{args_body}
+    ],
+    grid={grid!r},
+    parallel_axes={parallel_axes!r},
+    grid_rule={grid_rule!r},
+    on_chip={on_chip!r},
+    reference=reference,
+    make_inputs=make_inputs,
+    extra={{"scalar_args": {scalar_decls!r},
+           "scalar_values": {scalar_values!r}}},
+)
+'''
+
+def recorded_file(kernel_name):
+    """The file beside a kernel file holding the launch values of the args it does not draw."""
+    return f"{kernel_name}_inputs.pt"
+
+
+def copy_kernel(launch, dest):
+    """The launch's kernel files into `dest`: its module, and a spec file written from the kernel object the
+    compiler left (args, scalars, constexprs, grid, axes) and the spec Inductor passed it (grid rule, on-chip
+    args), the launch values of its runtime attribute sources and unset scalars beside them."""
+    manifest = launch["manifest"]
+    name = manifest["name"]
+    tuner = launch["tuner"]
+    spec = json.loads(tuner.triton_meta["backend_options"]["pytorchsim_spec"])
+    tensors, scalars = launch["values"]
+    triton_module = f"{name}_triton.py"
+    shutil.copyfile(tuner.fn.file_name, os.path.join(dest, triton_module))
+    constexprs = dict(manifest.get("constexprs", {}))
+    signature = {k: "constexpr" if k in constexprs else v for k, v in tuner.triton_meta["signature"].items()}
+    args = manifest["args"]
+    load = [f"    recorded = torch.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+            f"{recorded_file(name)!r}), weights_only=True)"] if tensors else []
+    make_inputs_body = "\n".join(load + [
+        f"    out[{a['name']!r}] = recorded[{a['name']!r}]" if a["name"] in tensors else
+        f"    out[{a['name']!r}] = torch.randn({math.prod(a['shape'])}, generator=g).to(torch.{a['dtype']})"
+        for a in args if a["role"] in ("in", "inout")]) or "    pass"
+    declared = manifest.get("scalars", [])
+    text = SPEC_TEMPLATE.format(
+        name=name, spec_module=f"{compiler_bridge.COMPILER_PKG}.contract.kernel_spec", triton_module=triton_module,
+        signature=signature, constexprs=constexprs, make_inputs_body=make_inputs_body,
+        args_body="\n".join(f"        Arg({a['name']!r}, {a['role']!r}, {a['dtype']!r}, {tuple(a['shape'])!r}),"
+                            for a in args),
+        grid=tuple(manifest["grid"]), parallel_axes=tuple(manifest["abi"]["parallel_axes"]),
+        grid_rule=bool(spec.get("grid_rule", True)), on_chip=tuple(spec.get("on_chip", ())),
+        scalar_decls=[(s["name"], s["ctype"]) for s in declared],
+        scalar_values={s["name"]: s["default"] if s["default"] is not None else scalars[s["name"]]
+                       for s in declared if s["default"] is not None or s["name"] in scalars})
+    if tensors:
+        torch.save(tensors, os.path.join(dest, recorded_file(name)))
+    with open(os.path.join(dest, f"{name}_spec.py"), "w") as f:
+        f.write(text)
 
 
 def same_values(a, b):
@@ -417,33 +489,44 @@ def same_values(a, b):
 def capture(name, fn, make, out):
     """Run `fn` once on make's inputs and copy each kernel it launches into out/<name>, a directory per set of
     values its kernel file takes from the launch (launched again on others, another); its launches in order, each
-    naming its directory, their tile sources and the extern calls."""
+    naming its directory."""
     LAUNCHED.clear()
-    EXTERNS.clear()
-    RECORDED.clear()
     torch._dynamo.reset()
     xs = [x.to("npu:0") for x in make(torch.Generator().manual_seed(0))]
     torch.compile(fn, dynamic=False)(*xs)
     kept, launches, made = {}, [], 0
-    for launcher, recorded in zip(LAUNCHED, RECORDED, strict=True):
-        variants = kept.setdefault(launcher.workdir, [])
-        d = next((d for values, d in variants if same_values(values, recorded)), None)
+    for launch in LAUNCHED:
+        kernel = launch["manifest"]["name"]
+        variants = kept.setdefault(launch["workdir"], [])
+        d = next((d for values, d in variants if same_values(values, launch["values"])), None)
         if d is None:
-            d = f"{made:02d}_{launcher.kernel_name}"
+            d = f"{made:02d}_{kernel}"
             made += 1
             os.makedirs(os.path.join(out, name, d))
-            copy_kernel(launcher, recorded, os.path.join(out, name, d))
-            variants.append((recorded, d))
-        launches.append({"kernel": launcher.kernel_name, "dir": d})
+            copy_kernel(launch, os.path.join(out, name, d))
+            variants.append((launch["values"], d))
+        launches.append({"kernel": kernel, "dir": d})
     for workdir in kept:
         contract.remove_launch_dir(workdir)
-    return launches, [launcher.meta.get("tile_source") for launcher in LAUNCHED], list(EXTERNS)
+    return launches
 
 
 def pts_commit():
     return os.environ.get("PTS_COMMIT") or subprocess.run(
         ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
         cwd=config.CONFIG_TORCHSIM_DIR).stdout.strip()
+
+
+PIN_FILE = os.path.join(config.CONFIG_TORCHSIM_DIR, "third_party", "pytorchsim-triton-backend.json")
+
+
+def identity():
+    """What the kernels were built with: the compiler this tree pins, the machine and TOGSim's API version."""
+    with open(PIN_FILE) as f:
+        pin = json.load(f)["pytorchsim_triton_backend"]["ref"]
+    ko = compiler_bridge.compiler_contract("kernel_object")
+    return {"compiler": pin, "machine": compiler_bridge.target().as_dict(),
+            "tog_abi": {"api": [".".join(map(str, ko.TOGSIM_VERSION)), ko.TOGSIM_VERSION_NUMBER]}}
 
 
 KEYED_ENV = ("TORCHSIM_", "TORCHINDUCTOR_", "TRITON_")
@@ -463,8 +546,7 @@ def key_inputs(suite, name, dims, csv_name):
     if not pts:
         return None
     return {"pts": pts, "base_image": os.environ.get("BASE_IMAGE", ""), "torch": torch.__version__,
-            "env": keyed_env(),
-            "identity": template_record.identity(), "target": config.CONFIG_TORCHSIM_TARGET,
+            "env": keyed_env(), "identity": identity(), "target": config.CONFIG_TORCHSIM_TARGET,
             "run": {s: getattr(config, s) for s in config.RUN_SETTINGS},
             "workload": {"suite": suite, "csv": csv_name, "name": name, "dims": dims, "dtype": DTYPE}}
 
@@ -473,31 +555,27 @@ def workload_key(inputs):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def write_key(keys, name, inputs, sources, externs):
+def write_key(keys, name, inputs):
     os.makedirs(keys, exist_ok=True)
     with open(os.path.join(keys, f"{name}.json"), "w") as f:
-        json.dump({"key": workload_key(inputs), "inputs": inputs, "tile_sources": sources,
-                   "externs": externs}, f, indent=1, sort_keys=True)
+        json.dump({"key": workload_key(inputs), "inputs": inputs}, f, indent=1, sort_keys=True)
 
 
 def build(out, suite, name, keys=None):
-    """Build `suite`'s workload `name` into out/<name>, and its key into keys/<name>.json unless a launch
-    is unpicked: (name, kernels launched, unpicked, unfused, externs)."""
+    """Build `suite`'s workload `name` into out/<name>, and its key into keys/<name>.json: (name, kernels
+    launched)."""
     dims, fn, make, csv_name = next(w[2:] for w in workloads({suite}) if w[0] == name)
     shutil.rmtree(os.path.join(out, name), ignore_errors=True)
     if keys:
         _remove(os.path.join(keys, f"{name}.json"))
-    launches, sources, externs = capture(name, fn, make, out)
+    launches = capture(name, fn, make, out)
     with open(os.path.join(out, name, "manifest.json"), "w") as f:
         json.dump({"workload": name, "suite": suite, **dims, "dtype": DTYPE, "launches": launches,
-                   "externs": externs}, f, indent=1)
-    unpicked = [la["kernel"] for la, s in zip(launches, sources) if s == template_record.HEURISTIC]
-    unfused = [la["kernel"] for la, s in zip(launches, sources) if s == template_record.RECORDED_UNFUSED]
-    calls = [e["call"] for e in externs]
+                   "externs": []}, f, indent=1)
     inputs = key_inputs(suite, name, dims, csv_name)
-    if keys and inputs is not None and not unpicked:
-        write_key(keys, name, inputs, sources, calls)
-    return name, [la["kernel"] for la in launches], unpicked, unfused, calls
+    if keys and inputs is not None:
+        write_key(keys, name, inputs)
+    return name, [la["kernel"] for la in launches]
 
 
 def _remove(path):
@@ -508,8 +586,8 @@ def _remove(path):
 
 
 def reuse(prev, out, keys, suite, name, dims, csv_name):
-    """Copy prev/out/<name> into out/<name> when prev/keys/<name>.json holds today's key and no unpicked
-    launch: (name, kernels, [], unfused, externs), else None."""
+    """Copy prev/out/<name> into out/<name> when prev/keys/<name>.json holds today's key: (name, kernels),
+    else None."""
     inputs = key_inputs(suite, name, dims, csv_name)
     try:
         with open(os.path.join(prev, "keys", f"{name}.json")) as f:
@@ -518,15 +596,12 @@ def reuse(prev, out, keys, suite, name, dims, csv_name):
             manifest = json.load(f)
     except (OSError, ValueError):
         return None
-    if inputs is None or old.get("key") != workload_key(inputs) \
-            or template_record.HEURISTIC in old.get("tile_sources", [template_record.HEURISTIC]):
+    if inputs is None or old.get("key") != workload_key(inputs):
         return None
     shutil.rmtree(os.path.join(out, name), ignore_errors=True)
     shutil.copytree(os.path.join(prev, "out", name), os.path.join(out, name))
-    write_key(keys, name, inputs, old["tile_sources"], old["externs"])
-    kernels = [la["kernel"] for la in manifest["launches"]]
-    unfused = [k for k, s in zip(kernels, old["tile_sources"]) if s == template_record.RECORDED_UNFUSED]
-    return name, kernels, [], unfused, old["externs"]
+    write_key(keys, name, inputs)
+    return name, [la["kernel"] for la in manifest["launches"]]
 
 
 def largest_first(suites, conditions=None):
@@ -556,7 +631,6 @@ def main(out, suites=None, jobs=1, keys=None, prev=None, conditions=None):
     directory there, in `jobs` processes; each one whose key `prev` holds is copied from it instead of built."""
     os.makedirs(out, exist_ok=True)
     keys = keys or os.path.join(os.path.dirname(out), "keys")
-    unpicked, unfused = [], []
     names, reused = largest_first(suites, conditions), []
     if prev:
         rows = {(w[1], w[0]): (w[2], w[5]) for w in workloads(suites)}
@@ -567,24 +641,17 @@ def main(out, suites=None, jobs=1, keys=None, prev=None, conditions=None):
         built = pool.imap_unordered(_build, [(out, *n, keys) for n in names])
     else:
         pool, built = None, (build(out, *n, keys) for n in names)
-    for name, kernels, up, uf, externs in reused:
-        unfused += [(name, k) for k in uf]
-        print(f"[bundle] {name}: reused {kernels}" + (f" extern {externs}" if externs else ""), flush=True)
-    for name, kernels, up, uf, externs in built:
-        unpicked += [(name, k) for k in up]
-        unfused += [(name, k) for k in uf]
-        print(f"[bundle] {name}: {kernels}" + (f" extern {externs}" if externs else ""), flush=True)
+    for name, kernels in reused:
+        print(f"[bundle] {name}: reused {kernels}", flush=True)
+    for name, kernels in built:
+        print(f"[bundle] {name}: {kernels}", flush=True)
     print(f"[bundle] {len(reused)} reused, {len(names)} built", flush=True)
     if pool is not None:
         pool.close()
         pool.join()
     with open(os.path.join(out, "bundle.json"), "w") as f:
-        json.dump({"pytorchsim": pts_commit(), "torch": torch.__version__, **template_record.identity()}, f,
-                  indent=1, sort_keys=True)
-    for name, kernel in unfused:
-        print(f"[bundle] warning: {name} {kernel} is the recorded pick without its fused epilogue")
-    if unpicked:
-        sys.exit(f"[bundle] neither timed nor recorded: {unpicked}")
+        json.dump({"pytorchsim": pts_commit(), "torch": torch.__version__, **identity()}, f, indent=1,
+                  sort_keys=True)
 
 
 def _build(args):

@@ -13,7 +13,7 @@ sys.path.insert(0, os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim
 from pytorchsim import config
 from pytorchsim.backend import launcher
 from pytorchsim.simulator import timing
-from pytorchsim.simulator.timing.togsim import PLACEMENT_VERSION, TOGSimProcess
+from pytorchsim.simulator.timing.togsim import TOGSimProcess, required_version
 
 RESULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "togsim_tpuv6e.json")
 SAID = "[info] [TOGSim] the stub ran"
@@ -35,7 +35,7 @@ def _checkout(root, writes=True):
     simulator = config.togsim_simulator(root)
     with open(simulator, "w") as f:
         f.write(STUB.format(said=SAID, write=f'cp {RESULT} "$2"' if writes else "true",
-                            version=".".join(map(str, PLACEMENT_VERSION))))
+                            version=".".join(map(str, required_version()))))
     os.chmod(simulator, os.stat(simulator).st_mode | stat.S_IXUSR)
     machine = os.path.join(root, "machine.yml")
     with open(machine, "w") as f:
@@ -59,7 +59,8 @@ def test_standalone_reads_the_result_file():
         got = TOGSimProcess.read_result(path)
         units = got["units"]["Core [0]"]
         assert got["total_cycles"] == got["core_cycles"]["0"] > 0
-        assert {f"{config.CONFIG_MACHINE.togsim_unit}.rows", "Vpu"} <= set(units)
+        array = config.CONFIG_MACHINE.togsim_unit
+        assert "Vpu" in units and (array is None or f"{array}.rows" in units), (array, sorted(units))
         assert len(got["dram"]["channels"]) == 32 and got["dram"]["combined"]["reads"] > 0
 
 
@@ -103,9 +104,10 @@ def test_a_session_removes_the_attribute_copies_its_launches_held():
 
 def test_a_launch_queued_on_a_session_returns_no_result():
     kernel_object = json.dumps({"name": "k", "artifacts": {"elf": "k.elf"}})
-    with mock.patch.dict(os.environ, TORCHSIM_TIMING_MODE="1", TORCHSIM_FUNCTIONAL_MODE="0"), \
-         mock.patch.object(launcher, "_get_workdir", return_value="/nonexistent"), \
-         mock.patch.object(launcher, "_get_meta", return_value={"kernel_name": "k"}), \
+    with tempfile.TemporaryDirectory() as workdir, \
+         mock.patch.dict(os.environ, TORCHSIM_TIMING_MODE="1", TORCHSIM_FUNCTIONAL_MODE="0"), \
+         mock.patch.object(launcher, "_get_workdir", return_value=workdir), \
+         mock.patch.object(launcher, "_get_meta", return_value={"kernel_name": "k", "call_params": [], "args": []}), \
          mock.patch.object(launcher.timing, "run", return_value=None):
         assert launcher.run_launch(b"", kernel_object, (1, 1, 1), ()) is None
 

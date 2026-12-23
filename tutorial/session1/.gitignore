@@ -4,4 +4,3 @@
 !*.ipynb
 !togsim_configs/
 !togsim_configs/*.yml
-!tutorial_external_mapping.json

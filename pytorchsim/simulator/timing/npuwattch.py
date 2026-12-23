@@ -85,9 +85,9 @@ class Run:
 RUN = Run()
 
 
-def record(workdir, launch_dir, result_path, copy_result_paths=()):
-    """Add the standalone launch whose TOGSim result is `result_path` (its copy nodes' in
-    `copy_result_paths`) to this run's npuwattch.json; a failure is logged, never raised."""
+def record(workdir, launch_dir, result_path):
+    """Add the standalone launch whose TOGSim result is `result_path` to this run's npuwattch.json; a failure
+    is logged, never raised."""
     if not enabled():
         return
     try:
@@ -96,8 +96,7 @@ def record(workdir, launch_dir, result_path, copy_result_paths=()):
             if RUN.config is None:
                 RUN.config = run_config(machine, result_path)
                 RUN.producers = producers(result_path)
-            entry = kernel_entry(workdir, launch_dir, machine, RUN.config, result_path, copy_result_paths,
-                                 len(RUN.kernels))
+            entry = kernel_entry(workdir, launch_dir, machine, RUN.config, result_path, len(RUN.kernels))
             RUN.kernels.append(entry)
             _write()
     except Exception as e:
@@ -209,8 +208,8 @@ def run_config(machine, result_path):
     y = machine["yaml"]
     text = open(_log_of(result_path), errors="ignore").read()
     lanes = int(y["vpu_num_lanes"])
-    vcix = y.get("vcix") or {}
-    dim = int(vcix.get("tpu_mxu_registers", 1)) * lanes
+    cp = y.get("cp") or {}
+    dim = int(cp.get("tpu_mxu_registers", 1)) * lanes
     zvl = next((int(e[3:-1]) for e in y.get("isa", []) if str(e).startswith("zvl") and str(e).endswith("b")),
                None)
     echo = DRAM_ECHO.search(text)
@@ -426,17 +425,15 @@ def _check_units(dumps, runs, result, lanes, arrays, mxu_unit):
             for u in sorted(set(predicted) | set(logged)) if abs(predicted.get(u, 0) - logged.get(u, 0)) > tol]
 
 
-def kernel_entry(workdir, launch_dir, machine, cfg, result_path, copy_result_paths, index):
-    """One kernels[] entry: the launch's TOG and its copy nodes, totalled."""
+def kernel_entry(workdir, launch_dir, machine, cfg, result_path, index):
+    """One kernels[] entry: the launch's TOG, totalled."""
     meta = json.load(open(os.path.join(workdir, "meta.json")))
-    manifest = contract.kernel_object(workdir) or {}
     y = machine["yaml"]
     lanes, dim = cfg["vpu_num_lanes"], cfg["systolic_array"]["width"]
     arrays = cfg["systolic_array"]["per_core"]
     mxu_unit = f"{y['systolic_array_unit']}.rows" if y.get("systolic_array_unit") else None
     main = _launch_counters(result_path)
-    copies = [_launch_counters(p) for p in copy_result_paths]
-    launches = [main] + copies
+    launches = [main]
     notes = []
 
     comp_total = sum(i.get("COMP", 0) for i in main["inst"].values())

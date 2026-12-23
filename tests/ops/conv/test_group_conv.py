@@ -37,9 +37,9 @@ def test_group_convolution(
     c_in = c_per_group * groups
     c_out = out_per_group * groups
     k = kernel_size
-    x = torch.randn(batch_size, c_in, spatial, spatial)
-    wgt = torch.randn(c_out, c_in // groups, k, k)
-    b = torch.randn(c_out)
+    x = torch.randn(batch_size, c_in, spatial, spatial, dtype=torch.bfloat16)
+    wgt = torch.randn(c_out, c_in // groups, k, k, dtype=torch.bfloat16)
+    b = torch.randn(c_out, dtype=torch.bfloat16)
 
     x1 = x.to(device=device, memory_format=torch.channels_last)
     w1 = wgt.to(device=device, memory_format=torch.channels_last)
@@ -52,7 +52,7 @@ def test_group_convolution(
     res = opt_fn(x1, w1, b1)
     y = custom_group_conv(x2, w2, b2)
     label = f"Group Conv Forward (groups={groups}, stride={stride}, pad={padding})"
-    check_result(label, res, y, rtol=1e-3, atol=1e-3)
+    check_result(label, res, y, rtol=5e-2, atol=5e-2)
     print("Max diff > ", torch.max(torch.abs(res.cpu() - y)))
 
 

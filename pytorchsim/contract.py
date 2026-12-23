@@ -17,7 +17,7 @@ class KernelObjectMismatch(RuntimeError):
 KERNEL_MANIFEST = "kernel.json"
 
 
-KERNEL_FORMAT = 16
+KERNEL_FORMAT = 17
 
 
 def kernel_object(workdir):

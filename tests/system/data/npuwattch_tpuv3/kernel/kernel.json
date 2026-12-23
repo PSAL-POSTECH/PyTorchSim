@@ -1,5 +1,5 @@
 {
-  "format": 16,
+  "format": 17,
   "name": "pytorchsim_triton_compiler_fused_mm_au7umwrt",
   "scratchpad_bytes_per_lane": 5120,
   "grid": [

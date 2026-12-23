@@ -1,6 +1,6 @@
 """The resident mm, as v6e XLA runs a GEMM: one program loads whole the operand the graph prefetches, then
-streams the other two output tiles a trip, K whole, an epilogue fused per tile. Offered alone, for mm and
-addmm, to the one GEMM per graph holding the input autotune/graph_prefetch.py elects."""
+streams the other by output tiles, each read while the one before it is multiplied, K whole, an epilogue fused
+per tile. Offered alone, for mm and addmm, to the one GEMM per graph holding graph_prefetch.py's input."""
 
 import torch
 from torch._inductor.select_algorithm import TritonTemplate
@@ -10,33 +10,53 @@ from pytorchsim.frontend.inductor.autotune import graph_prefetch
 
 logger = config.setup_logger()
 
+_LOAD = {"A": "a{n} = tl.load(A + rm{n}[:, None] * stride_am + rk[None, :] * stride_ak,\n"
+              "    mask=(rm{n}[:, None] < M) & (rk[None, :] < K), other=0.0)",
+         "B": "b{n} = tl.load(B + rk[:, None] * stride_bk + rn{n}[None, :] * stride_bn,\n"
+              "    mask=(rk[:, None] < K) & (rn{n}[None, :] < N), other=0.0)"}
+_AXIS = {"A": ("rm", "M", "BLOCK_M"), "B": ("rn", "N", "BLOCK_N")}
+
+
+def _indented(text, width):
+    return "".join(" " * width + line + "\n" for line in text.splitlines())
+
+
+def _read(streamed, n, tile, width):
+    """Lines that load the streamed operand's output tile `tile` into its buffer `n`."""
+    r, _ext, blk = _AXIS[streamed]
+    return _indented(f"{r}{n} = ({tile}) * {blk} + tl.arange(0, {blk}).to(INDEX_DTYPE)\n"
+                     + _LOAD[streamed].format(n=n), width)
+
+
+def _multiply(streamed, n, tile, width):
+    """Lines that multiply the streamed operand's buffer `n`, output tile `tile`, by the held one and store it."""
+    r, _ext, blk = _AXIS[streamed]
+    m, k = ("rm", f"rn{n}") if streamed == "B" else (f"rm{n}", "rn")
+    ab = f"a, b{n}" if streamed == "B" else f"a{n}, b"
+    return _indented(f"{r}{n} = ({tile}) * {blk} + tl.arange(0, {blk}).to(INDEX_DTYPE)\n"
+                     f"acc = tl.dot({ab}, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)\n"
+                     f"out_m = {m}[:, None]\nout_n = {k}[None, :]\nmask = (out_m < M) & (out_n < N)\n"
+                     '{{store_output(("out_m", "out_n"), "acc", "mask", indent_width=%d, '
+                     'val_shape=("BLOCK_M", "BLOCK_N"))}}' % width, width)
+
+
 def _stream(held, streamed):
-    """The kernel body once `held` ("A" or "B") is loaded: a loop over the output tiles of the other, TILES of
-    them a trip, the second only where it starts inside the output."""
-    ext, blk = ("N", "BLOCK_N") if held == "A" else ("M", "BLOCK_M")
-    ld = {"A": "a = tl.load(A + rm[:, None] * stride_am + rk[None, :] * stride_ak,\n"
-               "{pad}    mask=(rm[:, None] < M) & (rk[None, :] < K), other=0.0)",
-          "B": "b = tl.load(B + rk[:, None] * stride_bk + rn[None, :] * stride_bn,\n"
-               "{pad}    mask=(rk[:, None] < K) & (rn[None, :] < N), other=0.0)"}
-    idx = {"A": "rm", "B": "rn"}
-    lines = [f"    {idx[held]} = tl.arange(0, {'BLOCK_M' if held == 'A' else 'BLOCK_N'}).to(INDEX_DTYPE)",
-             "    " + ld[held].format(pad="    "),
-             f"    for t in range(0, tl.cdiv({ext}, TILES * {blk})):"]
-    for h in (0, 1):
-        pad = " " * (8 if h == 0 else 12)
-        body = [f"{idx[streamed]} = (TILES * t + {h}) * {blk} + tl.arange(0, {blk}).to(INDEX_DTYPE)",
-                ld[streamed].format(pad=pad),
-                "acc = tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)",
-                "out_m = rm[:, None]", "out_n = rn[None, :]", "mask = (out_m < M) & (out_n < N)",
-                '{{store_output(("out_m", "out_n"), "acc", "mask", indent_width=%d, val_shape=("BLOCK_M", "BLOCK_N"))}}'
-                % len(pad)]
-        if h == 1:
-            lines.append("{% if TILES == 2 %}")
-            lines.append(f"        if (TILES * t + 1) * {blk} < {ext}:")
-        lines += [pad + line for line in body]
-        if h == 1:
-            lines.append("{% endif %}")
-    return "\n".join(lines) + "\n"
+    """The kernel body: `held` ("A" or "B") loaded, then the other's STREAM_TILES output tiles in two buffers, a
+    tile read before the one ahead of it is multiplied; one at a time where their count is not known (0)."""
+    r, _ext, blk = _AXIS[held]
+    _r, ext, tile = _AXIS[streamed]
+    ahead = (_read(streamed, 0, "0", 4)
+             + "{% if STREAM_TILES > 2 %}\n    for t in range(0, (STREAM_TILES - 1) // 2):\n"
+             + _read(streamed, 1, "2 * t + 1", 8) + _multiply(streamed, 0, "2 * t", 8)
+             + _read(streamed, 0, "2 * t + 2", 8) + _multiply(streamed, 1, "2 * t + 1", 8)
+             + "{% endif %}\n{% if STREAM_TILES % 2 == 0 %}\n"
+             + _read(streamed, 1, "STREAM_TILES - 1", 4) + _multiply(streamed, 0, "STREAM_TILES - 2", 4)
+             + _multiply(streamed, 1, "STREAM_TILES - 1", 4)
+             + "{% else %}\n" + _multiply(streamed, 0, "STREAM_TILES - 1", 4) + "{% endif %}\n")
+    serial = (f"    for t in range(0, tl.cdiv({ext}, {tile})):\n"
+              + _read(streamed, 0, "t", 8) + _multiply(streamed, 0, "t", 8))
+    return (f"    {r} = tl.arange(0, {blk}).to(INDEX_DTYPE)\n" + _indented(_LOAD[held].format(n=""), 4)
+            + "{% if STREAM_TILES > 0 %}\n" + ahead + "{% else %}\n" + serial + "{% endif %}\n")
 
 
 SOURCE = """{{def_kernel("A", "B")}}
@@ -133,6 +153,13 @@ def decline(kernel_inputs):
     return None, _copy_node().Plan(held, tile, why)
 
 
+def held_nodes(kernel_inputs):
+    """The index, among the nodes of this mm or addmm (its bias first), of the operand its configs hold; empty
+    where the resident mm does not take it."""
+    why, got = decline(kernel_inputs)
+    return () if why is not None else (len(kernel_inputs.nodes()) - 2 + got.resident,)
+
+
 GEMMS = {"mm": torch.ops.aten.mm.default, "addmm": torch.ops.aten.addmm.default}
 
 
@@ -151,6 +178,14 @@ def held_input(ktc):
     if ktc.template is not mm_resident_template:
         return None
     return ktc.inputs.nodes()[ktc.params.to_kwargs()["RESIDENT"] - 2].get_name()
+
+
+def _stream_tiles(kernel_inputs, resident, tile):
+    """How many output tiles of `tile` the streamed operand has, 0 where its extent is not static."""
+    import sympy
+    m, n, _k = kernel_inputs.mnk_symbolic()
+    extent = n if resident == 0 else m
+    return -(-int(extent) // tile) if isinstance(extent, (int, sympy.Integer)) else 0
 
 
 def _mnk(kernel_inputs):
@@ -178,9 +213,9 @@ def configs(kernel_inputs):
     if why is not None:
         return
     m, n, k = _mnk(kernel_inputs)
-    extent = n if got.resident == 0 else m
     in_bytes, out_bytes = kernel_inputs.nodes()[0].get_dtype().itemsize, kernel_inputs.out_dtype().itemsize
     topk = config.codegen_autotune_template_topk if template_record.autotunes() else 1
     for tile in _copy_node().tiles(got.resident, m, n, k, in_bytes, 4, out_bytes, *_machine())[:topk]:
-        yield dict(RESIDENT=got.resident, TILES=2 if extent > tile else 1, ACC_TYPE="tl.float32",
-                   ALLOW_TF32=False, num_stages=1, num_warps=4, **blocks(m, n, k, got._replace(tile=tile)))
+        yield dict(RESIDENT=got.resident, STREAM_TILES=_stream_tiles(kernel_inputs, got.resident, tile),
+                   ACC_TYPE="tl.float32", ALLOW_TF32=False, num_stages=1, num_warps=4,
+                   **blocks(m, n, k, got._replace(tile=tile)))

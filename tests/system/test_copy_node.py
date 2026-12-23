@@ -178,9 +178,10 @@ def _launched(fn, *xs, **kw):
 
 
 def _resident(metas):
-    """The launches the resident mm made: the kernels that hold an operand (graph_prefetch), of its form alone,
+    """The launches the resident mm made: the kernels whose definition states an operand held (graph_prefetch),
     whether its config was the first tile or timed among them."""
-    return [m for m in metas if m.get("graph_prefetch")]
+    from pytorchsim.frontend.inductor.codegen.kernel_metadata import KERNEL_SOURCES
+    return [m for m in metas if KERNEL_SOURCES[m["kernel_name"]][1].get("graph_prefetch")]
 
 
 def _close(got, want):
@@ -199,6 +200,33 @@ def test_compile_runs_the_resident_mm_with_its_epilogue_fused():
     out, metas = _launched(lambda x, y: torch.relu(torch.mm(x, y)), a, b)
     _close(out, torch.relu(a.float() @ b.float()))
     assert len(metas) == 1 and len(_resident(metas)) == 1, metas
+
+
+def test_the_streamed_operand_is_right_in_any_number_of_tiles():
+    """Breaks if a tile read ahead lands in the buffer still being multiplied, or the last tiles, an odd or an even
+    count of them and one part full, are lost: each operand held in turn, the other streamed by 128."""
+    from unittest import mock
+    node = mm_resident._copy_node()
+    with mock.patch.object(node, "tiles", lambda *a: [128]), mock.patch.object(node, "best_tile", lambda *a: 128):
+        for m, n in ((1024, 192), (1024, 384), (1024, 500), (1024, 640), (384, 1024), (500, 1024)):
+            a, b = _ab(m=m, n=n)
+            out, metas = _launched(torch.mm, a, b)
+            assert len(_resident(metas)) == 1, (m, n, metas)
+            _close(out, a.float() @ b.float())
+
+
+def test_a_template_choice_states_the_operand_it_holds():
+    """Breaks if a resident config is compiled for selection as a kernel that holds nothing: it then gets half the
+    scratchpad, and a GEMM whose held operand needs more has no choice left (8192x4096x4096)."""
+    from unittest import mock
+    from pytorchsim.frontend.inductor.autotune import template_kernel_spec
+    held, real = [], template_kernel_spec.triton_meta_for
+    with mock.patch.object(template_kernel_spec, "triton_meta_for",
+                           lambda k, g, h=(): held.append((len(k.nodes()), h)) or real(k, g, h)):
+        a, b = _ab(k=320)
+        _launched(torch.mm, a, b)
+        _launched(torch.addmm, torch.ones(384, 192, dtype=torch.bfloat16), a, b)
+    assert (2, (0,)) in held and (3, (1,)) in held, held
 
 
 def test_a_compiled_graph_runs_one_mm_resident():
@@ -310,44 +338,23 @@ def test_a_timed_mm_carries_its_copy_node():
     assert any(n and n[0]["arg"] == 1 and n[0]["bytes"] == 256 * 768 * 2 for n in nodes), json.dumps(nodes)
 
 
-def test_a_timed_resident_candidate_holds_its_operand():
-    """Breaks if a resident mm candidate is timed without the operand it holds: built as a kernel that holds
-    nothing it gets half the bank, and a held operand over that is refused (timing mode only). Only this
-    shape's candidates are read: the earlier tests' are timed into the same directory."""
-    if not config.pytorchsim_timing_mode:
-        print("SKIP test_a_timed_resident_candidate_holds_its_operand: TORCHSIM_TIMING_MODE is off")
-        return
-    a, b = _ab(m=256, k=512, n=768)
-    bias = torch.randn(256, 768, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
-    _launched(torch.addmm, bias, a, b)
-    select = os.path.join(config.get_dump_path(), "select")
-    metas = [json.load(open(p)) for p in (os.path.join(select, d, "meta.json") for d in os.listdir(select))
-             if os.path.isfile(p)]
-    resident = [m for m in metas if m["kernel_name"].startswith("triton_mm_resident")
-                and {x["name"]: x["sizes"] for x in m["args"]}.get("arg_B") == [512, 768]]
-    assert resident and all(m["graph_prefetch"] == ["arg_B"] for m in resident), \
-        [(m["kernel_name"], m["graph_prefetch"]) for m in resident]
+def test_a_fusion_of_it_tried_holds_its_operand():
+    """Breaks if the resident mm with an epilogue fused is compiled to be tried as a kernel that holds nothing: it
+    then gets half the scratchpad, and a tile that fits the whole of it is refused."""
+    from unittest import mock
+    from pytorchsim.frontend.inductor.codegen import scheduling
+    tried, real = [], scheduling.kernel_metadata.collect_meta
 
+    def collected(kernel, name):
+        tried.append((getattr(kernel, "grid_fn", None) is mm_resident.grid, real(kernel, name)))
+        return tried[-1][1]
 
-def test_a_timed_fusion_of_it_holds_its_operand():
-    """Breaks if the resident mm with an epilogue fused is timed as a kernel that holds nothing: it then gets
-    half the bank, and a tile that fits the whole bank is refused (timing mode only)."""
-    if not config.pytorchsim_timing_mode:
-        print("SKIP test_a_timed_fusion_of_it_holds_its_operand: TORCHSIM_TIMING_MODE is off")
-        return
     a, b = _ab(m=256, k=640, n=768)
-    _launched(lambda x, y: torch.relu(torch.mm(x, y)), a, b)
-    select = os.path.join(config.get_dump_path(), "select")
-    fused = []
-    for d in os.listdir(select):
-        p, src = os.path.join(select, d, "meta.json"), os.path.join(select, d, "kernel.py")
-        if os.path.isfile(p) and os.path.isfile(src) and "RESIDENT : tl.constexpr" in open(src).read():
-            m = json.load(open(p))
-            if "aten.relu.default" in (m.get("aten_ops") or []) or m["kernel_name"] == "triton_":
-                if {x["name"]: x["sizes"] for x in m["args"]}.get("arg_B") == [640, 768]:
-                    fused.append(m)
-    assert fused and all(m["graph_prefetch"] == ["arg_B"] for m in fused), \
-        [(m["kernel_name"], m.get("graph_prefetch")) for m in fused]
+    with mock.patch.object(scheduling.kernel_metadata, "collect_meta", collected):
+        out, _metas = _launched(lambda x, y: torch.relu(torch.mm(x, y)), a, b)
+    _close(out, torch.relu(a.float() @ b.float()))
+    held = [m["graph_prefetch"] for resident, m in tried if resident]
+    assert held and all(h == ["arg_B"] for h in held), held
 
 
 if __name__ == "__main__":

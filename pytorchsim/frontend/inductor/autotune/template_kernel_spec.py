@@ -10,13 +10,14 @@ from pytorchsim.backend import compiler_input
 from pytorchsim.contract import storage_span
 
 
-def triton_meta_for(kernel_inputs, grids):
+def triton_meta_for(kernel_inputs, grids, held=()):
     """The triton_meta kwarg for a mm-family choice: nodes in signature order (an addmm's bias first), then the
-    output; `grids` the (x, y, z) of each tile it is offered, the spec stating the one with the most programs."""
+    output; `grids` the (x, y, z) of each tile it is offered, the spec stating the one with the most programs;
+    `held` the indices of the nodes it loads whole, which give it the whole scratchpad."""
     tensors = [("in", _span(n.get_layout())) for n in kernel_inputs.nodes()]
     tensors.append(("out", _span(kernel_inputs.output_layout())))
     grid = [max(g[i] for g in grids) for i in range(3)]
-    spec = compiler_input.spec_dict(tensors, grid, axes=("z", "y", "x"))
+    spec = compiler_input.spec_dict(tensors, grid, held, axes=("z", "y", "x"))
     return {"backend_options": compiler_input.backend_options(json.dumps(spec))}
 
 

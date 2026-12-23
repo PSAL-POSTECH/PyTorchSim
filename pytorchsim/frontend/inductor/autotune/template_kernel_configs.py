@@ -90,8 +90,9 @@ def mm_resident_config_heuristic():
             yield from mm_resident.configs(kernel_inputs)
 
         def get_extra_kwargs(self, kernel_inputs, op_name):
-            """The spec the resident mm compiles with: one program over the whole output."""
-            return {"triton_meta": template_kernel_spec.triton_meta_for(kernel_inputs, [(1, 1, 1)])}
+            """The spec the resident mm compiles with: one program over the whole output, its operand held."""
+            return {"triton_meta": template_kernel_spec.triton_meta_for(
+                kernel_inputs, [(1, 1, 1)], mm_resident.held_nodes(kernel_inputs))}
 
     class NPUResidentAddmmConfigHeuristic(AddMMConfigMixin, NPUResidentMMConfigHeuristic):
         pass

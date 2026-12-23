@@ -4,7 +4,7 @@
     python run.py softmax --tag s1 [--keep C=128,512,2048,8192] [--drop R=1]
     python run.py softmax --tag s2 --set core_freq_mhz=1750
 
-Shapes come from the tpu-perf-archive table data/v6e/<op>/torchxla.csv (cloned on first use, or
+Shapes come from the tpu-perf-archive table data/v6e/<group>/<op>/torchxla.csv (cloned on first use, or
 $TPU_PERF_ARCHIVE), smallest work first. Everything of a
 tag lives in <out>/<tag>/:
 
@@ -174,7 +174,7 @@ if __name__ == "__main__":
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--timeout", type=int, default=2 * 3600, help="seconds per shape")
     ap.add_argument("--out", default=os.path.join(HERE, "runs"), help="where the tag directories live")
-    ap.add_argument("--table", help="TPU table, default data/v6e/<op>/torchxla.csv of the archive")
+    ap.add_argument("--table", help="TPU table, default data/v6e/<group>/<op>/torchxla.csv of the archive")
     a = ap.parse_args()
     if "TORCHSIM_DIR" not in os.environ:
         raise SystemExit("TORCHSIM_DIR is not set: source your PyTorchSim environment first")

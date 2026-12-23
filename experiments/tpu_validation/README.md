@@ -73,5 +73,5 @@ compiler 670ae21, on both lane counts). Pass `--drop R=1`, or they each hold a j
 
 ## Adding an op
 
-Add its entry to `OPS` in `ops.py` (shape columns, work size, summary buckets) and its program to
-`sim_op.py`. The table must exist as `data/v6e/<op>/torchxla.csv` in the archive.
+Add its entry to `OPS` in `ops.py` (table folder, shape columns, work size, summary buckets) and its program to
+`sim_op.py`. The table must exist as `data/v6e/<group>/<op>/torchxla.csv` in the archive.

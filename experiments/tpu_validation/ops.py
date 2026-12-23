@@ -1,5 +1,6 @@
 """The ops the pipeline knows. Adding one = an entry here + its program in sim_op.py.
 
+    table    the op's folder under the archive's data/v6e/: <group>/<op>
     keys     the shape columns of the TPU table, in order (tpu-perf-archive tools/ops.yaml)
     size     shape -> work, the order shapes are simulated in (smallest first)
     carry    TPU-table columns copied into compare.csv
@@ -26,9 +27,9 @@ def _softmax_buckets(r):
 
 
 OPS = {
-    "gemm": dict(keys=("M", "K", "N"), size=lambda s: s[0] * s[1] * s[2],
+    "gemm": dict(table="op/gemm", keys=("M", "K", "N"), size=lambda s: s[0] * s[1] * s[2],
                  carry=("path", "bound"), buckets=_gemm_buckets),
-    "softmax": dict(keys=("R", "C"), size=lambda s: s[0] * s[1],
+    "softmax": dict(table="op/softmax", keys=("R", "C"), size=lambda s: s[0] * s[1],
                     carry=("gbps", "source"), buckets=_softmax_buckets),
 }
 
@@ -39,4 +40,4 @@ def table_path(op):
     if not os.path.isdir(root):
         print(f"cloning {ARCHIVE_URL} -> {root}", flush=True)
         subprocess.run(["git", "clone", "--quiet", "--depth", "1", ARCHIVE_URL, root], check=True)
-    return os.path.join(root, "data", "v6e", op, "torchxla.csv")
+    return os.path.join(root, "data", "v6e", OPS[op]["table"], "torchxla.csv")

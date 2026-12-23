@@ -127,6 +127,14 @@ def _held_blocks(kernel):
     return {k: v for k, v in held.items() if k.endswith("BLOCK")} if held else None
 
 
+def launch_tiles(kernel, meta):
+    """The blocks a launch of `kernel` tries, in its order: a generated kernel's candidates, largest first;
+    [] for a kernel that holds its blocks and for a template, which states its own grid."""
+    if meta["template_grid"] is not None or _held_blocks(kernel):
+        return []
+    return [{**t, "XBLOCK": 1} if kernel.no_x_dim else t for t in kernel._get_candidates()]
+
+
 def _blocks_without_pin(kernel, numels, args):
     """Blocks for a kernel holding none: a TritonNPUKernel's smallest block per axis over its candidates, so
     the grid its spec states is the most programs any candidate launches there; a template's from its

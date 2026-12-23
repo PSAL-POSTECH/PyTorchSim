@@ -102,13 +102,14 @@ class TritonNPUScheduling(TritonScheduling):
     def generate_kernel_code_from_nodes(self, nodes, benchmark_kernel=False, hint_override=None,
                                         **kwargs):
         """The source Inductor benchmarks a fusion with, without its harness (triton.py:8308-8313 launches
-        it once unmeasured, :8340-8349 subtracts a no-launch benchmark: -inf cycles), its metadata kept for
-        benchmark_codegened_module by the path the source loads from."""
+        it once unmeasured, :8340-8349 subtracts a no-launch benchmark: -inf cycles), its metadata and the
+        tiles a launch of it would try kept for benchmark_codegened_module by the path the source loads from."""
         src_code = super().generate_kernel_code_from_nodes(nodes, False, hint_override, **kwargs)
         kernel = self._codegen_kernel
         meta = kernel_metadata.collect_meta(kernel, "triton_")
         meta["graph_prefetch"] = graph_prefetch.statement(kernel, meta["args"])
-        self._benchmarked[PyCodeCache.write(src_code)[1]] = (src_code, meta)
+        tiles = kernel_metadata.launch_tiles(kernel, meta)
+        self._benchmarked[PyCodeCache.write(src_code)[1]] = (src_code, meta, tiles)
         return src_code
 
     def can_fuse_vertical(self, node1, node2):
@@ -149,7 +150,8 @@ class TritonNPUScheduling(TritonScheduling):
             _logger.warning("[torchsim-compile] %s was not written by generate_kernel_code_from_nodes: "
                             "its fusion is not timed, and loses", mod.__file__)
             return float("inf"), mod.__file__
-        return template_timing.time_module(*got, mod.__file__), mod.__file__
+        src_code, meta, tiles = got
+        return template_timing.time_module(src_code, meta, mod.__file__, tiles), mod.__file__
 
     def define_kernel(self, src_code, node_schedule, kernel):
         """Inductor's own: the kernel is an async_compile.triton call, compiled through the Triton backend; a

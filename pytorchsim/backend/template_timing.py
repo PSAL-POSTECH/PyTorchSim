@@ -102,13 +102,19 @@ def times(choices):
     return template_record.autotunes() and any(template_record.is_timed(c) for c in choices)
 
 
-def time_module(src_code, meta, path):
-    """TOGSim cycles of a kernel module Inductor wrote to benchmark a fusion, named by its path."""
+def time_module(src_code, meta, path, tiles=()):
+    """TOGSim cycles of a kernel module Inductor wrote to benchmark a fusion, named by its path: with the first
+    of `tiles` that compiles, or the blocks its metadata states when none is given."""
     key = _timing_key(src_code, meta)
     if key in _timed:
         logger.info("[select] %s: %s cycles, timed before in this process", path, _timed[key])
         return _timed[key]
     name = os.path.splitext(os.path.basename(path))[0]
-    cycles = _timed[key] = _time_tile(src_code, meta, meta["kernel_name"], _workdir(name))
+    for i, blocks in enumerate(tiles or [meta.get("fixed_config")]):
+        cycles = _time_tile(src_code, {**meta, "fixed_config": blocks}, meta["kernel_name"],
+                            _workdir(f"{name}-{i}" if i else name))
+        if cycles != float("inf"):
+            break
+    _timed[key] = cycles
     logger.info("[select] %s: %s cycles", path, cycles)
     return cycles

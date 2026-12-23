@@ -19,12 +19,13 @@ from pytorchsim.backend import template_record, template_timing  # noqa: E402
 SHAPE = (128, 256, 256)
 
 #: One compile of OP, template_timing's record kept in SELECT_RECORD_DIR and what was timed written to
-#: SELECT_TIMED as [config, cycles] (unfused choices), [meta, cycles] (fusion benchmarks) and what each kernel was
-#: built as: its name, how its config was chosen, a template's blocks, a generated kernel's blocks.
+#: SELECT_TIMED as [config, cycles] (unfused choices), [meta, tiles, cycles] (fusion benchmarks) and what each
+#: kernel was built as: its name, how its config was chosen, a template's blocks, the tiles a generated one tries.
 CHILD = r"""
 import json, os, sys
 import torch
 from torch._inductor.select_algorithm import AlgorithmSelectorCache
+from pytorchsim.frontend.inductor.codegen.kernel_metadata import launch_tiles
 from pytorchsim.frontend.inductor.codegen.scheduling import TritonNPUScheduling, _tile_source
 from pytorchsim.backend import template_timing
 from pytorchsim.backend import template_record
@@ -43,7 +44,7 @@ AlgorithmSelectorCache.benchmark_choices = classmethod(benchmark)
 
 def bench(self, mod, *a, _orig=TritonNPUScheduling.benchmark_codegened_module, **k):
     t, path = _orig(self, mod, *a, **k)
-    timed["modules"].append([self._benchmarked[mod.__file__][1], t])
+    timed["modules"].append([*self._benchmarked[mod.__file__][1:], t])
     return t, path
 TritonNPUScheduling.benchmark_codegened_module = bench
 
@@ -53,7 +54,7 @@ def define(self, src_code, node_schedule, kernel, _orig=TritonNPUScheduling.defi
     timed["built"].append({
         "name": name, "tile_source": _tile_source(node_schedule),
         "template_blocks": {k: v for k, v in (getattr(kernel, "meta", None) or {}).items() if k.startswith("BLOCK_")},
-        "blocks": None if meta is None else [meta["numels"], meta["fixed_config"], meta["inside_reduction"]]})
+        "blocks": None if meta is None else [meta["numels"], launch_tiles(kernel, meta), meta["inside_reduction"]]})
     return name
 TritonNPUScheduling.define_kernel = define
 
@@ -107,8 +108,8 @@ def _merge(root, dump):
 
 def test_select_record_and_rebuild():
     """Timed alone: the fewest cycles is picked, recorded and built as timed. Timed with an epilogue: the top configs
-    are timed fused, the epilogue alone at its built blocks. Recorded: built again untimed. A record timed with
-    another compiler is not used."""
+    are timed fused, the epilogue alone at the tiles its launch tries. Recorded: built again untimed. A record
+    timed with another compiler is not used."""
     blocks = lambda c: {k: c[k] for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K")}  # noqa: E731
     with tempfile.TemporaryDirectory() as root:
         mm, mm_timed = _compile(root, "mm_timed", "bmm", timing=True)
@@ -122,15 +123,15 @@ def test_select_record_and_rebuild():
         assert built["template_blocks"] == blocks(best), (built, best)
 
         relu, relu_timed = _compile(root, "mm_relu_timed", "bmm_relu", timing=True)
-        fused = [m for m, _ in relu_timed["modules"] if m["template_grid"] is not None]
+        fused = [m for m, _, _ in relu_timed["modules"] if m["template_grid"] is not None]
         assert 1 <= len(fused) <= len(relu_timed["choices"])
         (built_relu,) = _templates(relu_timed)
         assert built_relu["tile_source"] == template_record.TIMED
-        alone = [m for m, _ in relu_timed["modules"] if m["template_grid"] is None]
+        alone = [(m, tiles) for m, tiles, _ in relu_timed["modules"] if m["template_grid"] is None]
         _, plain = _compile(root, "relu", "relu", timing=False)
         (relu_kernel,) = [b for b in plain["built"] if b["blocks"] is not None]
-        same = lambda m: [m["numels"], m["fixed_config"], m["inside_reduction"]]  # noqa: E731
-        assert alone and all(same(m) == relu_kernel["blocks"] for m in alone), (alone, relu_kernel)
+        same = lambda m, tiles: [m["numels"], tiles, m["inside_reduction"]]  # noqa: E731
+        assert alone and all(same(*a) == relu_kernel["blocks"] for a in alone), (alone, relu_kernel)
 
         _merge(root, mm)
         for timing in (False, True):
@@ -154,6 +155,20 @@ def _choice(name, uid="triton::mm"):
     c.annotations = {"ktc": mock.Mock(template=mock.Mock(uid=uid), annotations={})}
     c.bmreq = mock.Mock(kernel_name="triton_mm", module_cache_key=name)
     return c
+
+
+def test_a_module_is_timed_with_the_first_tile_that_compiles():
+    """A generated kernel timed alone takes the largest tile that compiles, as its launch does, not the smallest
+    its spec states; a template takes the blocks its metadata states."""
+    inf, meta = float("inf"), {"kernel_name": "k", "fixed_config": {"XBLOCK": 128}}
+    cost = {4096: inf, 2048: 10, 128: 1000}
+    with mock.patch.object(template_timing, "_time_tile",
+                           side_effect=lambda src, m, *_: cost[m["fixed_config"]["XBLOCK"]]) as timed, \
+            mock.patch.object(template_timing, "_timed", {}):
+        tiles = [{"XBLOCK": b} for b in cost]
+        assert template_timing.time_module("a", meta, "a.py", tiles) == 10 and timed.call_count == 2
+        assert template_timing.time_module("b", meta, "b.py") == 1000
+        assert template_timing.time_module("c", meta, "c.py", tiles[:1]) == inf
 
 
 def test_a_launch_that_does_not_simulate_is_inf():
@@ -226,6 +241,7 @@ if __name__ == "__main__":
     test_a_convolution_config_is_timed()
     test_a_convolution_is_offered_every_tile_a_timed_run_ranks()
     test_graph_cache_key_names_the_machine()
+    test_a_module_is_timed_with_the_first_tile_that_compiles()
     test_a_launch_that_does_not_simulate_is_inf()
     test_select_record_and_rebuild()
     print("PASS")

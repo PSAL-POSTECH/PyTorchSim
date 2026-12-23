@@ -7,10 +7,11 @@ def install():
     """Register every op's npu kernel, once each."""
     from pytorchsim import config
     from . import (attention, attention_paged_kvcache, convolution, grouped_mm, grouped_mm_megablox,
-                   ragged_paged_attention, sort, topk)
+                   ragged_paged_attention, ragged_paged_attention_prefill, sort, topk)
     attention.install(attention_paged_kvcache.PAGED_SDPA if config.CONFIG_KVCACHE_LAYOUT == "tokenwise" else None)
     convolution.install()
     (grouped_mm_megablox if config.CONFIG_GROUPED_MM_STRUCTURE == "megablox" else grouped_mm).install()
     ragged_paged_attention.install()
+    ragged_paged_attention_prefill.install()
     sort.install()
     topk.install()

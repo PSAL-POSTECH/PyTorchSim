@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import torch
@@ -44,9 +45,29 @@ def test_row_matmul_bf16(device, hidden_size=256, output_size=384):
     check_result("Row Matmul bf16 Forward", res.float(), want.float(), rtol=2e-2, atol=2e-2)
 
 
+def test_row_made_in_the_graph(device, channels=64, output_size=96):
+    """A row the graph makes first, as a classifier's pooled features are, is written to a buffer of its own before
+    the products read it."""
+    class PooledLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(channels, output_size)
+
+        def forward(self, x):
+            return self.fc(torch.relu(x).mean((2, 3)))
+    torch.manual_seed(0)
+    model = PooledLinear().eval().to(torch.bfloat16)
+    x = torch.randn(1, channels, 7, 7, dtype=torch.bfloat16)
+    with torch.no_grad():
+        want = copy.deepcopy(model).float()(x.float())
+        res = torch.compile(model.to(device), dynamic=False)(x.to(device))
+    check_result("Row Made In The Graph Forward", res.cpu().float(), want, rtol=5e-2, atol=5e-2)
+
+
 if __name__ == "__main__":
     device = torch.device("npu:0")
     test_row_matmul(device, 256, 384)
     test_row_matmul(device, 61, 56)
     test_row_addmm(device, 256, 384)
     test_row_matmul_bf16(device, 256, 384)
+    test_row_made_in_the_graph(device)

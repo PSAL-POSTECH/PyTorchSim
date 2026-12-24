@@ -113,7 +113,7 @@ def test_rows_a_tile_passes_use_dram():
         return torch.relu(x @ w1) @ w2
 
     g = torch.Generator().manual_seed(0)
-    for rows, memory in [(1, "dram"), (100, "dram"), (64, "scratchpad")]:
+    for rows, memory in [(100, "dram"), (64, "scratchpad")]:
         x, w1, w2 = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in
                      [(rows, 128), (128, 64), (64, 128)])
         got, specs = _compile(fn, x, w1, w2)

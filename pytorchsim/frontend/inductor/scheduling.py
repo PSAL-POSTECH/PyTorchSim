@@ -25,6 +25,8 @@ from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
 
+logger = config.setup_logger()
+
 
 def split(lengths, cores):
     """{prefix: (programs, piece)} of the pointwise axes `lengths`, outermost first: an axis takes
@@ -55,6 +57,17 @@ def blocks(lengths, lane, lanes):
     n = lengths[prefixes[at]]
     out[prefixes[at]] = min(next_power_of_2(n) if isinstance(n, int) else room, last_power_of_2(room))
     return {**dict.fromkeys(prefixes[:at], 1), **out}
+
+
+def block_plans(lengths, lane, lanes):
+    """`blocks` of a lane of `lane` elements, then of half as many, and so on to one: each different plan once."""
+    plans = []
+    while lane >= 1:
+        plan = blocks(lengths, lane, lanes)
+        if plan not in plans:
+            plans.append(plan)
+        lane //= 2
+    return plans
 
 
 def one_each(axes, ranges, reduction_numel):
@@ -97,7 +110,9 @@ class NpuScheduling(TritonScheduling):
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
         """One kernel, planned here: the split of its pointwise axes over the cores, a block per axis within the
-        scratchpad the kernel's buffers share (a reduction persistent when its axes fit whole), as a fixed config."""
+        scratchpad the kernel's buffers share (a reduction persistent when its axes fit whole), as a fixed config. The
+        buffers the compiler adds are not counted, so the kernel holds the same one at smaller blocks (`smaller`),
+        which FirstFit builds when it does not fit."""
         if any(node.is_split_scan() for node in kernel_features.scheduler_nodes()):
             return super().create_kernel_choices(kernel_features, kernel_args, kernel_kwargs)
         lengths = {p: max(int(n), 1) if isinstance(n, (int, sympy.Integer)) else n
@@ -107,17 +122,39 @@ class NpuScheduling(TritonScheduling):
         npu_split = split({p: n for p, n in lengths.items() if not prefix_is_reduction(p)}, cores)
         machine = config.CONFIG_MACHINE
         held = sum(V.graph.get_dtype(name).itemsize for name in kernel_features.buf_accesses())
-        block = blocks({p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()},
-                       machine.spad_budget // held, machine.vector_lanes)
         self.kernel_type.apply_feature_required_overrides(kernel_features, kernel_kwargs)
-        if kernel_features.is_reduction():
-            persistent = kernel_kwargs.setdefault("override_persistent_reduction", all(
-                isinstance(n, int) and block[p] >= n for p, n in lengths.items() if prefix_is_reduction(p)))
-            if persistent:
-                block = {p: b for p, b in block.items() if not prefix_is_reduction(p)}
-        kernel_kwargs["fixed_config"] = FixedTritonConfig({f"{p.upper()}BLOCK": b for p, b in block.items()})
-        kernel_kwargs["npu_split"] = npu_split
-        return super().create_kernel_choices(kernel_features, kernel_args, kernel_kwargs)
+        kernels = []
+        for block in block_plans({p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()},
+                                 max(machine.spad_budget // held, 1), machine.vector_lanes):
+            kwargs = {**kernel_kwargs, "npu_split": npu_split}
+            if kernel_features.is_reduction():
+                persistent = kwargs.setdefault("override_persistent_reduction", all(
+                    isinstance(n, int) and block[p] >= n for p, n in lengths.items() if prefix_is_reduction(p)))
+                if persistent:
+                    block = {p: b for p, b in block.items() if not prefix_is_reduction(p)}
+            kwargs["fixed_config"] = FixedTritonConfig({f"{p.upper()}BLOCK": b for p, b in block.items()})
+            kernels += super().create_kernel_choices(kernel_features, kernel_args, kwargs)
+        kernels[0].smaller = kernels[1:]
+        return kernels[:1]
+
+    def codegen_node_schedule_with_kernel(self, node_schedule, kernel):
+        """Upstream's, for the kernel and its smaller ones; one that would not take the kernel's own launch (other
+        arguments, or another buffer kept inside the kernel) is dropped."""
+        super().codegen_node_schedule_with_kernel(node_schedule, kernel)
+        smaller, kernel.smaller = getattr(kernel, "smaller", ()), []
+        for other in smaller:
+            super().codegen_node_schedule_with_kernel(node_schedule, other)
+            if _launch(other) == _launch(kernel):
+                kernel.smaller.append(other)
+            else:
+                logger.info("[first_fit] blocks %s dropped: another launch", other.fixed_config.config)
+
+
+def _launch(kernel):
+    """What a call of `kernel` takes and leaves to the graph."""
+    _, call_args, _, arg_types = kernel.args.python_argdefs()
+    return (call_args, arg_types, kernel.args.workspace_args, kernel.removed_buffers, kernel.inplaced_to_remove,
+            kernel.inplace_update_buffers)
 
 
 def install():

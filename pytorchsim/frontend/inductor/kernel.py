@@ -5,18 +5,29 @@ import math
 
 from torch._inductor.codegen.triton import TritonKernel
 from torch._inductor.runtime import triton_heuristics
+from torch._inductor.utils import Placeholder
 from torch._inductor.virtualized import V
 
+from pytorchsim.frontend.inductor import first_fit
 from pytorchsim.frontend.inductor.backend_options import backend_options
 
 
 class NpuKernel(TritonKernel):
     """npu_split: {pointwise prefix: (programs, piece)}, outermost first, from NpuScheduling; the blocks are the
-    fixed config's."""
+    fixed config's. smaller: the same kernel at smaller blocks, largest first, for a scratchpad this one overflows."""
 
     def __init__(self, tiling, *args, npu_split=None, **kwargs):
         self.npu_split = npu_split or {}
+        self.smaller = []
         super().__init__(tiling, *args, **kwargs)
+
+    def codegen_kernel(self, name=None):
+        """Upstream's source; with smaller kernels, the module that builds the first source that fits."""
+        sources = [super().codegen_kernel(name)]
+        for other in self.smaller:
+            with V.set_kernel_handler(other):
+                sources.append(other.codegen_kernel(name))
+        return first_fit.source(str(Placeholder.KERNEL_NAME), sources) if len(sources) > 1 else sources[0]
 
     def want_no_x_dim(self):
         """Never: every axis keeps its tensor dim, an XBLOCK of 1 too."""

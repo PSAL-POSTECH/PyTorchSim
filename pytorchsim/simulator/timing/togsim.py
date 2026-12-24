@@ -18,6 +18,7 @@ from pytorchsim.backend import compiler_bridge
 logger = config.setup_logger()
 
 _VERSIONS = {}
+_COMMANDS = {}
 
 
 class ProgressBar:
@@ -116,8 +117,9 @@ class TOGSimProcess():
         except OSError as e:
             logger.warning(f"[TOGSim] Failed to clean up FIFOs: {e}")
 
-    def _send_command(self, command_type, device_index, stream_index, tog_path="", attribute_path="", timestamp=0):
-        """Write one command (LAUNCH_KERNEL or DEVICE_SYNC) to TOGSim's FIFO. Returns its kernel id.
+    def _send_command(self, command_type, device_index, stream_index, tog_path="", attribute_path="", timestamp=0,
+                      kernel_id=None):
+        """Write one command to TOGSim's FIFO, of a new kernel id unless it names one. Returns its kernel id.
         tog_path is the kernel-dir handle TOGSim derives tog.so from; both paths are empty for DEVICE_SYNC."""
         if self.process is None:
             raise RuntimeError("[TOGSim] Simulator process is not running")
@@ -125,8 +127,9 @@ class TOGSimProcess():
         if self.process.poll() is not None:
             raise RuntimeError("[TOGSim] Simulator process has terminated")
 
-        kernel_id = self._next_kernel_id
-        self._next_kernel_id += 1
+        if kernel_id is None:
+            kernel_id = self._next_kernel_id
+            self._next_kernel_id += 1
 
         command = f"{command_type},{kernel_id},{device_index},{stream_index},{tog_path},{attribute_path},{timestamp}"
 
@@ -177,6 +180,15 @@ class TOGSimProcess():
         """Queue one kernel on `stream_index` at `timestamp` ns. Returns its kernel id; TOGSim derives
         tog.so from tog_path's directory."""
         return self._send_command("LAUNCH_KERNEL", device_index, stream_index, tog_path, attribute_path, timestamp)
+
+    def start_copy(self, device_index, stream_index, tog_path, timestamp=0):
+        """Queue a copy, a tile graph that only loads: it starts when what is queued before it has ended and runs
+        beside what is queued after it. Returns its kernel id, which wait_copy takes."""
+        return self._send_command("COPY_START", device_index, stream_index, tog_path, "", timestamp)
+
+    def wait_copy(self, device_index, stream_index, copy):
+        """Hold what `stream_index` queues after this until the copy of kernel id `copy` has ended."""
+        self._send_command("COPY_DONE", device_index, stream_index, kernel_id=copy)
 
     def device_synchronize(self, device_index):
         """Queue a DEVICE_SYNC for every stream of `device_index`. Returns its command id."""
@@ -302,6 +314,19 @@ def require_version(bin):
             f"{bin} reports {shown}; the compiler writes TOGs and records for TOGSim "
             f"{'.'.join(map(str, need))}, so the timing path needs that or newer of the same major. "
             f"Rebuild TOGSIM_DIR")
+
+
+def takes(command):
+    """Whether TOGSIM_DIR's Simulator takes `command` in the trace of a session, by the list its --commands prints; one
+    without that option takes only what every version does, LAUNCH_KERNEL and DEVICE_SYNC."""
+    bin = config.togsim_simulator(config.CONFIG_TOGSIM_DIR)
+    if not os.path.isfile(bin):
+        return False
+    key = (bin, os.path.getmtime(bin))
+    if key not in _COMMANDS:
+        got = subprocess.run([bin, "--commands"], capture_output=True, text=True)
+        _COMMANDS[key] = got.stdout.split() if got.returncode == 0 else ["LAUNCH_KERNEL", "DEVICE_SYNC"]
+    return command in _COMMANDS[key]
 
 
 def _stamp():

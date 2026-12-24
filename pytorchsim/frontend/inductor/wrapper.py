@@ -7,6 +7,7 @@ from torch._inductor import ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.virtualized import V
 
+from pytorchsim.frontend.inductor import graph_memory, weight_layout
 from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 
 
@@ -17,6 +18,18 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
         if is_subgraph:
             return PythonWrapperCodegen.create(is_subgraph, subgraph_name, parent_wrapper, partition_signatures)
         return NpuWrapperCodegen()
+
+    def write_args(self, input_names):
+        """Unpack the inputs as Inductor does, the weights the graph was compiled for laid out so (weight_layout)."""
+        super().write_args(input_names)
+        meta = getattr(getattr(V.graph, "module", None), "meta", {})
+        lines = [f"{input_names[i]} = channels_last({input_names[i]})" for i in meta.get(weight_layout.META, ())]
+        lines += [f"{input_names[i]} = columns({input_names[i]}, *{how})"
+                  for i, how in meta.get(weight_layout.COLUMNS, {}).items()]
+        if lines:
+            lines.insert(0, "from pytorchsim.frontend.inductor.weight_layout import channels_last, columns")
+        for line in lines:
+            self.prefix.writeline(line)
 
     def define_user_defined_triton_kernel(self, kernel, configs, kwargs, restore_value_args, reset_to_zero_args,
                                           grids, epilogue_fusion, launch_kwargs):
@@ -48,8 +61,17 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
             names = {p: n for p, a, r in zip(params, call_args, raws) if (n := _buffer_name(a, r))}
             self.add_import_once("from pytorchsim.backend.launcher import name_launch")
             self.writeline(f"name_launch({names!r})")
+            self._start_copies()
         super().generate_kernel_call(kernel_name, call_args, triton=triton, raw_keys=raw_keys,
                                      raw_args=raw_args, triton_meta=triton_meta, **kwargs)
+
+    def _start_copies(self):
+        """The line that starts the copies graph_memory plans to run beside the kernel whose call follows."""
+        node = getattr(V.graph.scheduler, "current_node", None)
+        inputs = graph_memory.copies_with(node) if node is not None else []
+        if inputs:
+            self.add_import_once("from pytorchsim.simulator.timing import copy_ahead")
+            self.writeline(f"copy_ahead.start([{', '.join(inputs)}])")
 
 
 def _buffer_name(arg, raw):

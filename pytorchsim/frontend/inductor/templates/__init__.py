@@ -9,7 +9,8 @@ from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.select_algorithm import ExternKernelCaller, add_preprocessing_fn
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor.templates import conv, mm
+from pytorchsim.frontend.inductor.templates import conv, mm, offer
+from pytorchsim.frontend.inductor.templates.common import tog_takes_masked_rows
 
 
 class NPUChoices(InductorChoices):
@@ -17,15 +18,17 @@ class NPUChoices(InductorChoices):
 
     def uuid(self):
         """The hash of the files that decide the configs, the machine file they are for and its contents, the timing
-        mode and functional device a kernel's backend_options state, and the mapping strategy and top k: Inductor's
-        cache must not hand a kernel built without a TOG to a timed run, a RISC-V build to the host, nor a tile picked
-        for another machine or by another strategy."""
+        mode and functional device a kernel's backend_options state, what the compiler and Simulator take, and the
+        mapping strategy and top k: Inductor's cache must not hand a kernel built without a TOG to a timed run, a RISC-V
+        build to the host, a copy to a Simulator that takes none, nor a tile picked for another machine or strategy."""
+        from pytorchsim.frontend.inductor import graph_memory
         here = os.path.dirname(__file__)
         files = [os.path.join(os.path.dirname(here), "gemm_tiles.py")]
         files += [os.path.join(here, f) for f in sorted(os.listdir(here)) if f.endswith(".py")]
         files.append(config.CONFIG_MACHINE_FILE)
         said = (f"{config.CONFIG_MACHINE_FILE} timing={config.pytorchsim_timing_mode} "
-                f"device={config.pytorchsim_functional_device} "
+                f"device={config.pytorchsim_functional_device} copies={graph_memory.copies_ahead()} "
+                f"masked_rows={tog_takes_masked_rows()} "
                 f"strategy={config.codegen_mapping_strategy} topk={config.codegen_autotune_template_topk}")
         return ("npu_choices", get_hash_for_files(tuple(files), said).hex())
 
@@ -42,6 +45,7 @@ def install():
     from torch._inductor import utils
 
     mm.install()
+    offer.install()
     register_inductor_choices("npu", NPUChoices)
     upstream = utils.is_big_gpu
     if getattr(upstream, "npu", False):

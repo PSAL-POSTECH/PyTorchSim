@@ -241,10 +241,16 @@ tests/models/Yolo/test_yolo.py
 tests/models/Yolov5/test_yolov5.py
 tests/models/test_clip.py
 tests/models/test_convnextv2.py
+tests/models/test_resnet.py
+tests/models/test_resnet.py --model_type resnet50
 tests/models/test_single_perceptron.py
 tests/models/test_transformer.py
 tests/models/test_vit.py
 tests/ops/attention/test_gqa.py
+tests/ops/conv/test_conv_channels_last.py
+tests/ops/conv/test_conv_columns.py
+tests/ops/conv/test_max_pool.py
+tests/ops/conv/test_weight_layout.py
 tests/ops/elementwise/test_activation.py
 tests/ops/elementwise/test_add.py
 tests/ops/elementwise/test_exponent.py
@@ -260,8 +266,10 @@ tests/ops/misc/test_inplace_partial_write.py
 tests/ops/misc/test_widen_dtype.py
 tests/ops/reduce/test_batchnorm.py
 tests/ops/view/test_view3D_2D.py
+tests/system/test_copy_ahead.py
 tests/system/test_graph_memory.py
 tests/system/test_launch_record.py
 tests/system/test_session_cycles.py
 tests/system/test_qemu_placement.py
 tests/system/test_tensor_placement.py
+tests/system/test_timed_conv.py

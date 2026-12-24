@@ -62,6 +62,8 @@ def run_togsim(workdir, meta, args=(), names=None, benchmark=False):
     attribute = attribute_dir(workdir)
     sim = torch.npu.get_tog_simulator()
     if sim is not None and not benchmark:
+        from pytorchsim.simulator.timing import copy_ahead
+        copy_ahead.wait(sim, args)
         torch.npu.launch_kernel(os.path.join(mine, "tile_graph.onnx"),
                                 _held_for_the_session(sim, mine, attribute) if attribute else "")
         return None

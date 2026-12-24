@@ -44,7 +44,7 @@ def _source(fn, *args):
             raise
     finally:
         AsyncCompile.triton = upstream
-    return sources[0]
+    return sources[0].split('"""')[1] if "FirstFit" in sources[0] else sources[0]
 
 
 def _matches(fn, *args):

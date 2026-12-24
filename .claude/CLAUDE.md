@@ -91,7 +91,7 @@ the rest and builds the fastest. conv keeps its first tile (upstream's conv lowe
 
 ## Generated kernels: a program is a core's work
 
-`NpuScheduling.create_kernel_choices` plans each kernel Inductor generates, as one fixed config (no autotune):
+`NpuScheduling.create_kernel_choices` plans each kernel Inductor generates, as one fixed config a source (no autotune):
 
 - **Split.** The grid is `(programs, 1, 1)`, programs at most the machine's cores (the device's
   `multi_processor_count` in Inductor's `DeviceProperties`, the machine file's `num_cores`). Pointwise axes are
@@ -103,6 +103,10 @@ the rest and builds the fastest. conv keeps its first tile (upstream's conv lowe
   while it holds them, else the largest power of two left, and the axis loops inside the program. The lane axis
   takes what is left of a lane times `vector_lanes`; every block is within Triton's `TRITON_MAX_TENSOR_NUMEL`.
   A reduction is persistent when its axes fit whole.
+- **Smaller blocks.** The buffers the compiler adds (a scan's, a cast's) are not in that count, so a kernel can
+  overflow. Its source is also generated at the blocks of half a lane, a quarter, and so on (`block_plans`), and
+  `inductor/first_fit.py` builds the first that fits, in the process that compiles it. They are sources, not
+  configs: a reduction over more than its block loops, one within it does not. Only an overflow moves on.
 - **Kernel.** `NpuKernel` decodes `tl.program_id(0)` into each split axis' offset in the kernel's header; an
   address is a sum of axis indices times strides, no `//` or `%`. A block over its piece is masked.
 - **Fusion.** `NpuScheduling.can_fuse` adds to upstream's rule: one node's merged ranges must be axes every other

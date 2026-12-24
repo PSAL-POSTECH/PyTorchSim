@@ -1,6 +1,7 @@
 """The configs npu's templates are offered: mm.py (mm, bmm, addmm, baddbmm), this machine's first tile or its top k
-for upstream's selection to time, and no aten choice on npu; conv.py (conv, through NPUChoices' config heuristic),
-the first tile."""
+for upstream's selection to time, and no aten choice on npu; mm_read_ahead.py (npu's own template, in the mm template's
+place where that one would not read a GEMM's tiles ahead); conv.py (conv, through NPUChoices' config heuristic), the
+first tile."""
 
 import os
 
@@ -9,11 +10,11 @@ from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.select_algorithm import ExternKernelCaller, add_preprocessing_fn
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor.templates import conv, mm
+from pytorchsim.frontend.inductor.templates import conv, mm, mm_read_ahead
 
 
 class NPUChoices(InductorChoices):
-    """Inductor's choices on npu: the conv config of this machine."""
+    """Inductor's choices on npu: the read-ahead mm where it takes a GEMM, and the conv config of this machine."""
 
     def uuid(self):
         """The hash of the files that decide the configs, the machine file they are for and its contents, the timing
@@ -29,6 +30,11 @@ class NPUChoices(InductorChoices):
                 f"strategy={config.codegen_mapping_strategy} topk={config.codegen_autotune_template_topk}")
         return ("npu_choices", get_hash_for_files(tuple(files), said).hex())
 
+    def get_template_configs(self, kernel_inputs, templates, op_name, kwarg_overrides=None):
+        """Upstream's, for the templates mm_read_ahead.templates_for answers."""
+        templates = mm_read_ahead.templates_for(kernel_inputs, templates, op_name)
+        return super().get_template_configs(kernel_inputs, templates, op_name, kwarg_overrides)
+
     def get_config_heuristics(self, device_type="cuda"):
         """On npu, NPUConvConfigHeuristic, whose conv configs upstream's get_conv_configs asks for."""
         if device_type == "npu":
@@ -42,6 +48,7 @@ def install():
     from torch._inductor import utils
 
     mm.install()
+    mm_read_ahead.install()
     register_inductor_choices("npu", NPUChoices)
     upstream = utils.is_big_gpu
     if getattr(upstream, "npu", False):

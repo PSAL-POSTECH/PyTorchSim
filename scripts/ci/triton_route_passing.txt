@@ -253,6 +253,7 @@ tests/ops/fusion/test_addmm_residual.py
 tests/ops/fusion/test_matmul_scalar.py
 tests/ops/fusion/test_matmul_vector.py
 tests/ops/fusion/test_prologue_fusion.py
+tests/ops/gemm/test_read_ahead_matmul.py
 tests/ops/gemm/test_row_matmul.py
 tests/ops/misc/test_expert_mask.py
 tests/ops/misc/test_indirect_access.py

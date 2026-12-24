@@ -35,6 +35,10 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
         """The tiles offered for an m x n x k GEMM, cheapest first."""
         return gemm_tiles(m, n, k, dtype_size, bias=self.bias)[:offered()]
 
+    def _programs(self, m, n, tile):
+        """The programs a launch of `tile` takes per batch."""
+        return ceildiv(m, tile.block_m) * ceildiv(n, tile.block_n)
+
     def _get_config_generator(self):
         def configs(m, n, k, **kwargs):
             mnk = [int(V.graph.sizevars.optimization_hint(s)) for s in (m, n, k)]
@@ -58,7 +62,7 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
         out = kernel_inputs.output_layout()
         args = [tensor_arg("in", node.get_layout()) for node in kernel_inputs.nodes()] + [tensor_arg("out", out)]
         batch = int(hint(out.size[0])) if len(out.size) == 3 else 1
-        grid = [max(ceildiv(m, t.block_m) * ceildiv(n, t.block_n) for t in tiles), batch, 1]
+        grid = [max(self._programs(m, n, t) for t in tiles), batch, 1]
         return {**kwargs, "triton_meta": {"backend_options": options(args, grid, ["z", "y", "x"], True)}}
 
 

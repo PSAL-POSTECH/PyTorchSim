@@ -8,28 +8,40 @@ from torch._inductor.runtime.runtime_utils import ceildiv, next_power_of_2
 from pytorchsim import config
 
 
-def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes):
-    """Every (tile_M, tile_N, tile_K) whose A, B and C are blocks Triton accepts and fit the machine's
-    spad_budget, largest first. Each side is a lane multiple times a power of two (TTGIR's layouts
-    need them), the tail masked."""
+def per_lane(rows, cols):
+    """The elements a lane holds of a rows x cols tile."""
+    return max(rows * ceildiv(cols, int(config.CONFIG_MACHINE.vector_lanes)), 2)
+
+
+def tile_sides(dim):
+    """The block sides an axis of `dim` is cut by, smallest first: a lane multiple times a power of two (TTGIR's
+    layouts need them) up to the one covering it, that one alone when `dim` is within the lanes."""
     lanes = int(config.CONFIG_MACHINE.vector_lanes)
+    pad = lanes if dim > lanes else 8
+    top = next_power_of_2(ceildiv(dim, pad) * pad)
+    if dim <= lanes:
+        return [top]
+    return [lanes << i for i in range((top // lanes).bit_length())]
+
+
+def output_bytes(dtype_size, bias=False):
+    """The bytes C takes per element: held twice when stored at another width than summed at (fp32 halves); an
+    addmm's bias is a C-sized tile more."""
+    size = int(dtype_size)
+    acc = 4 if size == 2 else size
+    return (acc if size == acc else acc + size) + (size if bias else 0)
+
+
+def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes):
+    """Every (tile_M, tile_N, tile_K) of tile_sides whose A, B and C are blocks Triton accepts and fit the machine's
+    spad_budget, largest first, the tail masked."""
     max_spad_per_lane = int(config.CONFIG_MACHINE.spad_budget)
-    max_spad = max_spad_per_lane * lanes
-
-    def per_lane(rows, cols):
-        return max(rows * ceildiv(cols, lanes), 2)
-
-    def sides(dim):
-        pad = lanes if dim > lanes else 8
-        top = next_power_of_2(ceildiv(dim, pad) * pad)
-        if dim <= lanes:
-            return [top]
-        return [lanes << i for i in range((top // lanes).bit_length())]
+    max_spad = max_spad_per_lane * int(config.CONFIG_MACHINE.vector_lanes)
 
     tiles = []
-    for tk in sides(max(K, 8)):
-        for tm in sides(M):
-            for tn in sides(N):
+    for tk in tile_sides(max(K, 8)):
+        for tm in tile_sides(M):
+            for tn in tile_sides(N):
                 used = (tm * tk + tk * tn) * precision_bytes + tm * tn * c_bytes
                 used_per_lane = ((per_lane(tk, tn) + per_lane(tm, tk)) * precision_bytes
                                  + per_lane(tm, tn) * c_bytes)
@@ -42,11 +54,8 @@ def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes):
 
 def gemm_tiles(m, n, k, dtype_size, bias=False):
     """This machine's mm tiles for [m, k] @ [k, n] as GemmConfigs: per (tile_M, tile_N) the largest tile_K,
-    ordered by gemm_tile_cost. C is held twice when stored at another width than summed at (fp32 halves);
-    an addmm's bias is a C-sized tile more."""
-    size = int(dtype_size)
-    acc = 4 if size == 2 else size
-    c_bytes = (acc if size == acc else acc + size) + (size if bias else 0)
+    ordered by gemm_tile_cost, C counted by output_bytes."""
+    size, c_bytes = int(dtype_size), output_bytes(dtype_size, bias)
     m, n, k = int(m), int(n), int(k)
     best = {}
     for t in gemm_tile_candidates(m, n, k, c_bytes, size):

@@ -7,6 +7,7 @@ from torch._inductor import ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.virtualized import V
 
+from pytorchsim.frontend.inductor import weight_layout
 from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 
 
@@ -17,6 +18,18 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
         if is_subgraph:
             return PythonWrapperCodegen.create(is_subgraph, subgraph_name, parent_wrapper, partition_signatures)
         return NpuWrapperCodegen()
+
+    def write_args(self, input_names):
+        """Unpack the inputs as Inductor does, the weights the graph was compiled for laid out so (weight_layout)."""
+        super().write_args(input_names)
+        meta = getattr(getattr(V.graph, "module", None), "meta", {})
+        lines = [f"{input_names[i]} = channels_last({input_names[i]})" for i in meta.get(weight_layout.META, ())]
+        lines += [f"{input_names[i]} = columns({input_names[i]}, *{how})"
+                  for i, how in meta.get(weight_layout.COLUMNS, {}).items()]
+        if lines:
+            lines.insert(0, "from pytorchsim.frontend.inductor.weight_layout import channels_last, columns")
+        for line in lines:
+            self.prefix.writeline(line)
 
     def define_user_defined_triton_kernel(self, kernel, configs, kwargs, restore_value_args, reset_to_zero_args,
                                           grids, epilogue_fusion, launch_kwargs):

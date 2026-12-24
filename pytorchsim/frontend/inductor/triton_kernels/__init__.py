@@ -13,11 +13,13 @@ def install():
     variant."""
     from pytorchsim.frontend.inductor import lowering
 
-    from . import attention, attention_tokenwise, depthwise_conv, grouped_mm, sort, topk
+    from . import (attention, attention_tokenwise, depthwise_conv, grouped_mm, ragged_paged_attention_prefill, sort,
+                   topk)
 
     tokenwise = config.CONFIG_KVCACHE_LAYOUT == "tokenwise"
     lowering.install([attention_tokenwise.TOKENWISE_SDPA if tokenwise else attention.FUSED_SDPA,
-                      grouped_mm.GROUPED_MM, sort.SORT, topk.TOPK, depthwise_conv.DEPTHWISE])
+                      grouped_mm.GROUPED_MM, sort.SORT, topk.TOPK, depthwise_conv.DEPTHWISE,
+                      ragged_paged_attention_prefill.RPA_PREFILL])
 
 
 def fits_scratchpad(tiles):

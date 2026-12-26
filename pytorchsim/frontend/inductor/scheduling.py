@@ -1,11 +1,13 @@
-"""npu's Inductor backend: NpuScheduling, upstream's Triton scheduling with each kernel planned at codegen (the
-pointwise axes split over the machine's cores, one block per axis within the scratchpad) and no fusion of nodes
-whose axes do not nest; NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
+"""npu's Inductor backend: NpuScheduling, upstream's Triton scheduling with each kernel planned at codegen, no fusion
+of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader (a reduction, what a broadcast reads);
+NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
 import math
 
 import sympy
+import torch
 from torch._inductor import config as inductor_config
+from torch._inductor import ir
 from torch._inductor.codegen.common import (
     BackendFeature,
     NoOpDeviceOpOverrides,
@@ -14,6 +16,7 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL, DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
@@ -27,6 +30,10 @@ from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
 
 logger = config.setup_logger()
+
+FREE_OPS = frozenset(("load", "constant", "to_dtype", "index_expr"))
+
+EXPENSIVE_OPS = frozenset(("indirect_indexing", "load_seed", "sin", "cos", "tan"))
 
 
 def split(lengths, cores):
@@ -101,8 +108,39 @@ class NpuScheduling(TritonScheduling):
         ranges = [n._body.merge_loops().sizes for n in nodes]
         return any(all(one_each(axes, r, reduction_numel) for r in ranges) for axes in ranges)
 
-    can_fuse_vertical = can_fuse
     can_fuse_horizontal = can_fuse
+
+    def can_fuse_vertical(self, node1, node2):
+        """can_fuse, and no when node2 reads node1's reduction or that reduction's conversion, unless all node2 does is
+        convert a reduction: as in XLA, a reduction is fused into no reader and its kernel writes it converted."""
+        ends = {name for n in node1.get_nodes() if _is_reduction(n) or self._converts_reduction(n)
+                for name in n.get_buffer_names()}
+        if (any(dep.name in ends for dep in node2.unmet_dependencies)
+                and not all(self._converts_reduction(n) for n in node2.get_nodes())):
+            return False
+        return self.can_fuse(node1, node2)
+
+    def _converts_reduction(self, node):
+        """Whether node's whole body is one load of a reduction's result, its to_dtype and one store."""
+        if type(node) is not SchedulerNode or node.is_template() or node.is_reduction():
+            return False
+        body = node._body
+        loads = body.memory_usage[MemoryUsageType.LOAD]
+        if not (len(loads) == 1 and len(body.memory_usage[MemoryUsageType.STORE]) == 1 and len(body.submodules) == 1
+                and body.has_op("to_dtype") and body.root_block.contains_only_ops(("load", "to_dtype", "store"))):
+            return False
+        source = self.scheduler.name_to_buf.get(loads[0].buffer_name)
+        return source is not None and _is_reduction(source.defining_op)
+
+    @staticmethod
+    def is_own_buffer(made, broadcast):
+        """Whether `made`, no buffer yet, is one where it is read again. Through a broadcast: whatever is computed, as
+        XLA fuses no operand of a broadcast, but one element, which a kernel computes once either way. By several
+        readers: what XLA's IsExpensive names; the rest is computed in each."""
+        if not isinstance(made, ir.Pointwise) or all(n == 1 for n in made.get_size()):
+            return False
+        used = made.inner_fn_opcount().used_ops
+        return not FREE_OPS.issuperset(used) if broadcast else not EXPENSIVE_OPS.isdisjoint(used)
 
     def _codegen_single_template(self, kernel, *args, **kwargs):
         """Upstream's, the kernel's triton_meta preset so PTB's options join it when its decorator renders."""
@@ -156,11 +194,47 @@ class NpuScheduling(TritonScheduling):
                 logger.info("[first_fit] blocks %s dropped: another launch", other.fixed_config.config)
 
 
+def _is_reduction(node):
+    """Whether `node` is one generated reduction."""
+    return type(node) is SchedulerNode and not node.is_template() and node.is_reduction()
+
+
 def _launch(kernel):
     """What a call of `kernel` takes and leaves to the graph."""
     _, call_args, _, arg_types = kernel.args.python_argdefs()
     return (call_args, arg_types, kernel.args.workspace_args, kernel.removed_buffers, kernel.inplaced_to_remove,
             kernel.inplace_update_buffers)
+
+
+def _install_own_buffers():
+    """Settle what is a buffer where Inductor does, at lowering (what it leaves inlined is no node can_fuse could
+    refuse): is_own_buffer in StorageBox's rule for a value read again, which expand and a graph node of several users
+    ask, and a reduction's conversion to a narrower dtype, which the reduction's kernel writes."""
+    from torch._inductor.lowering import lowerings, user_lowerings
+
+    convert = torch.ops.prims.convert_element_type.default
+    if convert in user_lowerings:
+        return
+    upstream = ir.StorageBox.should_realize_on_reuse
+
+    def should_realize_on_reuse(self, users, *, graph_reuse=True):
+        """is_own_buffer on npu, or upstream's answer; graph_reuse is False where expand asks."""
+        own = (users > 1 and ir.get_device_type(self) == "npu"
+               and NpuScheduling.is_own_buffer(self.data, broadcast=not graph_reuse))
+        return own or upstream(self, users, graph_reuse=graph_reuse)
+
+    def convert_reduction(x, dtype):
+        """Upstream's lowering, realized, for a reduction's result in a narrower dtype; else None, upstream's."""
+        made = x.data.data if isinstance(x, ir.TensorBox) and isinstance(x.data, ir.StorageBox) else None
+        if not (isinstance(made, ir.ComputedBuffer) and isinstance(made.data, ir.Reduction)
+                and ir.get_device_type(x) == "npu" and dtype.itemsize < x.get_dtype().itemsize):
+            return None
+        out = lowerings[convert](x, dtype)
+        out.realize()
+        return out
+
+    ir.StorageBox.should_realize_on_reuse = should_realize_on_reuse
+    user_lowerings[convert] = convert_reduction
 
 
 def install():
@@ -171,6 +245,7 @@ def install():
 
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
+    _install_own_buffers()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True

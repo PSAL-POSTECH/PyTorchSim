@@ -1,5 +1,6 @@
-"""SDPA's overrideable op on the npu: a splash-style prefill, or a GQA (or MLA) decode over a headwise KV
-cache (a tokenwise one: attention_tokenwise.py), where `fused_plan` takes the call; SDPA's math elsewhere."""
+"""SDPA's overrideable op on the npu: a splash-style prefill, or, for one query row over a headwise KV cache
+(a tokenwise one: attention_tokenwise.py), its math with both products summed on the vector unit, where `fused_plan`
+takes the call; the math backend's op elsewhere."""
 
 import math
 
@@ -10,6 +11,7 @@ from torch.library import wrap_triton
 from torch._inductor.runtime.runtime_utils import ceildiv, is_power_of_2, next_power_of_2
 
 from pytorchsim import config
+from pytorchsim.frontend.decomposition.matmul import summed_products
 from pytorchsim.frontend.inductor.triton_kernels import fits_scratchpad
 from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 
@@ -36,15 +38,8 @@ class FusedSDPA(NpuLowering):
     def impl(self, plan, query, key, value, attn_bias, dropout_p, is_causal, scale):
         B, Hq, L, D = query.shape
         H, S, DV = key.shape[1], key.shape[2], value.shape[3]
-        if plan["kernel"] is _decode_kernel:
-            q, k, v = query.contiguous(), key.contiguous(), value.contiguous()
-            o = q.new_empty(B, Hq, L, DV)
-            m, kind, mstride = _bias_as_strides(attn_bias, (B, Hq, L, S))
-            wrap_triton(_decode_kernel)[(B * H, 1, 1)](
-                q, k, v, o, m, HKV=H, G=Hq // H, GP=plan["GP"], S=S, SP=plan["SP"], D=D, DA=plan["DA"],
-                DB=plan["DB"], DV=plan["DV"], DVT=DV, BKV=plan["BKV"], SCALE=scale, KEYS=plan["KEYS"],
-                DW=plan["DW"], VW=plan["VW"], MKIND=kind, MB=mstride[0], MH=mstride[1], MK=mstride[3])
-            return o
+        if L == 1:
+            return _one_row(query, key, value, attn_bias, scale)
         q, k, v = (t if t.stride(-1) == 1 else t.contiguous() for t in (query, key, value))
         o = q.new_empty(B, Hq, L, DV)
         m, kind, mstride = _bias_as_strides(attn_bias, (B, Hq, L, S))
@@ -70,6 +65,26 @@ class FusedSDPA(NpuLowering):
 
 
 FUSED_SDPA = FusedSDPA()
+
+
+def _one_row(query, key, value, attn_bias, scale):
+    """SDPA's math for one query row, both products summed on the vector unit in f32: a KV head is broadcast over the
+    G heads that read it, not copied for each as torch.matmul's bmm has it. The probabilities of a row with every key
+    masked are 0, as torch._safe_softmax has them."""
+    B, Hq, L, D = query.shape
+    H, G = key.shape[1], Hq // key.shape[1]
+    scores = summed_products(query.reshape(B, H, G, L, D).float() * scale, key.unsqueeze(2).mT)
+    if attn_bias is not None:
+        mask = attn_bias.reshape((1,) * (4 - attn_bias.dim()) + tuple(attn_bias.shape))
+        mask = mask.unflatten(1, (H, G) if mask.shape[1] == Hq else (1, 1))
+        if mask.dtype == torch.bool:
+            mask = torch.where(mask, 0.0, float("-inf"))
+        scores = scores + mask
+    probabilities = torch.softmax(scores, dim=-1)
+    if attn_bias is not None:
+        probabilities = probabilities.masked_fill((mask == float("-inf")).all(dim=-1, keepdim=True), 0.0)
+    return summed_products(probabilities, value.unsqueeze(2)).to(query.dtype).reshape(B, Hq, L, value.shape[3])
+
 
 def _sdpa_arguments(query, key, value, attn_bias=None, dropout_p=0.0, is_causal=False,
                     return_debug_mask=False, *, scale=None):

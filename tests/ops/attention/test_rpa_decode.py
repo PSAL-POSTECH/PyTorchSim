@@ -1,6 +1,7 @@
 """torchsim::rpa_decode on the npu against its aten math on the CPU: vLLM TPU's decode step (quantize_kv on the new K
 and V, then ragged paged attention v3 writing them into the paged cache and attending over it), the output, the whole
-cache after the write, and that the kernel took the call. Cases: bf16, e4m3, ragged (512 and 201 tokens),
+cache after the write (a new token within one code: Inductor divides by 0.75 as a product with 4/3 rounded to bf16, the
+CPU does not), and that the kernel took the call. Cases: bf16, e4m3, ragged (512 and 201 tokens),
 two_blocks (16384); [case ...] or all."""
 import os
 import sys
@@ -62,8 +63,10 @@ def run_case(name):
     got = torch.compile(step, dynamic=False)(*dev)
     took = counters["inductor"]["npu_rpa_decode_impl"]
     check_result(f"{name} kernel", torch.tensor([took]), torch.tensor([1]))
-    check_result(f"{name} cache", dev[3].cpu().view(torch.uint8).int(), want_cache.view(torch.uint8).int(), rtol=0,
-                 atol=0)
+    cache, want_cache, held_cache = (c.cpu().view(torch.uint8).int() for c in (dev[3], want_cache, args[3]))
+    new = (want_cache != held_cache).flatten(2).any(-1)
+    check_result(f"{name} cache, earlier tokens", cache[~new], want_cache[~new], rtol=0, atol=0)
+    check_result(f"{name} cache, new tokens", cache[new], want_cache[new], rtol=0, atol=int(kv != torch.bfloat16))
     check_result(f"{name} output", got.cpu(), want, rtol=2e-2, atol=2e-2)
 
 

@@ -5,8 +5,8 @@ sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspa
 from result_check import check_result
 
 def mxu_ref(mm, prologue, prologue_args, other, prologue_is_rhs=False):
-    # The matrix unit's precision: the prologue in f32, rounded once to bf16, then the matmul with f32 accumulation.
-    p = prologue(*[x.float() for x in prologue_args]).bfloat16().float()
+    # The device's precision: each op of the prologue rounded to bf16, then the matmul with f32 accumulation.
+    p = prologue(*prologue_args).float()
     return mm(other.float(), p) if prologue_is_rhs else mm(p, other.float())
 
 def test_elem_broadcast_fusion(device):

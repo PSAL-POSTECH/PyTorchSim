@@ -42,6 +42,7 @@ def _launch_dirs(trace_path):
 
 
 def test_each_launch_keeps_its_own_record():
+    """The product's two launches, beside those that prefetch an input into the scratchpad."""
     device = torch.device("npu:0")
     g = torch.Generator().manual_seed(0)
     x, w1, w2 = (torch.randn(*s, generator=g, dtype=torch.bfloat16).to(device) for s in ((64, 256), (256, 128), (256, 128)))
@@ -50,14 +51,9 @@ def test_each_launch_keeps_its_own_record():
         out1, out2 = f(x, w1), f(x, w2)
     torch.testing.assert_close(out1.cpu().float(), x.cpu().float() @ w1.cpu().float(), rtol=5e-2, atol=5e-2)
     torch.testing.assert_close(out2.cpu().float(), x.cpu().float() @ w2.cpu().float(), rtol=5e-2, atol=5e-2)
-    dirs = _launch_dirs(sim.trace_path)
-    assert len(dirs) == 2, f"two launches of one kernel share {dirs}"
-    records = []
-    for d in dirs:
-        assert os.path.isfile(os.path.join(d, "launch.json")), f"{d} holds no launch record"
-        with open(os.path.join(d, "launch.json")) as fh:
-            records.append(json.load(fh))
-    assert records[0]["kernel"] == records[1]["kernel"], records
+    launched = _records(sim.trace_path)
+    records = [r for r in launched if r["kernel"] == launched[-1]["kernel"]]
+    assert len(records) == 2, f"one kernel launched twice left {[r['kernel'] for r in launched]}"
     ptrs = [{a.get("data_ptr") for a in r["args"]} for r in records]
     assert w1.data_ptr() in ptrs[0] and w2.data_ptr() not in ptrs[0], records[0]
     assert w2.data_ptr() in ptrs[1] and w1.data_ptr() not in ptrs[1], records[1]

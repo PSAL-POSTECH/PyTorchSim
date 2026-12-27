@@ -10,17 +10,18 @@ from torch._inductor.virtualized import V
 from torch._prims_common import compute_required_storage_length
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor import graph_memory
+from pytorchsim.frontend.inductor import memory_space_assignment
 
 
 def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=(), scalar_values=None):
     """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as mutated is
-    inout, another in or out by the kernel's buffers; its memory is graph_memory's, asked of every buffer
-    an argument is (one written in place of another is both).
+    inout, another in or out by the kernel's buffers; its memory is memory_space_assignment's, asked of every buffer
+    an argument is (one written in place of another is both), and the sizes and strides of one in the scratchpad its
+    slot's.
     A tensor passed by value (a CPU scalar) is a scalar of the kernel, not a tensor of the spec."""
     buffers = kernel.args
     signature = (kernel.triton_meta or {}).get("signature", {})
-    tensors, placed = [], []
+    tensors, placed, real = [], [], V.graph.scheduler and V.graph.scheduler.mutation_real_name
     for arg in buffers.python_argdefs()[2]:
         if not isinstance(arg, TensorArg) or not str(signature.get(arg.name, "*")).startswith("*"):
             continue
@@ -32,11 +33,14 @@ def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=()
         inplaced = buffers.inplace_buffers.get(arg.buffer)
         placed.append((inplaced.other_names if inplaced else (arg.buffer,), role))
     args = [tensor_arg(role, layout, memory)
-            for (role, layout), memory in zip(tensors, graph_memory.memories(placed))]
+            for (role, layout), memory in zip(tensors, memory_space_assignment.memories(placed))]
+    for arg, ((name, *_), _) in zip(args, placed):
+        if arg["memory"] == memory_space_assignment.SCRATCHPAD:
+            arg["sizes"], arg["strides"] = memory_space_assignment.slot_shape(real.get(name, name))
     return options(args, grid, parallel_axes, grid_rule, scalar_values)
 
 
-def tensor_arg(role, layout, memory=graph_memory.DRAM, view=False):
+def tensor_arg(role, layout, memory=memory_space_assignment.DRAM, view=False):
     """A tensor of the spec: its role (in, out, inout), dtype, storage span in elements (`layout`'s storage size, or
     for a `view` handed to a launch at its first element, its span from there), the memory it is in, its sizes and
     its strides."""

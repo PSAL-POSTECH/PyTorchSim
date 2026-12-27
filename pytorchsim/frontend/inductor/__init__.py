@@ -1,6 +1,6 @@
-"""What npu adds inside Inductor: scheduling.py (NpuScheduling), kernel.py (NpuKernel), wrapper.py (NpuWrapperCodegen),
-backend_options.py (what a kernel tells PTB), graph_memory.py (buffers kept in the scratchpad), extern.py, lowering.py and
-triton_kernels/ (the ops it lowers itself), templates/ (the mm and conv configs), gemm_tiles.py (mm tiles)."""
+"""What npu adds inside Inductor: scheduling.py, kernel.py and wrapper.py (NpuScheduling, NpuKernel, NpuWrapperCodegen),
+backend_options.py (what a kernel tells PTB), memory_space_assignment.py (where values live between kernels), extern.py,
+lowering.py and triton_kernels/ (the ops it lowers itself), templates/ (mm and conv configs), gemm_tiles.py (mm tiles)."""
 
 
 def install():

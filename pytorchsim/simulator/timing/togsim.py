@@ -1,5 +1,6 @@
 """TOGSim as a process: started once, fed kernels over a FIFO, read back from the result file it writes."""
 import datetime
+import functools
 import json
 import os
 import shlex
@@ -69,6 +70,8 @@ class TOGSimProcess():
         self._command = self.get_togsim_command(self.config_path, self.base_dir)
         self.process = None
         self.held = []
+        self.apart = set()
+        self.asynchronous = {}
         self._next_kernel_id = 0
         os.makedirs(config.CONFIG_TORCHSIM_LOG_PATH, exist_ok=True)
         stem = os.path.join(config.CONFIG_TORCHSIM_LOG_PATH, _stamp())
@@ -116,17 +119,19 @@ class TOGSimProcess():
         except OSError as e:
             logger.warning(f"[TOGSim] Failed to clean up FIFOs: {e}")
 
-    def _send_command(self, command_type, device_index, stream_index, tog_path="", attribute_path="", timestamp=0):
-        """Write one command (LAUNCH_KERNEL or DEVICE_SYNC) to TOGSim's FIFO. Returns its kernel id.
-        tog_path is the kernel-dir handle TOGSim derives tog.so from; both paths are empty for DEVICE_SYNC."""
+    def _send_command(self, command_type, device_index, stream_index, tog_path="", attribute_path="", timestamp=0,
+                      kernel_id=None):
+        """Write one command of TOGSim's stream to its FIFO, for `kernel_id` or a new one. Returns that id. tog_path is
+        the kernel-dir handle TOGSim derives tog.so from; both paths are empty for a command that launches nothing."""
         if self.process is None:
             raise RuntimeError("[TOGSim] Simulator process is not running")
 
         if self.process.poll() is not None:
             raise RuntimeError("[TOGSim] Simulator process has terminated")
 
-        kernel_id = self._next_kernel_id
-        self._next_kernel_id += 1
+        if kernel_id is None:
+            kernel_id = self._next_kernel_id
+            self._next_kernel_id += 1
 
         command = f"{command_type},{kernel_id},{device_index},{stream_index},{tog_path},{attribute_path},{timestamp}"
 
@@ -173,10 +178,17 @@ class TOGSimProcess():
             raise RuntimeError(f"TOGSim Simulator exited with status {status}: the session did not run "
                                f"every kernel it was sent, and the Simulator's own output says why")
 
-    def launch_kernel(self, device_index, stream_index, tog_path, attribute_path, timestamp=0):
-        """Queue one kernel on `stream_index` at `timestamp` ns. Returns its kernel id; TOGSim derives
-        tog.so from tog_path's directory."""
-        return self._send_command("LAUNCH_KERNEL", device_index, stream_index, tog_path, attribute_path, timestamp)
+    def launch_kernel(self, device_index, stream_index, tog_path, attribute_path, timestamp=0, asynchronous=False):
+        """Queue one kernel on `stream_index` at `timestamp` ns, beside those queued after it where `asynchronous`.
+        Returns its kernel id; TOGSim derives tog.so from tog_path's directory."""
+        command = "LAUNCH_KERNEL_ASYNC" if asynchronous else "LAUNCH_KERNEL"
+        if asynchronous:
+            require_command(config.togsim_simulator(self.base_dir), command)
+        return self._send_command(command, device_index, stream_index, tog_path, attribute_path, timestamp)
+
+    def join_kernel(self, device_index, stream_index, kernel_id):
+        """Hold what is queued next on `stream_index` until its asynchronous kernel `kernel_id` has ended."""
+        self._send_command("JOIN_KERNEL", device_index, stream_index, "-", "-", kernel_id=kernel_id)
 
     def device_synchronize(self, device_index):
         """Queue a DEVICE_SYNC for every stream of `device_index`. Returns its command id."""
@@ -302,6 +314,16 @@ def require_version(bin):
             f"{bin} reports {shown}; the compiler writes TOGs and records for TOGSim "
             f"{'.'.join(map(str, need))}, so the timing path needs that or newer of the same major. "
             f"Rebuild TOGSIM_DIR")
+
+
+@functools.cache
+def require_command(bin, command):
+    """Refuse a Simulator whose command streams do not take `command`, which it would report and skip; one before
+    TOGSim 2.3.0 has no --commands and takes only LAUNCH_KERNEL and DEVICE_SYNC."""
+    got = subprocess.run([bin, "--commands"], capture_output=True, text=True)
+    if got.returncode or command not in got.stdout.split():
+        raise RuntimeError(f"{bin} takes no {command}, which a graph that prefetches into the scratchpad needs: "
+                           f"TOGSim 2.3.0 or newer. Rebuild TOGSIM_DIR")
 
 
 def _stamp():

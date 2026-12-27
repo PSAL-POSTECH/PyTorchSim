@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 from torch.library import wrap_triton
 from torch._inductor.runtime.runtime_utils import ceildiv, is_power_of_2, next_power_of_2
+from torch.utils.flop_counter import register_flop_formula
 
 from pytorchsim import config
 from pytorchsim.frontend.decomposition.matmul import summed_products
@@ -65,6 +66,14 @@ class FusedSDPA(NpuLowering):
 
 
 FUSED_SDPA = FusedSDPA()
+
+
+@register_flop_formula(torch.ops.aten._scaled_dot_product_fused_attention_overrideable)
+def _sdpa_flops(query, key, value, *args, out_shape=None, **kwargs):
+    """Query by key and scores by value, a multiply and an add an element; a KV head serves each of its query heads,
+    so upstream's sdpa_flop, which wants as many heads in both, does not count it."""
+    B, Hq, L, D = query
+    return 2 * B * Hq * L * key[-2] * (D + value[-1])
 
 
 def _one_row(query, key, value, attn_bias, scale):

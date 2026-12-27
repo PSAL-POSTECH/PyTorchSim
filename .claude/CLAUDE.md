@@ -104,6 +104,8 @@ the rest and builds the fastest. Inductor's own conv templates keep their first 
   while it holds them, else the largest power of two left, and the axis loops inside the program. The lane axis
   takes what is left of a lane times `vector_lanes`; every block is within Triton's `TRITON_MAX_TENSOR_NUMEL`.
   A reduction is persistent when its axes fit whole.
+  In a reduction kernel the lane axis is instead the one its widest read steps by least in memory (`minor_axis`),
+  XLA's row-major lane dimension and the one PTB's anchor-layouts takes, reduced or not; the other axes fill one lane.
 - **Smaller blocks.** The buffers the compiler adds (a scan's, a cast's) are not in that count, so a kernel can
   overflow. Its source is also generated at the blocks of half a lane, a quarter, and so on (`block_plans`), and
   `inductor/first_fit.py` builds the first that fits, in the process that compiles it. They are sources, not

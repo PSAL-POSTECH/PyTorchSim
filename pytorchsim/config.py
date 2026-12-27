@@ -85,6 +85,16 @@ def machine_cores():
     return int(_machine_file()[0].get("num_cores", 1))
 
 
+def machine_dram_bandwidth():
+    """The machine's peak DRAM bytes a second, as TOGSim reads it from the Ramulator file the machine file names: the
+    transfer rate (timing[0], MT/s) by the width of every channel, each of an HBM's holding its pseudo channels."""
+    raw, path = _machine_file()
+    with open(os.path.join(os.path.dirname(path), raw["ramulator_config_path"])) as f:
+        dram = yaml.safe_load(f)["memory_system"]["controllers"][0]["dram"]
+    channels = raw["dram_channels"] * (dram["org"]["count"][1] if dram["impl"] in ("HBM2", "HBM3") else 1)
+    return dram["timing"][0] * 1e6 * dram["channel_width"] / 8 * channels
+
+
 def run_setting_source(name):
     """Where a run setting's value comes from: "env", "machine" or "default"."""
     env = RUN_SETTINGS[name][0]

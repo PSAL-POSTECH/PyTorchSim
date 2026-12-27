@@ -1,6 +1,7 @@
 """The TOGSim session, which torch.npu re-exports: TOGSimulator, one process for a block, the launches queued on it
 at launch_context's stream and timestamp (each launch is simulated alone outside one); synchronize, which asks it."""
 
+import contextlib
 import os
 import threading
 
@@ -31,12 +32,45 @@ def synchronize(device=None):
 
 def launch_kernel(tog_path, attribute_path):
     """Queue a launch of `tog_path` on the open TOGSim session, on the current device, at the launch context's
-    stream index and timestamp."""
+    stream index and timestamp; beside those queued after it inside launch_asynchronous."""
     sim = get_tog_simulator()
     if sim is None:
         raise RuntimeError("[torch.npu] no TOGSim session is open: launch inside `with torch.npu.TOGSimulator()`")
     stream_index, timestamp = get_launch_context()
-    sim.launch_kernel(torch.npu.current_device(), stream_index, tog_path, attribute_path, timestamp)
+    name = getattr(_launch_context, "asynchronous", None)
+    kernel_id = sim.launch_kernel(torch.npu.current_device(), stream_index, tog_path, attribute_path, timestamp,
+                                  asynchronous=name is not None)
+    if name is not None:
+        sim.asynchronous[name] = kernel_id
+    if getattr(_launch_context, "apart", False):
+        sim.apart.add(kernel_id)
+
+
+def join_kernel(name):
+    """Hold what is queued next on the launch context's stream of the open session until the launch made inside
+    launch_asynchronous(name) has ended."""
+    sim = get_tog_simulator()
+    sim.join_kernel(torch.npu.current_device(), get_launch_context()[0], sim.asynchronous.pop(name))
+
+
+@contextlib.contextmanager
+def launch_asynchronous(name):
+    """Launches of the block run beside those queued after them until join_kernel(name); None: they do not."""
+    before, _launch_context.asynchronous = getattr(_launch_context, "asynchronous", None), name
+    try:
+        yield
+    finally:
+        _launch_context.asynchronous = before
+
+
+@contextlib.contextmanager
+def launch_apart(apart=True):
+    """Launches of the block are made before the program they serve: the session counts their cycles apart."""
+    before, _launch_context.apart = getattr(_launch_context, "apart", False), apart
+    try:
+        yield
+    finally:
+        _launch_context.apart = before
 
 
 class TOGSimulator:
@@ -59,7 +93,8 @@ class TOGSimulator:
         return self._backend
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Synchronize the device in TOGSim, shut it down, then print the session's cycles in one line."""
+        """Synchronize the device in TOGSim, shut it down, then print the session's cycles, and the
+        program's without those of its launches made apart."""
         try:
             self._backend.device_synchronize(torch.npu.current_device())
             self._backend.shutdown()
@@ -73,6 +108,11 @@ class TOGSimulator:
             result = self._backend.read_result(self._backend.result_path)
             print(f"[TOGSim] session simulated: {result['total_cycles']} cycles, "
                   f"{len(result.get('kernels', []))} launches ({self._backend.result_path})", flush=True)
+            apart = [k["finished"] - k["started"] for k in result.get("kernels", ())
+                     if k["kernel_id"] in self._backend.apart]
+            if apart:
+                print(f"[TOGSim] program: {result['total_cycles'] - sum(apart)} cycles without the {sum(apart)} of "
+                      f"{len(apart)} launches before it, its cross-program prefetch", flush=True)
         return False
 
 

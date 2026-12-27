@@ -24,7 +24,7 @@ from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor import graph_memory
+from pytorchsim.frontend.inductor import memory_space_assignment
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
@@ -201,7 +201,7 @@ class NpuScheduling(TritonScheduling):
         pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
         minor = minor_axis(kernel_features.reduction_nodes(), lengths, machine.vector_lanes)
         plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes, minor)
-        for block in graph_memory.over_lanes(plans, pieces, machine.vector_lanes):
+        for block in memory_space_assignment.over_lanes(plans, pieces, machine.vector_lanes):
             kwargs = {**kernel_kwargs, "npu_split": npu_split}
             if kernel_features.is_reduction():
                 persistent = kwargs.setdefault("override_persistent_reduction", all(
@@ -217,7 +217,8 @@ class NpuScheduling(TritonScheduling):
         """Upstream's, for the kernel and its smaller ones; one that would not take the kernel's own launch (other
         arguments, or another buffer kept inside the kernel) is dropped. No output is written in place of an input where
         the kernel has tensors in both memories: an argument is in one."""
-        in_place = inductor_config.inplace_buffers and graph_memory.in_one_memory()
+        in_place = inductor_config.inplace_buffers and memory_space_assignment.in_one_memory(
+            V.graph.scheduler.current_node)
         with inductor_config.patch(inplace_buffers=in_place):
             super().codegen_node_schedule_with_kernel(node_schedule, kernel)
         smaller, kernel.smaller = getattr(kernel, "smaller", ()), []

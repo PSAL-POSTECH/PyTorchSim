@@ -13,6 +13,7 @@ from filelock import FileLock
 
 from pytorchsim import config
 from pytorchsim.simulator import functional, timing, wallclock
+from pytorchsim.simulator.timing import session
 
 logger = config.setup_logger()
 
@@ -44,9 +45,18 @@ def benchmark(benchmarker, fn, *, warmup, rep, **kwargs):
     return sum(cycles) * 1e-6 if cycles else float("inf")
 
 
-def name_launch(names):
-    """The generated wrapper's line before a Triton kernel's call: {parameter: buffer} of the launch that follows."""
-    _named[:] = [names]
+def name_launch(names, cross_program_prefetch=False, asynchronous=None):
+    """The generated wrapper's line before a Triton kernel's call: {parameter: buffer} of the launch that follows,
+    whether it loads what the program finds on chip, so its cycles are counted apart from the program's, and, where it
+    runs beside the launches after it, the name join_launch waits for it by."""
+    _named[:] = [(names, cross_program_prefetch, asynchronous)]
+
+
+def join_launch(name):
+    """The generated wrapper's line before the call of a kernel that needs asynchronous launch `name` done: TOGSim's
+    session waits for it. Outside a session every launch has ended when it returns."""
+    if config.pytorchsim_timing_mode and session.get_tog_simulator() is not None:
+        session.join_kernel(name)
 
 
 def run_launch(binary, kernel_object, grid, args, artifacts=None):
@@ -60,7 +70,7 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
     if getattr(_MEASURED, "cycles", None) is not None:
         _MEASURED.cycles.append(_measure(workdir, meta, args))
         return None
-    named = _named.pop() if _named else {}
+    named, cross_program_prefetch, asynchronous = _named.pop() if _named else ({}, False, None)
     names = [named.get(p) for p in meta["call_params"]]
     kernel_name = manifest["name"]
     if config.pytorchsim_functional_mode:
@@ -75,7 +85,8 @@ def run_launch(binary, kernel_object, grid, args, artifacts=None):
         logger.warning("[timing] %s: timing mode is off, so no cycles are reported", kernel_name)
         return None
     _store_meta(workdir, meta, args, names)
-    result = timing.run(workdir, meta, args, names)
+    with session.launch_apart(cross_program_prefetch), session.launch_asynchronous(asynchronous):
+        result = timing.run(workdir, meta, args, names)
     if result is None:
         logger.info("[TOGSim] %s queued on the open TOGSimulator; the stream's cycles are reported "
                     "when the simulator closes", kernel_name)

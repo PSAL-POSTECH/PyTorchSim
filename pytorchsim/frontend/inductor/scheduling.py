@@ -67,11 +67,46 @@ def blocks(lengths, lane, lanes):
     return {**dict.fromkeys(prefixes[:at], 1), **out}
 
 
-def block_plans(lengths, lane, lanes):
-    """`blocks` of a lane of `lane` elements, then of half as many, and so on to one: each different plan once."""
+def minor_axis(nodes, lengths, lanes):
+    """The axis of `lengths` the lanes take in the reductions `nodes`, as XLA lays a reduce's operand: the one the widest
+    read steps by least in memory (row-major, a reduced axis no exception), of at least lanes / 4 elements; or None."""
+    axes = [p for p, n in lengths.items() if n != 1]
+    widest, minor = 0, None
+    for body in (n._body.merge_loops() for n in nodes):
+        loops = [(v, n) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns) if n != 1]
+        if [n for _, n in loops] != [lengths[p] for p in axes] or not all(isinstance(lengths[p], int) for p in axes):
+            continue
+        for index in body.get_read_exprs():
+            strides = V.graph.sizevars.stride_vars(index, [v for v, _ in loops])
+            read = [(s, p) for s, p in zip(strides, axes) if s != 0]
+            width = math.prod(lengths[p] for _, p in read)
+            if width > widest and all(s.is_Integer for s, _ in read):
+                widest = width
+                minor = next((p for _, p in sorted(read) if lengths[p] * 4 >= lanes), None)
+    return minor
+
+
+def minor_blocks(lengths, minor, lane, lanes):
+    """`blocks` with the lanes on the axis `minor`: a reduction whole over them (each lane reduces its share, the lanes'
+    partials are folded once), any other axis one element a lane; every other axis innermost-out within one lane; then
+    what is left to `minor`."""
+    whole = next_power_of_2(lengths[minor])
+    room = last_power_of_2(max(min(lane * lanes, TRITON_MAX_TENSOR_NUMEL), 1))
+    out = {minor: min(whole, room if prefix_is_reduction(minor) else lanes)}
+    budget = max(min(lane * lanes // max(out[minor], lanes), room // out[minor]), 1)
+    for prefix in reversed([p for p in lengths if p != minor]):
+        out[prefix] = min(next_power_of_2(lengths[prefix]), last_power_of_2(budget))
+        budget //= out[prefix]
+    out[minor] = min(whole, out[minor] * last_power_of_2(budget))
+    return {p: out[p] for p in lengths}
+
+
+def block_plans(lengths, lane, lanes, minor=None):
+    """`blocks`, or `minor_blocks` of the axis `minor`, of a lane of `lane` elements, then of half as many, and so on to
+    one: each different plan once."""
     plans = []
     while lane >= 1:
-        plan = blocks(lengths, lane, lanes)
+        plan = minor_blocks(lengths, minor, lane, lanes) if minor else blocks(lengths, lane, lanes)
         if plan not in plans:
             plans.append(plan)
         lane //= 2
@@ -164,7 +199,8 @@ class NpuScheduling(TritonScheduling):
         self.kernel_type.apply_feature_required_overrides(kernel_features, kernel_kwargs)
         kernels = []
         pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
-        plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes)
+        minor = minor_axis(kernel_features.reduction_nodes(), lengths, machine.vector_lanes)
+        plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes, minor)
         for block in graph_memory.over_lanes(plans, pieces, machine.vector_lanes):
             kwargs = {**kernel_kwargs, "npu_split": npu_split}
             if kernel_features.is_reduction():

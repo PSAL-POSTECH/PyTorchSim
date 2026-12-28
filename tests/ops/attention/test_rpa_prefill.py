@@ -1,6 +1,6 @@
 """torchsim::rpa_prefill on the npu against its aten math on the CPU: vLLM TPU's prefill step (ragged paged attention v3's
 mixed case from an empty cache), the output, the whole cache after the write, and that the kernel took the call.
-Cases: gqa8 (64 query heads, Llama-3.1-70B), gqa4 (32, 8B), short (200 of 256 tokens live); [case ...] or all."""
+Cases: gqa8 (64 query heads, Llama-3.1-70B), gqa4 (32, 8B), short (200 of 256 tokens), long (512); [case ...] or all."""
 import os
 import sys
 
@@ -13,7 +13,7 @@ from pytorchsim.frontend.inductor.triton_kernels.ragged_paged_attention_prefill 
 
 device = torch.device("npu:0")
 
-CASES = {"gqa8": (64, 128, 128), "gqa4": (32, 128, 128), "short": (32, 256, 200)}
+CASES = {"gqa8": (64, 128, 128), "gqa4": (32, 128, 128), "short": (32, 256, 200), "long": (64, 512, 512)}
 HKV, D, PAGE = 8, 128, 16
 
 

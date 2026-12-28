@@ -1,6 +1,6 @@
 """A kernel's triton_meta["backend_options"], which Inductor hands to PTB's Triton backend: the JSON spec of what
-the Triton IR does not say (tensors' roles, dtypes and spans, grid, grid rule, launch axes, scalars, what stays
-on chip), the TOG flag, the machine file and, on the host device, the host lowering; TemplateMeta adds them to a
+the Triton IR does not say (tensors' roles, dtypes, spans, sizes, strides and memory, grid, grid rule, launch axes,
+scalars), the TOG flag, the machine file and, on the host device, the host lowering; TemplateMeta adds them to a
 template kernel."""
 
 import json
@@ -15,11 +15,12 @@ from pytorchsim.frontend.inductor import graph_memory
 
 def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=(), scalar_values=None):
     """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as mutated is
-    inout, another in or out by the kernel's buffers; its span is its layout's storage size. on_chip is graph_memory's.
+    inout, another in or out by the kernel's buffers; its memory is graph_memory's, asked of every buffer
+    an argument is (one written in place of another is both).
     A tensor passed by value (a CPU scalar) is a scalar of the kernel, not a tensor of the spec."""
     buffers = kernel.args
     signature = (kernel.triton_meta or {}).get("signature", {})
-    args, placed = [], []
+    tensors, placed = [], []
     for arg in buffers.python_argdefs()[2]:
         if not isinstance(arg, TensorArg) or not str(signature.get(arg.name, "*")).startswith("*"):
             continue
@@ -27,26 +28,28 @@ def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=()
             role = "inout"
         else:
             role = "in" if arg.buffer in buffers.input_buffers else "out"
-        args.append(tensor_arg(role, V.graph.get_buffer(arg.buffer).get_layout()))
-        placed.append((arg.buffer, role))
-    return options(args, grid, parallel_axes, grid_rule, scalar_values, graph_memory.on_chip(placed))
+        tensors.append((role, V.graph.get_buffer(arg.buffer).get_layout()))
+        inplaced = buffers.inplace_buffers.get(arg.buffer)
+        placed.append((inplaced.other_names if inplaced else (arg.buffer,), role))
+    args = [tensor_arg(role, layout, memory)
+            for (role, layout), memory in zip(tensors, graph_memory.memories(placed))]
+    return options(args, grid, parallel_axes, grid_rule, scalar_values)
 
 
-def tensor_arg(role, layout, view=False):
-    """A tensor of the spec: its role (in, out, inout), dtype and storage span in elements, `layout`'s storage
-    size, or for a `view` handed to a launch at its first element, its span from there."""
+def tensor_arg(role, layout, memory=graph_memory.DRAM, view=False):
+    """A tensor of the spec: its role (in, out, inout), dtype, storage span in elements (`layout`'s storage size, or
+    for a `view` handed to a launch at its first element, its span from there), the memory it is in, its sizes and
+    its strides."""
     span = compute_required_storage_length(layout.size, layout.stride, 0) if view else layout.storage_size()
-    return {"role": role, "dtype": str(layout.dtype).removeprefix("torch."),
-            "shape": [int(V.graph.sizevars.optimization_hint(span))]}
+    ints = lambda values: [int(V.graph.sizevars.optimization_hint(v)) for v in values]
+    return {"role": role, "dtype": str(layout.dtype).removeprefix("torch."), "shape": ints([span]),
+            "memory": memory, "sizes": ints(layout.size), "strides": ints(layout.stride)}
 
 
-def options(args, grid, parallel_axes, grid_rule, scalar_values=None, on_chip=()):
-    """The options of a kernel whose tensors are `args` (tensor_arg's), launched over `grid`; `on_chip`, the
-    indices of the args it keeps in the scratchpad, is stated only when some argument stays on chip."""
+def options(args, grid, parallel_axes, grid_rule, scalar_values=None):
+    """The options of a kernel whose tensors are `args` (tensor_arg's), launched over `grid`."""
     spec = {"args": args, "grid": [int(g) for g in grid], "grid_rule": grid_rule,
             "parallel_axes": list(parallel_axes), "extra": {"scalar_values": scalar_values or {}}}
-    if on_chip:
-        spec["on_chip"] = list(on_chip)
     return {"pytorchsim_spec": json.dumps(spec), "pytorchsim_tog": bool(config.pytorchsim_timing_mode),
             "pytorchsim_target": config.CONFIG_MACHINE_FILE,
             "pytorchsim_lowering": "host" if config.pytorchsim_functional_device == "host" else ""}

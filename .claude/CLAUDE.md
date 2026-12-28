@@ -16,7 +16,7 @@ The PyTorch side runs on torch 2.15: the device and its DeviceInterface, the pre
 npu's own decompositions, the post-grad passes (npu's `device_custom_pass`), the extern refusal, the ops npu lowers
 itself, the configs its mm and conv templates are offered and the choice among mm's tiles, the scheduling and
 generated kernel (`NpuScheduling`, `NpuKernel`; `NpuWrapperCodegen`), and the path from a compiled graph to a run:
-each generated, template and `wrap_triton` kernel's spec to the compiler, with the buffers its graph keeps on chip,
+each generated, template and `wrap_triton` kernel's spec to the compiler, with the memory each of its tensors is in,
 the launcher, and a TOGSim session (`torch.npu.TOGSimulator`). A generated kernel takes one fixed block per axis:
 nothing chooses among its blocks.
 
@@ -24,8 +24,8 @@ nothing chooses among its blocks.
 
 A kernel reaches the compiler through Inductor's own channel, `triton_meta["backend_options"]`, which
 `CachingAutotuner` merges into `triton.compile`'s options. `inductor/backend_options.py` builds them while the graph
-is live: `pytorchsim_spec` (JSON: each tensor's role, dtype and storage span, the grid, `grid_rule`, the launch
-axes, the scalars and `on_chip`), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the
+is live: `pytorchsim_spec` (JSON: each tensor's role, dtype, storage span, memory, sizes and strides, the
+grid, `grid_rule`, the launch axes and the scalars), `pytorchsim_tog` (timing mode) and `pytorchsim_target` (the
 machine file).
 
 - **Generated kernel.** `NpuKernel.inductor_meta_per_kernel`, at the call upstream makes once `triton_meta` is set:
@@ -52,10 +52,11 @@ machine file).
 - **Graph-level memory.** `inductor/graph_memory.py` plans, once per graph from the
   scheduler's final nodes, which buffers one npu kernel writes and later ones read stay in the scratchpad (XLA's
   memory space assignment): taken by saved DMAs over interval length while the lane bytes held at every kernel fit
-  the compiler's resident budget (`contract/scratchpad.resident_lane_bytes`, `resident_budget`). Readers state such
-  a buffer in `on_chip`, and its producer too unless a reader moves DRAM (an extern call, a `wrap_triton` kernel,
-  another device) or the graph returns it; the TOG moves none of it, the binary still does. A choice benchmarked
-  while lowering states none.
+  the compiler's resident budget (`contract/scratchpad.argument_lane_bytes`, `resident_budget`). Such a buffer is in
+  the scratchpad for every kernel that touches it or for none: one that does not fit throughout, that the graph returns
+  or that some kernel moves by DRAM (an extern call, a `wrap_triton` kernel, another device, an access that is no
+  view of the buffer's one layout: `is_view`) is in DRAM. Each tensor of a spec states its `memory`; a choice
+  benchmarked while lowering has all in DRAM.
 
 A kernel with no fixed grid (a split scan) carries no spec and stops at its launch. The options are part of the
 generated source, so `NPUChoices.uuid` (Inductor's cache key) states the machine file, its contents and the timing

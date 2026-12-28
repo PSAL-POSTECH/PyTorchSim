@@ -21,6 +21,7 @@ from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor import graph_memory
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
@@ -124,8 +125,9 @@ class NpuScheduling(TritonScheduling):
         held = sum(V.graph.get_dtype(name).itemsize for name in kernel_features.buf_accesses())
         self.kernel_type.apply_feature_required_overrides(kernel_features, kernel_kwargs)
         kernels = []
-        for block in block_plans({p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()},
-                                 max(machine.spad_budget // held, 1), machine.vector_lanes):
+        pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
+        plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes)
+        for block in graph_memory.over_lanes(plans, pieces, machine.vector_lanes):
             kwargs = {**kernel_kwargs, "npu_split": npu_split}
             if kernel_features.is_reduction():
                 persistent = kwargs.setdefault("override_persistent_reduction", all(
@@ -139,11 +141,15 @@ class NpuScheduling(TritonScheduling):
 
     def codegen_node_schedule_with_kernel(self, node_schedule, kernel):
         """Upstream's, for the kernel and its smaller ones; one that would not take the kernel's own launch (other
-        arguments, or another buffer kept inside the kernel) is dropped."""
-        super().codegen_node_schedule_with_kernel(node_schedule, kernel)
+        arguments, or another buffer kept inside the kernel) is dropped. No output is written in place of an input where
+        the kernel has tensors in both memories: an argument is in one."""
+        in_place = inductor_config.inplace_buffers and graph_memory.in_one_memory()
+        with inductor_config.patch(inplace_buffers=in_place):
+            super().codegen_node_schedule_with_kernel(node_schedule, kernel)
         smaller, kernel.smaller = getattr(kernel, "smaller", ()), []
         for other in smaller:
-            super().codegen_node_schedule_with_kernel(node_schedule, other)
+            with inductor_config.patch(inplace_buffers=in_place):
+                super().codegen_node_schedule_with_kernel(node_schedule, other)
             if _launch(other) == _launch(kernel):
                 kernel.smaller.append(other)
             else:

@@ -1,6 +1,6 @@
 """Graph-level memory (pytorchsim/frontend/inductor/graph_memory.py): the plan `assign` makes of a schedule, and a
-compiled mm -> mm chain whose first kernel leaves its output on chip for the second, stated as on_chip in both
-specs, with no operand prefetched and the values unchanged. Breaks when the plan or its statement drifts."""
+compiled mm -> mm chain whose first kernel leaves its output in the scratchpad for the second, stated as its memory in
+both specs, with the values unchanged, read as it lies and turned. Breaks when the plan or its statement drifts."""
 import json
 import os
 import sys
@@ -20,23 +20,32 @@ K = graph_memory.Kernel
 def test_a_chain_keeps_each_output_for_the_next_kernel():
     ks = [K("a", ("b0",), ("x",)), K("b", ("b1",), ("b0", "w")), K("c", ("b2",), ("b1",))]
     plan = graph_memory.assign(ks, {"b0": 10, "b1": 10, "b2": 10}, 100, {"b2"})
-    assert plan.reads == {1: {"b0"}, 2: {"b1"}} and plan.writes == {0: {"b0"}, 1: {"b1"}}, plan
+    assert plan.held == {0: {"b0"}, 1: {"b0", "b1"}, 2: {"b1"}}, plan
 
 
-def test_a_graph_output_or_an_extern_reader_still_gets_its_dram_write():
-    ks = [K("a", ("t", "u"), ("x",)), K("ext", ("v",), ("t",), on_chip=False), K("c", ("o",), ("t", "u", "v"))]
+def test_a_graph_output_or_what_an_extern_kernel_reads_is_in_dram_for_all():
+    ks = [K("a", ("t", "u"), ("x",)), K("ext", ("v",), ("t",), frozenset({"t", "v"})), K("c", ("o",), ("t", "u", "v"))]
     plan = graph_memory.assign(ks, {"t": 10, "u": 10, "v": 10, "o": 10}, 100, {"u", "o"})
-    assert plan.reads == {2: {"t", "u"}} and not plan.writes, plan
+    assert not plan.held and not plan.intervals, plan
 
 
-def test_an_interval_that_does_not_fit_is_cut_to_the_readers_that_do():
+def test_a_buffer_that_does_not_fit_throughout_is_in_dram_for_all():
     ks = [K("a", ("t",), ("x",)), K("b", ("m",), ("t",)), K("c", ("n",), ("m",)), K("d", ("o",), ("t", "n"))]
     plan = graph_memory.assign(ks, {"t": 25, "m": 70, "n": 10, "o": 10}, 100, {"o"})
-    assert plan.intervals["t"] == (0, 1) and plan.intervals["m"] == (1, 2), plan.intervals
-    assert "t" not in plan.writes.get(0, ()) and plan.reads[1] == {"t"}, plan
+    assert plan.intervals == {"m": (1, 2), "n": (2, 3)}, plan.intervals
+    assert plan.held == {1: {"m"}, 2: {"m", "n"}, 3: {"n"}}, plan
 
 
-def test_a_compiled_chain_states_on_chip():
+def test_a_compiled_chain_states_the_scratchpad():
+    _chain(lambda y: y)
+
+
+def test_a_compiled_chain_that_turns_the_result_states_the_scratchpad():
+    _chain(lambda y: y.T)
+
+
+def _chain(view):
+    """relu(x @ w1), seen through `view`, times w2: its values, and the memories its two kernels state."""
     specs = []
     real = backend_options.backend_options
 
@@ -48,16 +57,15 @@ def test_a_compiled_chain_states_on_chip():
 
     g = torch.Generator().manual_seed(0)
     x, w1, w2 = (torch.randn(128, 128, generator=g, dtype=torch.bfloat16) for _ in range(3))
-    fn = lambda x, w1, w2: torch.relu(x @ w1) @ w2  # noqa: E731
+    fn = lambda x, w1, w2: view(torch.relu(x @ w1)) @ w2  # noqa: E731
     torch._dynamo.reset()
     with mock.patch.object(kernel, "backend_options", record), \
             mock.patch.object(backend_options, "backend_options", record), \
             inductor_config.patch(force_disable_caches=True):
         got = torch.compile(fn, dynamic=False)(*[t.to("npu:0") for t in (x, w1, w2)])
-    want = (torch.relu(x.float() @ w1.float()).bfloat16().float() @ w2.float()).bfloat16()
+    want = (view(torch.relu(x.float() @ w1.float()).bfloat16().float()) @ w2.float()).bfloat16()
     torch.testing.assert_close(got.cpu(), want, rtol=5e-2, atol=5e-2)
-    kept = [{s["args"][i]["role"] for i in s.get("on_chip", ())} for s in specs]
-    assert all("graph_prefetch" not in s for s in specs), specs
+    kept = [{a["role"] for a in s["args"] if a["memory"] == "scratchpad"} for s in specs]
     assert {"out"} in kept and {"in"} in kept and kept[-1] == {"in"}, kept
 
 

@@ -97,10 +97,10 @@ def copy_inputs(kernels, plan, lane_bytes, capacity, inputs, ahead=KERNELS_AHEAD
 
 
 def copies_ahead():
-    """Whether graphs compiled now copy their inputs ahead: a timed run on a Simulator that takes the commands. With
-    any other an input stated in on_chip would be read for nothing."""
+    """Whether graphs compiled now copy their inputs ahead: a timed run on a Simulator that runs a kernel beside
+    those behind it. With any other an input stated in on_chip would be read for nothing."""
     from pytorchsim.simulator.timing import togsim
-    return bool(config.pytorchsim_timing_mode) and togsim.takes("COPY_START")
+    return bool(config.pytorchsim_timing_mode) and togsim.takes("LAUNCH_KERNEL_ASYNC")
 
 
 def copies_with(node):

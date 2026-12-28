@@ -1,6 +1,6 @@
 """A graph's inputs copied ahead of their readers (graph_memory.copy_inputs, simulator/timing/copy_ahead.py): what the
 plan copies and when, and a compiled mm -> mm chain whose second weight is copied beside the first kernel where the
-Simulator takes the copy commands and is left in DRAM where it does not, the values unchanged."""
+Simulator takes asynchronous kernels and is left in DRAM where it does not, the values unchanged."""
 import os
 import sys
 from unittest import mock
@@ -49,15 +49,16 @@ def test_a_compiled_chain_starts_the_copy_and_waits_for_it():
     want = (torch.relu(x.float() @ w1.float()).bfloat16().float() @ w2.float()).bfloat16()
     torch.testing.assert_close(got.cpu(), want, rtol=5e-2, atol=5e-2)
     said = [line.split(",")[0] for line in sim.trace_log.splitlines() if not line.startswith("#")]
-    copied = ["COPY_START", "LAUNCH_KERNEL", "COPY_DONE", "LAUNCH_KERNEL", "DEVICE_SYNC"]
-    want = copied if togsim.takes("COPY_START") else [c for c in copied if not c.startswith("COPY")]
+    copied = ["LAUNCH_KERNEL_ASYNC", "LAUNCH_KERNEL", "JOIN_KERNEL", "LAUNCH_KERNEL", "DEVICE_SYNC"]
+    plain = ["LAUNCH_KERNEL", "LAUNCH_KERNEL", "DEVICE_SYNC"]
+    want = copied if togsim.takes("LAUNCH_KERNEL_ASYNC") else plain
     assert said == want, said
 
 
 def test_a_simulator_that_does_not_list_its_commands_is_sent_no_copy():
     old = mock.Mock(returncode=1, stdout="")
     with mock.patch.object(togsim, "_COMMANDS", {}), mock.patch.object(togsim.subprocess, "run", return_value=old):
-        assert togsim.takes("LAUNCH_KERNEL") and not togsim.takes("COPY_START")
+        assert togsim.takes("LAUNCH_KERNEL") and not togsim.takes("LAUNCH_KERNEL_ASYNC")
 
 
 def test_the_cache_key_states_whether_inputs_are_copied():

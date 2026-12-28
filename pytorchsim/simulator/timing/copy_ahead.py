@@ -29,7 +29,7 @@ def start(tensors):
             logger.info("[TOGSim] %s of %s simulated: %d cycles", NAME, list(t.shape), result["total_cycles"])
             continue
         stream, timestamp = torch.npu.get_launch_context()
-        _UNDER_WAY[id(sim), t.data_ptr()] = sim.start_copy(torch.npu.current_device(), stream, tog, timestamp)
+        _UNDER_WAY[id(sim), t.data_ptr()] = sim.launch_kernel_async(torch.npu.current_device(), stream, tog, timestamp)
 
 
 def wait(sim, args):
@@ -39,7 +39,7 @@ def wait(sim, args):
     for a in args:
         copy = _UNDER_WAY.pop((id(sim), a.data_ptr()), None) if torch.is_tensor(a) else None
         if copy is not None:
-            sim.wait_copy(torch.npu.current_device(), torch.npu.get_launch_context()[0], copy)
+            sim.join_kernel(torch.npu.current_device(), torch.npu.get_launch_context()[0], copy)
 
 
 def _launch_files(tensor):

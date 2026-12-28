@@ -58,9 +58,10 @@ machine file).
   while lowering states none.
 - **Inputs read ahead.** In timing mode the same plan copies a graph's inputs (its weights) into what is left of the
   budget, `KERNELS_AHEAD` kernels before their first reader, which states them in `on_chip`: the wrapper calls
-  `simulator/timing/copy_ahead.start` before that kernel, a tile graph that only loads, sent to TOGSim as `COPY_START`
-  to run beside the kernels after it, and the reader's launch waits for it (`COPY_DONE`). Only where the Simulator
-  lists those commands (`togsim.takes`, `Simulator --commands`); with any other, inputs stay in DRAM.
+  `simulator/timing/copy_ahead.start` before that kernel, a tile graph that only loads, sent to TOGSim as
+  `LAUNCH_KERNEL_ASYNC` to run beside the kernels after it, and the reader's launch waits for it (`JOIN_KERNEL`). Only
+  where the Simulator lists those commands (`togsim.takes`, `Simulator --commands`: TOGSim 2.3.0 on); with any other,
+  inputs stay in DRAM.
 - **Laid-out weights.** `inductor/weight_layout.py` compiles an inference graph over channels-last copies of its
   convolutions' weights, made on the host at the first call and outside simulated time, again where a weight changed.
 

@@ -181,14 +181,14 @@ class TOGSimProcess():
         tog.so from tog_path's directory."""
         return self._send_command("LAUNCH_KERNEL", device_index, stream_index, tog_path, attribute_path, timestamp)
 
-    def start_copy(self, device_index, stream_index, tog_path, timestamp=0):
-        """Queue a copy, a tile graph that only loads: it starts when what is queued before it has ended and runs
-        beside what is queued after it. Returns its kernel id, which wait_copy takes."""
-        return self._send_command("COPY_START", device_index, stream_index, tog_path, "", timestamp)
+    def launch_kernel_async(self, device_index, stream_index, tog_path, timestamp=0):
+        """Queue a kernel that starts when what is queued before it has ended and runs beside what is queued after
+        it. Returns its kernel id, which join_kernel takes."""
+        return self._send_command("LAUNCH_KERNEL_ASYNC", device_index, stream_index, tog_path, "", timestamp)
 
-    def wait_copy(self, device_index, stream_index, copy):
-        """Hold what `stream_index` queues after this until the copy of kernel id `copy` has ended."""
-        self._send_command("COPY_DONE", device_index, stream_index, kernel_id=copy)
+    def join_kernel(self, device_index, stream_index, kernel_id):
+        """Hold what `stream_index` queues after this until its asynchronous kernel `kernel_id` has ended."""
+        self._send_command("JOIN_KERNEL", device_index, stream_index, kernel_id=kernel_id)
 
     def device_synchronize(self, device_index):
         """Queue a DEVICE_SYNC for every stream of `device_index`. Returns its command id."""

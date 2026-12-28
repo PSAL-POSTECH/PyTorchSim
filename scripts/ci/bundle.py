@@ -430,7 +430,6 @@ SPEC = KernelSpec(
     grid={grid!r},
     parallel_axes={parallel_axes!r},
     grid_rule={grid_rule!r},
-    on_chip={on_chip!r},
     reference=reference,
     make_inputs=make_inputs,
     extra={{"scalar_args": {scalar_decls!r},
@@ -445,8 +444,8 @@ def recorded_file(kernel_name):
 
 def copy_kernel(launch, dest):
     """The launch's kernel files into `dest`: its module, and a spec file written from the kernel object the
-    compiler left (args, scalars, constexprs, grid, axes) and the spec Inductor passed it (grid rule, on-chip
-    args), the launch values of its runtime attribute sources and unset scalars beside them."""
+    compiler left (args, scalars, constexprs, grid, axes) and the spec Inductor passed it (grid rule), the launch
+    values of its runtime attribute sources and unset scalars beside them."""
     manifest = launch["manifest"]
     name = manifest["name"]
     tuner = launch["tuner"]
@@ -467,10 +466,11 @@ def copy_kernel(launch, dest):
     text = SPEC_TEMPLATE.format(
         name=name, spec_module=f"{compiler_bridge.COMPILER_PKG}.contract.kernel_spec", triton_module=triton_module,
         signature=signature, constexprs=constexprs, make_inputs_body=make_inputs_body,
-        args_body="\n".join(f"        Arg({a['name']!r}, {a['role']!r}, {a['dtype']!r}, {tuple(a['shape'])!r}),"
+        args_body="\n".join(f"        Arg({a['name']!r}, {a['role']!r}, {a['dtype']!r}, {tuple(a['shape'])!r}, "
+                            f"{a['memory']!r}, {tuple(a['sizes'])!r}, {tuple(a['strides'])!r}),"
                             for a in args),
         grid=tuple(manifest["grid"]), parallel_axes=tuple(manifest["abi"]["parallel_axes"]),
-        grid_rule=bool(spec.get("grid_rule", True)), on_chip=tuple(spec.get("on_chip", ())),
+        grid_rule=bool(spec.get("grid_rule", True)),
         scalar_decls=[(s["name"], s["ctype"]) for s in declared],
         scalar_values={s["name"]: s["default"] if s["default"] is not None else scalars[s["name"]]
                        for s in declared if s["default"] is not None or s["name"] in scalars})

@@ -9,6 +9,7 @@ from triton.language.extra.pytorchsim import lane_layout, layout_constraint
 from torch.library import wrap_triton
 from torch._inductor.runtime.runtime_utils import is_power_of_2, next_power_of_2
 
+from pytorchsim import config
 from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 from pytorchsim.frontend.inductor.triton_kernels import fits_scratchpad
 
@@ -54,9 +55,10 @@ class RaggedPagedAttentionPrefill(NpuLowering):
         BQ, BQC, BKVC = _mixed_blocks(G, T, page_indices.numel() // N * PS, PS)
         if L % BQ or L % BKVC or BKVC % PS or not is_power_of_2(BKVC):
             return Decline(f"query blocks of {BQ} and KV blocks of {BKVC} over a prompt of {L}, pages of {PS}")
-        if not fits_scratchpad(_tiles(G, BQ, BQC, BKVC, D, HKV)):
+        lanes = int(config.CONFIG_MACHINE.vector_lanes)
+        if not fits_scratchpad(_tiles(G, BQ, BQC, BKVC, D, HKV, lanes)):
             return Decline(f"query blocks of {BQ} and KV blocks of {BKVC} overrun the scratchpad budget")
-        return {"BQ": BQ, "BQC": BQC, "BKVC": BKVC}
+        return {"BQ": BQ, "BQC": BQC, "BKVC": BKVC, "LANES": lanes}
 
     def impl(self, plan, q, kv, kv_cache, kv_lens, page_indices, sm_scale):
         N = kv_lens.shape[0]
@@ -64,7 +66,7 @@ class RaggedPagedAttentionPrefill(NpuLowering):
         o = torch.empty_like(q)
         wrap_triton(_rpa_prefill_kernel)[(N, 1, 1)](
             q, kv, kv_cache, kv_lens, page_indices, o, HKV, T, G, D, T // N, kv_cache.shape[1],
-            page_indices.numel() // N, plan["BQ"], plan["BQC"], plan["BKVC"], sm_scale)
+            page_indices.numel() // N, plan["BQ"], plan["BQC"], plan["BKVC"], plan["LANES"], sm_scale)
         return o
 
 
@@ -100,10 +102,11 @@ def _refuse(q, kv, kv_cache, kv_lens, page_indices):
     return None
 
 
-def _tiles(G, BQ, BQC, BKVC, D, HKV):
-    """One query block's tiles: every head's q, the next block's, accumulator and output; every head's K, V and live V
-    and the next KV block's; and for the two heads in flight at once, each one's f32 scores, mask and probabilities."""
-    held = [(BQC * G, D, 2)] * 4 * (HKV * (BQ // BQC))
+def _tiles(G, BQ, BQC, BKVC, D, HKV, LANES):
+    """One query block's tiles: every head's q, the next block's, accumulator and output, its max, sum and decay; every
+    head's K, V and live V and the next KV block's; and for the two heads in flight at once, each one's f32 scores, mask
+    and probabilities."""
+    held = ([(BQC * G, D, 2)] * 4 + [(BQC * G, LANES, 2)] * 3) * (HKV * (BQ // BQC))
     return held + [(BKVC, D, 2)] * 5 * HKV + ([(BQC * G, BKVC, 4)] * 4 + [(BKVC, D, 2)]) * 2
 
 
@@ -121,12 +124,14 @@ def _rpa_queries(q_ptr, first, HKV: tl.constexpr, T: tl.constexpr, G: tl.constex
 
 
 @triton.jit
-def _rpa_empty(HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr):
-    """A query block's state before its first KV block: (max, sum, accumulator) tuples."""
+def _rpa_empty(HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr,
+               LANES: tl.constexpr):
+    """A query block's state before its first KV block: (max, sum, accumulator) tuples. A row's max, sum and decay are
+    LANES equal bf16 copies, as v3 keeps them."""
     ms, ls, accs = (), (), ()
     for i in tl.static_range(NC * HKV):
-        ms = ms + (tl.full((BQC * G,), -1.0e30, dtype=tl.bfloat16),)
-        ls = ls + (tl.zeros((BQC * G,), dtype=tl.bfloat16),)
+        ms = ms + (tl.full((BQC * G, LANES), -1.0e30, dtype=tl.bfloat16),)
+        ls = ls + (tl.zeros((BQC * G, LANES), dtype=tl.bfloat16),)
         accs = accs + (tl.zeros((BQC * G, D), dtype=tl.bfloat16),)
     return ms, ls, accs
 
@@ -154,13 +159,32 @@ def _rpa_write_block(c_ptr, pg, ks, vs, HKV: tl.constexpr, D: tl.constexpr, PS: 
 
 
 @triton.jit
+def _rpa_broadcast_minor(x, K: tl.constexpr):
+    """v3's broadcast_minor: a row's equal copies in x as K columns, the first K of them or all of them repeated."""
+    R: tl.constexpr = x.shape[0]
+    W: tl.constexpr = x.shape[1]
+    if K < W:
+        x, _ = tl.split(tl.permute(tl.reshape(x, (R, 2, W // 2)), (0, 2, 1)))
+        x = _rpa_broadcast_minor(x, K)
+    elif K > W:
+        x = tl.reshape(tl.broadcast_to(x[:, None, :], (R, K // W, W)), (R, K))
+    return x
+
+
+@triton.jit
+def _rpa_accumulate(x, a, new):
+    """v3's update of a sum over the KV blocks, in bf16: decay * x + new."""
+    return (_rpa_broadcast_minor(a, x.shape[1]).to(tl.float32) * x.to(tl.float32) + new).to(tl.bfloat16)
+
+
+@triton.jit
 def _rpa_softmax(s, live, m, l, SCALE: tl.constexpr):
-    """v3's step 1 after the scores: (p, max, sum, decay), the state in bf16."""
+    """v3's step 1 after the scores: (p, max, sum, decay), all in bf16."""
     s = tl.where(live, s * SCALE, -1.0e30)
-    m_new = tl.maximum(m, tl.max(s, axis=1).to(tl.bfloat16)).to(tl.bfloat16)
-    p = tl.exp(s - m_new[:, None].to(tl.float32))
-    a = tl.exp(m.to(tl.float32) - m_new.to(tl.float32))
-    l = (a * l.to(tl.float32) + tl.sum(p, axis=1)).to(tl.bfloat16)
+    m_new = tl.maximum(m, tl.max(s, axis=1, keep_dims=True)).to(tl.bfloat16)
+    p = tl.exp(s - _rpa_broadcast_minor(m_new, s.shape[1]).to(tl.float32))
+    a = tl.exp(m.to(tl.float32) - m_new.to(tl.float32)).to(tl.bfloat16)
+    l = _rpa_accumulate(l, a, tl.sum(p, axis=1, keep_dims=True))
     return p.to(tl.bfloat16), m_new, l, a
 
 
@@ -196,12 +220,12 @@ def _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV: tl.constexpr, G:
         s = tl.dot(qs[i], kts[i % HKV], out_dtype=tl.float32)
         pv = tl.dot(p, vs[(i - 1) % HKV], out_dtype=tl.float32)
         p, m, l, a2 = _rpa_softmax(s, lives[i // HKV], ms[i], ls[i], SCALE)
-        accs = _rpa_put1(accs, i - 1, (a[:, None] * accs[i - 1].to(tl.float32) + pv).to(tl.bfloat16))
+        accs = _rpa_put1(accs, i - 1, _rpa_accumulate(accs[i - 1], a, pv))
         ms, ls = _rpa_put1(ms, i, m), _rpa_put1(ls, i, l)
         a = a2
     I: tl.constexpr = NC * HKV - 1
     pv = tl.dot(p, vs[HKV - 1], out_dtype=tl.float32)
-    accs = _rpa_put1(accs, I, (a[:, None] * accs[I].to(tl.float32) + pv).to(tl.bfloat16))
+    accs = _rpa_put1(accs, I, _rpa_accumulate(accs[I], a, pv))
     return ms, ls, accs
 
 
@@ -213,14 +237,15 @@ def _rpa_put_block(o_ptr, first, ls, accs, HKV: tl.constexpr, T: tl.constexpr, G
     for c in tl.static_range(NC):
         for h in tl.static_range(HKV):
             at = (h * T + first + c * BQC) * G + r
-            acc, l = accs[c * HKV + h].to(tl.float32), ls[c * HKV + h].to(tl.float32)
-            tl.store(o_ptr + at[:, None] * D + rd[None, :], (acc / l[:, None]).to(o_ptr.dtype.element_ty))
+            acc, l = accs[c * HKV + h].to(tl.float32), _rpa_broadcast_minor(ls[c * HKV + h], D).to(tl.float32)
+            tl.store(o_ptr + at[:, None] * D + rd[None, :], (acc / l).to(o_ptr.dtype.element_ty))
 
 
 @triton.jit
 def _rpa_prefill_kernel(q_ptr, kv_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: tl.constexpr, T: tl.constexpr,
                         G: tl.constexpr, D: tl.constexpr, L: tl.constexpr, PS: tl.constexpr, PPS: tl.constexpr,
-                        BQ: tl.constexpr, BQC: tl.constexpr, BKVC: tl.constexpr, SCALE: tl.constexpr):
+                        BQ: tl.constexpr, BQC: tl.constexpr, BKVC: tl.constexpr, LANES: tl.constexpr,
+                        SCALE: tl.constexpr):
     """Sequence pid's prompt of L tokens, its first kv_len live: v3's query blocks in order, each over the KV blocks up
     to it and both read one block ahead; the last one writes the prompt's K and V into the cache."""
     b = tl.program_id(0)
@@ -233,7 +258,7 @@ def _rpa_prefill_kernel(q_ptr, kv_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: t
         k0, w0 = tl.split(layout_constraint(kv0[h], lane_layout((1, 0, 2))))
         ks, ws = ks + (k0,), ws + (w0,)
     for first in range(0, LAST, BQ):
-        ms, ls, accs = _rpa_empty(HKV, G, D, BQC, NC)
+        ms, ls, accs = _rpa_empty(HKV, G, D, BQC, NC, LANES)
         q_next = _rpa_queries(q_ptr, b * L + first + BQ, HKV, T, G, D, BQC, NC)
         for start in range(0, first + BQ, BKVC):
             after = tl.where(start + BKVC < first + BQ, start + BKVC, 0)
@@ -245,7 +270,7 @@ def _rpa_prefill_kernel(q_ptr, kv_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: t
             ks, ws = k_next, w_next
         _rpa_put_block(o_ptr, b * L + first, ls, accs, HKV, T, G, D, BQC, NC)
         qs = q_next
-    ml, ll, accl = _rpa_empty(HKV, G, D, BQC, NC)
+    ml, ll, accl = _rpa_empty(HKV, G, D, BQC, NC, LANES)
     for start in range(0, L, BKVC):
         pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKVC // PS))
         after = tl.where(start + BKVC < L, start + BKVC, 0)

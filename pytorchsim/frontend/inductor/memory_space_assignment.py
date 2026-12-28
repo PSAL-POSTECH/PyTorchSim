@@ -620,6 +620,12 @@ def in_one_memory(node):
     return not reads and not writes or kernel.reads.keys() <= reads and kernel.writes.keys() <= writes
 
 
+def read_in_scratchpad(node):
+    """The buffers the kernel of scheduler node `node` reads in the scratchpad, a mutated one by its own name."""
+    plan = _get_plan()
+    return plan.reads.get(plan.index.get(node.get_name()), set()) if plan else set()
+
+
 def slot_layout(name):
     """The compiler's ScratchpadLayout of the slot of buffer `name`; None for one it lays out in no way, a tensor that
     is not dense."""

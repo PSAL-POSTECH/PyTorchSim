@@ -24,7 +24,7 @@ from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor import memory_space_assignment
+from pytorchsim.frontend.inductor import memory_space_assignment, reduction_window
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
@@ -183,10 +183,10 @@ class NpuScheduling(TritonScheduling):
         return super()._codegen_single_template(kernel, *args, **kwargs)
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
-        """One kernel, planned here: the split of its pointwise axes over the cores, a block per axis within the
-        scratchpad the kernel's buffers share (a reduction persistent when its axes fit whole), as a fixed config. The
-        buffers the compiler adds are not counted, so the kernel holds the same one at smaller blocks (`smaller`),
-        which FirstFit builds when it does not fit."""
+        """One kernel, planned here as a fixed config: its pointwise axes split over the cores, a block per axis within
+        the scratchpad its buffers share (a reduction persistent when its axes fit whole), or XLA's window
+        (reduction_window) where it ends in a reduce. The buffers the compiler adds are not counted, so it holds itself
+        at smaller blocks too (`smaller`), which FirstFit builds when it does not fit."""
         if any(node.is_split_scan() for node in kernel_features.scheduler_nodes()):
             return super().create_kernel_choices(kernel_features, kernel_args, kernel_kwargs)
         lengths = {p: max(int(n), 1) if isinstance(n, (int, sympy.Integer)) else n
@@ -201,6 +201,9 @@ class NpuScheduling(TritonScheduling):
         pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
         minor = minor_axis(kernel_features.reduction_nodes(), lengths, machine.vector_lanes)
         plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes, minor)
+        window = reduction_window.blocks(kernel_features, pieces) if kernel_features.is_reduction() else None
+        if window:
+            plans = [window] + [p for p in plans if p != window]
         for block in memory_space_assignment.over_lanes(plans, pieces, machine.vector_lanes):
             kwargs = {**kernel_kwargs, "npu_split": npu_split}
             if kernel_features.is_reduction():

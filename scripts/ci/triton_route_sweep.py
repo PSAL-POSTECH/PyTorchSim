@@ -5,6 +5,7 @@ Produces a gate (triton_route_passing.txt), a report bucketed by cause and
 stage, and per-failure artifacts for reporting upstream.
 
   python scripts/ci/triton_route_sweep.py                  # the allowlist, gating
+  python scripts/ci/triton_route_sweep.py --list scripts/ci/triton_route_basic.txt   # the basic operations, gating
   python scripts/ci/triton_route_sweep.py --all            # every test and allowlist entry; still gates
   python scripts/ci/triton_route_sweep.py --all --artifacts triton-failures
   python scripts/ci/triton_route_sweep.py --all --order-from results.json
@@ -97,10 +98,10 @@ def _slug(entry):
     return re.sub(r"[^\w.-]+", "_", entry.removesuffix(".py"))
 
 
-def load_allowlist():
-    if not os.path.isfile(PASSING):
+def load_allowlist(path=PASSING):
+    if not os.path.isfile(path):
         return []
-    with open(PASSING) as f:
+    with open(path) as f:
         return [l.strip() for l in f
                 if l.strip() and not l.lstrip().startswith("#")]
 
@@ -315,6 +316,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--all", action="store_true",
                     help="run every test, not just the passing allowlist")
+    ap.add_argument("--list", metavar="FILE", default=PASSING,
+                    help="the allowlist to run and gate on")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--allowlist-timeout", type=int, metavar="SECONDS",
                     help="the timeout of a test on the allowlist, when it is "
@@ -336,7 +339,7 @@ def main():
                     help="rewrite the allowlist from what passed (use with --all)")
     args = ap.parse_args()
 
-    allow = load_allowlist()
+    allow = load_allowlist(args.list)
     tests = sorted(set(discover(allow)) | set(allow)) if args.all else allow
     if not tests:
         print("no tests selected; the allowlist is empty and --all was not given")

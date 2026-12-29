@@ -172,7 +172,7 @@ QEMU, gem5 and, for the Spike device, Spike and pk.
 
 `.github/workflows/docker-image.yml` builds the base image from the compiler's published image at the pin
 (`docker/Dockerfile.base`) and runs `pytorchsim_test.yml`, a matrix of test files mirrored by hand from
-`scripts/ci/triton_route_passing.txt`. `pytorchsim_triton_backend.yml` runs when the compiler pin moves: the
+`scripts/ci/triton_route_passing.txt`. `pytorchsim_triton_backend.yml` runs on a pull request and a push: the
 compiler's smoke kernels and the sweep (`scripts/ci/triton_route_sweep.py`), over the basic operations
 (`scripts/ci/triton_route_basic.txt`) and, dispatched with `full_sweep`, over every test. Clear
 `outputs/triton_*` and `outputs/.torchinductor` between runs, or a cached artifact replays.

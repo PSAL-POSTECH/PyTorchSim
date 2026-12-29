@@ -1,22 +1,16 @@
-name: Triton codegen route (PyTorchSim-Triton-Backend)
+name: PyTorchSim CI
 
-# Exercises the Triton codegen route: Inductor's own Triton backend produces the
-# kernel and PyTorchSim-Triton-Backend lowers it to a RISC-V ELF.
+# Two jobs. `base` makes sure of the base image (docker/Dockerfile.base): the compiler's published image at the
+# pin plus the test stack, one an architecture. `tests` then runs in it the compiler's smoke kernels and the tests: the
+# basic operations (scripts/ci/triton_route_basic.txt) on a pull request and a push, every test when dispatched with
+# full_sweep. A basic operation that fails fails the job; in a full sweep a test on the allowlist
+# (scripts/ci/triton_route_passing.txt) does and any other only reports.
 #
-# Separate from the main CI on purpose: it runs when the compiler pin moves. A pull request and a push
-# run the basic operations (scripts/ci/triton_route_basic.txt), and one that fails fails the job. A
-# dispatch with full_sweep runs every test and reports them all; there only a test on the allowlist
-# (scripts/ci/triton_route_passing.txt) that fails fails the job. A pull request into the branch from this
-# repository gets the base and route jobs on the same paths: a fork's code never runs on the self-hosted
-# runners.
+# The summary is one page: what failed and why, then each test's time. In the log what passes is a line,
+# and what fails prints its output.
 #
-# The base job makes sure of the base image; the route job (smoke + sweep) then runs in it. The base image is
-# the compiler's published image at the pin plus the test stack (docker/Dockerfile.base); the
-# compiler's package grants this repository read access, so the workflow's own token pulls it. The
-# commit under test is not baked into an image: the checkout is mounted read-only and its device
-# extension built in the container. What fails the route: no compiler image, the base build or its
-# pull, the smoke kernels, the device extension, a listed test that fails (or a sweep that
-# breaks), the job's time limit.
+# The commit is not baked into an image: the checkout is mounted read-only and its device extension built in the
+# container. A fork's code never runs on the self-hosted runners.
 
 on:
   push:
@@ -36,25 +30,13 @@ on:
   pull_request:
     branches: [ "pytorchsim-triton-backend" ]
     paths: *route_paths
-  # 03:00 KST. The grid alone: the sweep does not run on a schedule.
-  schedule:
-    - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
-      grid:
-        description: "Run the model grid (the nightly job) in this run"
-        type: boolean
-        required: false
-        default: false
       full_sweep:
         description: "Run every test, not the basic operations alone"
         type: boolean
         required: false
         default: false
-      grid_only:
-        description: "Comma separated model ids the grid runs, as run_grid.py --only (empty: all thirteen)"
-        required: false
-        default: ''
       sweep_jobs:
         description: "Tests the sweep runs at once (empty: the sweep's default, 8 on a 16-CPU runner)"
         required: false
@@ -142,10 +124,9 @@ jobs:
           docker build -f docker/Dockerfile.base --build-arg PTB_IMAGE="${PTB_IMAGE}" -t "${BASE_IMAGE}" .
           docker push "${BASE_IMAGE}"
 
-  route:
-    name: Triton route (smoke gate + sweep)
+  tests:
+    name: ${{ inputs.full_sweep && 'Every test' || 'Basic operations' }}
     needs: base
-    if: github.event_name != 'schedule'
     runs-on: [self-hosted, slurm, big, any-arch]
     timeout-minutes: 180
     permissions:
@@ -178,20 +159,16 @@ jobs:
           echo "BASE_IMAGE=${BASE_IMAGE}" >> "$GITHUB_ENV"
           docker pull "${BASE_IMAGE}"
 
-      # The harness's own kernels, end to end through Spike. This is the gate on
-      # the toolchain itself: if these regress, nothing downstream is meaningful.
-      #
-      # tests/pytorchsim-compile and NOT pytorchsim-triton-compiler: the compiler driver stops at
-      # the kernel object, so it would compile these and never run one. The
-      # suite's driver registers the stages that run Spike and check the
-      # numbers, which is the whole point of a smoke test.
-      - name: doctor + add / mul / relu / gemm / bmm
+      # The compiler's own kernels from source to QEMU's values: if these fail, nothing below means anything.
+      # tests/pytorchsim-compile, not pytorchsim-triton-compiler: that driver stops at the kernel object.
+      - name: Compiler smoke kernels (add, mul, relu, gemm, bmm)
         run: |
           docker run --rm "${BASE_IMAGE}" bash -lc '
-              cd /workspace/pytorchsim-triton-compiler &&
-              python3 tests/pytorchsim-compile doctor &&
+              cd /workspace/pytorchsim-triton-compiler
+              echo "::group::Toolchain"; python3 tests/pytorchsim-compile doctor || exit 1; echo "::endgroup::"
               for k in add mul relu gemm bmm; do
-                echo "=== $k ===" && python3 tests/pytorchsim-compile tests/cases/smoke/$k.py || exit 1
+                if python3 tests/pytorchsim-compile tests/cases/smoke/$k.py > /tmp/$k.log 2>&1; then echo "ok    $k"
+                else echo "FAIL  $k"; cat /tmp/$k.log; echo "::error::the smoke kernel $k failed"; exit 1; fi
               done'
 
       # Only orders the full sweep (longest test first), so a miss costs time and nothing
@@ -207,13 +184,9 @@ jobs:
             -v "$PWD:/src:ro" -v "$PWD/sweep-prev:/out" "${BASE_IMAGE}" \
             python3 /src/scripts/ci/triton_route_previous.py "${GITHUB_REPOSITORY}" /out/results.json
 
-      # Runs whether or not the smoke kernels held; each failure leaves its kernel and stage IR behind.
-      # The basic operations, or in a full sweep every test, allowlist included. The step fails when the
-      # device extension does not build, or when the sweep exits nonzero: a listed test failed, or the
-      # sweep broke. In a full sweep a test off the allowlist only reports. The report and the artifacts
-      # are written first either way. In a full sweep a test on the allowlist gets twice the time: the
-      # slowest one runs within seconds of 900.
-      - name: Device extension + sweep (the listed tests gate)
+      # Runs whether or not the smoke kernels held. Each failure leaves its kernel and stage IR in the artifact. In
+      # a full sweep a test on the allowlist gets twice the time: the slowest one runs within seconds of 900.
+      - name: Tests
         if: ${{ !cancelled() && steps.pull.outcome == 'success' }}
         env:
           SWEEP_JOBS: ${{ inputs.sweep_jobs }}
@@ -243,7 +216,6 @@ jobs:
             echo "::warning::the sweep wrote no report"
           fi
           if [ "$rc" -ne 0 ]; then
-            echo "::error::the sweep exited $rc: a listed test regressed (REGRESSION in the log and the summary), or the sweep itself broke"
             exit "$rc"
           fi
 
@@ -253,123 +225,3 @@ jobs:
           name: triton-route-coverage${{ env.FULL_SWEEP != 'true' && '-basic' || '' }}
           path: sweep/
           if-no-files-found: warn
-
-  # One decoder layer of each target model at every sequence length the v6e table measures, in the
-  # base image the base job made sure of. One model a job, because one model's points take up to five
-  # hours; a job that is cut short still uploads what it finished, and the collect job keeps the rest
-  # of the table as it was, so the next night fills what this one missed.
-  grid:
-    name: Model grid (${{ matrix.model }})
-    needs: base
-    if: github.event_name == 'schedule' || inputs.grid
-    runs-on: [self-hosted, slurm, big, any-arch]
-    timeout-minutes: 360
-    permissions:
-      contents: read
-      packages: read
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        model: [llama2_7b, llama3_8b, llama31_8b, llama4_scout, mixtral_8x7b,
-                gemma_7b, gemma2_2b, gemma3_1b,
-                qwen3_8b, qwen35_9b, qwen15_moe, qwen3_30b, qwen3_vl_moe]
-    env:
-      BASE_IMAGE: ${{ needs.base.outputs.image }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SOURCE_SHA }}
-          persist-credentials: false
-      # Credentials in the job's temp directory, gone with it -- not in the runner's home.
-      - name: Registry login
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/docker"
-          { echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"; echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/docker/auth.json"; } >> "$GITHUB_ENV"
-          export DOCKER_CONFIG="$RUNNER_TEMP/docker" REGISTRY_AUTH_FILE="$RUNNER_TEMP/docker/auth.json"
-          printf %s "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Pull the base image
-        run: |
-          [ "$(uname -m)" != aarch64 ] || BASE_IMAGE="${BASE_IMAGE}-arm64"
-          echo "BASE_IMAGE=${BASE_IMAGE}" >> "$GITHUB_ENV"
-          docker pull "${BASE_IMAGE}"
-      # The checkout is read-only, so it is copied into the image's own TORCHSIM_DIR, where the tests
-      # write their kernels; only summary.tsv leaves the container.
-      - name: This model's points
-        if: ${{ !cancelled() }}
-        env:
-          ONLY: ${{ inputs.grid_only }}
-          MODEL: ${{ matrix.model }}
-        run: |
-          case "$ONLY" in
-            '') ;;
-            *) case ",$ONLY," in *",$MODEL,"*) ;; *) echo "$MODEL is not in grid_only ($ONLY)"; exit 0 ;; esac ;;
-          esac
-          mkdir -p grid && chmod 777 grid
-          docker run --rm -e TORCHSIM_TIMING_MODE=1 -v "$PWD:/src:ro" -v "$PWD/grid:/grid" "${BASE_IMAGE}" bash -lc '
-              mkdir -p "$TORCHSIM_DIR"
-              tar -C /src --exclude=./.git --exclude=./.github -cf - . | tar -C "$TORCHSIM_DIR" -xf -
-              (cd "$TORCHSIM_DIR/device" && python -m pip install -q --no-build-isolation -e .)
-              cd "$TORCHSIM_DIR" && python3 tests/models/run_grid.py --out /grid --points all --only '"$MODEL"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: grid-${{ matrix.model }}
-          path: grid/summary.tsv
-          if-no-files-found: warn
-
-  # Every model's points merged into validation/grid/sim.csv, the figures redrawn from it, and a pull
-  # request opened when either changed. The table is the record: the figures are only its picture.
-  grid-collect:
-    name: Model grid (collect)
-    needs: grid
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.grid) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SOURCE_SHA }}
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: grid-*
-          path: sweeps
-          merge-multiple: false
-      - name: Python with matplotlib
-        run: python3 -m pip install -q matplotlib
-      - name: The compiler's machine description, for the clock the cycles were counted at
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PTB_REF=$(jq -r '.pytorchsim_triton_backend.ref' third_party/pytorchsim-triton-backend.json)
-          curl -fsSL -H "Authorization: Bearer $TOKEN" \
-            "https://raw.githubusercontent.com/PSAL-POSTECH/PyTorchSim-Triton-Backend/${PTB_REF}/third_party/TOGSim/configs/tpuv6e.yml" \
-            -o tpuv6e.yml
-      - name: Merge the sweeps and redraw
-        run: |
-          python3 validation/grid/collect.py sweeps --config tpuv6e.yml
-          python3 validation/grid/plot.py | tee -a "$GITHUB_STEP_SUMMARY"
-          rm -f tpuv6e.yml
-      - name: Propose the new table
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if git diff --quiet -- validation/grid/sim.csv docs/grid-*.png; then
-            echo "the grid did not move" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -C bot/model-grid
-          git add validation/grid/sim.csv docs/grid-*.png
-          git commit -m "[Validation] The model grid of $(date -u +%Y-%m-%d)"
-          git push -f origin bot/model-grid
-          gh pr view bot/model-grid --json number >/dev/null 2>&1 ||
-            gh pr create --base "${GITHUB_REF_NAME}" --head bot/model-grid \
-              --title "[Validation] The nightly model grid" \
-              --body "One decoder layer of each target model against the TPU v6e table, from the nightly sweep. The figures under docs/ are redrawn from validation/grid/sim.csv; points whose sweep did not finish keep the microseconds they had."

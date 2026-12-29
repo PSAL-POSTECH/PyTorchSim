@@ -10,7 +10,10 @@ OUT="${SWEEP_OUT:-/sweep}"
 
 mkdir -p "$DEST"
 tar -C "$SRC" --exclude=./.git --exclude=./.github --exclude=./.claude -cf - . | tar -C "$DEST" -xf -
-(cd "$DEST/device" && python -m pip install --no-build-isolation -e .)
+if ! (cd "$DEST/device" && python -m pip install --no-build-isolation -e .) > /tmp/device.log 2>&1; then
+  cat /tmp/device.log; exit 1
+fi
+echo "device extension built"
 touch "$OUT/device-built"
 
 cd "$DEST"

@@ -81,6 +81,7 @@ if __name__ == "__main__":
     test_matmul(device, 32, 32, 32)
     test_matmul(device, 128, 128, 128)
     test_matmul(device, 256, 256, 256)
+    test_matmul(device, 1, 256, 256)
     test_matmul(device, 128, 256, 256)
     test_matmul(device, 128, 63, 56)
     test_addmm(device, 128, 256, 512)

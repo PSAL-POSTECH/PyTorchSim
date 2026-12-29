@@ -6,11 +6,11 @@ import torch.utils.cpp_extension
 sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"), "tests"))
 from result_check import check_result
 
-def test_vectoradd(device, size=(128, 128)):
+def test_vectoradd(device, size=(128, 128), dtype=torch.float32):
     def vectoradd(a, b):
         return a + b
-    x = torch.randn(size).to(device=device)
-    y = torch.randn(size).to(device=device)
+    x = torch.randn(size, dtype=dtype).to(device=device)
+    y = torch.randn(size, dtype=dtype).to(device=device)
     opt_fn = torch.compile(dynamic=False)(vectoradd)
     res = opt_fn(x, y)
     out = vectoradd(x.cpu(), y.cpu())
@@ -48,5 +48,6 @@ if __name__ == "__main__":
     test_vectoradd(device, (1, 1))
     test_vectoradd(device, (47, 10))
     test_vectoradd(device, (128, 128))
+    test_vectoradd(device, (256, 256), torch.bfloat16)
     test_vectoradd(device, (4071, 429))
     test_vector_tensor_add(device, (128, 128))

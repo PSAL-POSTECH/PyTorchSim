@@ -25,6 +25,16 @@ def test_reduce_sum2(device, size, dim=-1, keepdim=False):
     out = reduce_sum(x.cpu(), dim, keepdim)
     check_result("ReduceMax", res, out)
 
+def test_sum(device, size=(256, 256)):
+    def full_sum(a):
+        return a.sum(dtype=torch.float32)
+    torch.manual_seed(0)
+    x = torch.randn(size, dtype=torch.bfloat16) + 0.5
+    opt_fn = torch.compile(dynamic=False)(full_sum)
+    res = opt_fn(x.to(device=device))
+    out = full_sum(x)
+    check_result("Sum", res, out, rtol=1e-3)
+
 def test_reduce_gather_bias(device, NW=4, H=3, Q=32, K=32, T=64):
     """A reduction fused with an INDIRECT gather bias, as in SwinV2 cosine-window
     attention: score[w,h,q,k] + table[idx[q,k], h] -> amax over the key axis. The gather
@@ -57,4 +67,5 @@ if __name__ == "__main__":
     test_reduce_sum(device, (327, 447), 1, keepdim=True)
     test_reduce_sum(device, (327, 447), 0, keepdim=True)
     test_reduce_sum2(device, shape)
+    test_sum(device)
     test_reduce_gather_bias(device)

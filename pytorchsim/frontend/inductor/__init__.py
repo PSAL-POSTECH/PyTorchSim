@@ -11,13 +11,14 @@ def install():
     from torch._inductor import config
 
     from pytorchsim.backend import launcher
-    from pytorchsim.frontend.inductor import extern, scheduling, templates, triton_kernels
+    from pytorchsim.frontend.inductor import extern, scheduling, templates, triton_kernels, weight_layout
 
     scheduling.install()
     launcher.install()
     extern.install()
     triton_kernels.install()
     templates.install()
+    weight_layout.install()
     config.max_autotune_gemm = True
     config.max_autotune_conv_backends = "TRITON"
     config.triton.mix_order_reduction = False

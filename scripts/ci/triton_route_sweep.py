@@ -25,13 +25,22 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
+
+import joblib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from pytorchsim import contract  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 PASSING = os.path.join(HERE, "triton_route_passing.txt")
+
+#: The memory the largest tests take, in GB, by the start of their entry. Any other test counts as an even share of
+#: the limit, so tests of that size alone run --jobs at a time.
+MEMORY_GB = {"tests/models/Llama/test_llama4.py": 24, "tests/models/Mixtral8x7B/": 12, "tests/models/Qwen/": 6}
+#: The limit when the container has none of its own: what the runner's job asks for.
+DEFAULT_MEMORY_GB = 64
 
 #: Each step and the IR file it writes last. A kernel stopped in the first step whose file is missing.
 STAGES = [
@@ -141,6 +150,40 @@ def longest_first(tests, path):
     print(f"--order-from {path}: longest first, {known} of {len(tests)} tests "
           f"have a previous duration")
     return sorted(tests, key=lambda t: (-prev.get(t, float("inf")), t))
+
+
+def memory_limit_gb():
+    """Nine tenths of the container's limit: Slurm sets a job's 10% above what it asked for, and a job that comes
+    near it swaps."""
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            limit = f.read().strip()
+    except OSError:
+        limit = "max"
+    return DEFAULT_MEMORY_GB if limit == "max" else 0.9 * int(limit) / 2**30
+
+
+class MemoryBudget:
+    """Holds a test back until its memory fits beside that of the tests running; one alone always runs."""
+
+    def __init__(self, limit, jobs):
+        self.limit, self.share = limit, limit / jobs
+        self.used, self.running, self.freed = 0, 0, threading.Condition()
+
+    def need(self, test):
+        return next((gb for start, gb in MEMORY_GB.items() if test.startswith(start)), self.share)
+
+    def run(self, test, fn):
+        gb = self.need(test)
+        with self.freed:
+            self.freed.wait_for(lambda: not self.running or self.used + gb <= self.limit + 1e-6)
+            self.used, self.running = self.used + gb, self.running + 1
+        try:
+            return fn()
+        finally:
+            with self.freed:
+                self.used, self.running = self.used - gb, self.running - 1
+                self.freed.notify_all()
 
 
 def classify(output, timed_out):
@@ -323,7 +366,7 @@ def main():
                     help="the timeout of a test on the allowlist, when it is "
                          "to differ from --timeout")
     ap.add_argument("-j", "--jobs", type=int,
-                    default=max(1, min(8, (os.cpu_count() or 2) // 2)),
+                    default=max(1, min(8, joblib.cpu_count() // 2)),
                     help="tests in flight at once; each may itself use several "
                          "cores (gem5, TOGSim), so this is half the box by "
                          "default")
@@ -376,9 +419,10 @@ def main():
     else:
         # Threads: run_one only waits on a subprocess, and dump dir, Inductor
         # cache and TOGSim FIFO are all already per-test.
+        budget = MemoryBudget(memory_limit_gb(), args.jobs)
         with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futs = {pool.submit(run_one, t, limit.get(t, args.timeout),
-                                args.artifacts, scratch): t for t in tests}
+            futs = {pool.submit(budget.run, t, lambda t=t: run_one(
+                t, limit.get(t, args.timeout), args.artifacts, scratch)): t for t in tests}
             for fut in cf.as_completed(futs):
                 r = fut.result()
                 results.append(r)

@@ -6,9 +6,9 @@ import torch.utils.cpp_extension
 sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"), "tests"))
 from result_check import check_result
 
-def test_softmax(device, size=(128, 128), dim=1):
+def test_softmax(device, size=(128, 128), dim=1, dtype=torch.float32):
     torch.manual_seed(0)
-    input = torch.randn(size)
+    input = torch.randn(size, dtype=dtype)
     x1 = input.to(device=device)
     x2 = input.to("cpu")
 
@@ -41,13 +41,14 @@ def test_softmax(device, size=(128, 128), dim=1):
             self.dim = dim
 
         def forward(self, x):
-            return torch.nn.functional.softmax(x, dim=self.dim)
+            return torch.nn.functional.softmax(x, dim=self.dim, dtype=torch.float32).to(x.dtype)
 
     softmax_module = SoftmaxModule(dim=dim).to(device)
     opt_fn = torch.compile(dynamic=False)(softmax_module)
     y = opt_fn(x1)
-    cpu_y = torch.nn.functional.softmax(x2, dim=dim)
-    check_result("Softmax", y, cpu_y)
+    cpu_y = softmax_module(x2)
+    rtol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+    check_result("Softmax", y, cpu_y, rtol=rtol)
 
 if __name__ == "__main__":
     import argparse
@@ -61,6 +62,7 @@ if __name__ == "__main__":
     test_softmax(device, size=(64, 128))
     test_softmax(device, size=(64, 128), dim=0)
     test_softmax(device, size=(256, 128))
+    test_softmax(device, size=(256, 256), dtype=torch.bfloat16)
     test_softmax(device, size=(256, 128), dim=0)
     test_softmax(device, size=(1, 16))
     test_softmax(device, size=(5, 8))

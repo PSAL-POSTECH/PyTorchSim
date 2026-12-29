@@ -1,14 +1,16 @@
 """The graph passes after AOTAutograd, run as npu's device_custom_pass (graphs that hold an npu tensor):
 
     complex_to_real.py            npu complex values as real [..., 2] pairs
+    int8_matmul.py                an int8 matmul widened to int32 as aten._int_mm, which has an mm template
     should_reinplace_scatter.py   replaces Inductor's reinplace rule for a scatter chain
 """
 
 from pytorchsim.frontend import GraphModulePasses
 from pytorchsim.frontend.postgrad import should_reinplace_scatter
 from pytorchsim.frontend.postgrad.complex_to_real import complex_to_real
+from pytorchsim.frontend.postgrad.int8_matmul import int8_matmul
 
-PASSES = GraphModulePasses(__file__, [complex_to_real], cleanup=True)
+PASSES = GraphModulePasses(__file__, [complex_to_real, int8_matmul], cleanup=True)
 
 
 def install():

@@ -246,6 +246,7 @@ tests/models/test_transformer.py
 tests/models/test_vit.py
 tests/ops/attention/test_gqa.py
 tests/ops/attention/test_rpa_decode.py
+tests/ops/attention/test_rpa_prefill.py
 tests/ops/elementwise/test_activation.py
 tests/ops/elementwise/test_add.py
 tests/ops/elementwise/test_exponent.py

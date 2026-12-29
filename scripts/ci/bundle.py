@@ -21,6 +21,7 @@ import torch  # noqa: E402  (first: its device autoload installs pytorchsim)
 from pytorchsim import config, contract  # noqa: E402
 from pytorchsim.backend import compiler_bridge, launcher  # noqa: E402
 from pytorchsim.frontend.inductor.triton_kernels.ragged_paged_attention_decode import rpa_decode  # noqa: E402
+from pytorchsim.frontend.inductor.triton_kernels.ragged_paged_attention_prefill import rpa_prefill  # noqa: E402
 from pytorchsim.simulator import placement  # noqa: E402
 from pytorchsim.simulator.functional import flat_input  # noqa: E402
 
@@ -60,6 +61,20 @@ def _rpa3(kind, Hq, Hkv, S):
                                (pages, page, 2 * Hkv, HEAD_DIM))(g)
         return [q, k.to(dtype), v.to(dtype), cache.to(dtype), torch.full((B,), S, dtype=torch.int32),
                 torch.randperm(pages, generator=g).to(torch.int32)]
+    return step, make
+
+
+def _rpa3_prefill(kind, Hq, Hkv, S):
+    """Ragged paged attention v3 over one prompt of S tokens from an empty bf16 cache, its q and kv as v3's
+    prepare_inputs lays them out, the pages in a shuffled table of 16-token ones."""
+    page = 16
+
+    def step(q, kv, cache, lens, table):
+        return rpa_prefill(q, kv, cache, lens, table, HEAD_DIM ** -0.5)
+
+    def make(g):
+        return randn((Hkv, S, Hq // Hkv, HEAD_DIM), (S, 2 * Hkv, HEAD_DIM), (S // page, page, 2 * Hkv, HEAD_DIM))(g) + [
+            torch.tensor([S], dtype=torch.int32), torch.randperm(S // page, generator=g).to(torch.int32)]
     return step, make
 
 
@@ -304,6 +319,10 @@ SUITES = [
      lambda d: _attention(**d)),
     ("attention", "tpu_v6e_rpa3_kv.csv", ("kind", "Hq", "Hkv", "S"), None,
      lambda d: _rpa3(**d)),
+    ("attention", "tpu_v6e_rpa3_decode.csv", ("kind", "Hq", "Hkv", "S"), None,
+     lambda d: _rpa3(**d)),
+    ("attention", "tpu_v6e_rpa3_prefill.csv", ("kind", "Hq", "Hkv", "S"), None,
+     lambda d: _rpa3_prefill(**d)),
     ("layer", "tpu_v6e_qwen3moe_layer_torchxla.csv", ("section", "name", "T", "S"), None,
      lambda d: _qwen_layer(**d)),
     ("qwen3_8b", "tpu_v6e_qwen3_8b_layer_torchxla.csv", ("section", "name", "T", "S"), None,

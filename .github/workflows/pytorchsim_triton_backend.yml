@@ -65,14 +65,19 @@ env:
 jobs:
   # The base image the route runs in, built and pushed when the pin has none.
   base:
-    name: Base image
-    # The aarch64 runners: the sweep takes half the time it takes on the x86_64 ones, and the pull a
-    # sixth. They run rootless podman behind `docker`, without buildx, so the registry is asked with
-    # curl and the base is built with plain docker build/push, as the compiler's own images workflow
-    # does on aarch64. The base tag carries -arm64: docker-image.yml and tag_release.yml build the
-    # x86_64 base under third_party-<PIN>.
+    name: Base image (${{ matrix.arch }})
+    # One base an architecture, for the jobs below run on either (any-arch): an aarch64 node when one is
+    # free, where the sweep takes half the time, else an x86_64 one. The aarch64 runners have rootless
+    # podman behind `docker`, without buildx, so the registry is asked with curl and the base is built
+    # with plain docker build/push. The x86_64 base has the tag docker-image.yml and tag_release.yml
+    # give it, third_party-<PIN>; the aarch64 one adds -arm64.
+    strategy:
+      matrix:
+        include:
+          - {arch: aarch64, suffix: -arm64}
+          - {arch: x86_64, suffix: ""}
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, slurm, big, aarch64]
+    runs-on: [self-hosted, slurm, big, "${{ matrix.arch }}"]
     timeout-minutes: 120
     permissions:
       contents: read
@@ -100,8 +105,8 @@ jobs:
           PTB_REF=$(jq -r '.pytorchsim_triton_backend.ref' third_party/pytorchsim-triton-backend.json)
           PIN="$(bash scripts/ci/third_party_base_pin.sh)"
           echo "PTB_IMAGE=${PTB_IMAGE_REPO}:${PTB_REF}-runtime" >> "$GITHUB_ENV"
-          echo "BASE_IMAGE=${BASE_IMAGE_REPO}:third_party-${PIN}-arm64" >> "$GITHUB_ENV"
-          echo "base=${BASE_IMAGE_REPO}:third_party-${PIN}-arm64" >> "$GITHUB_OUTPUT"
+          echo "BASE_IMAGE=${BASE_IMAGE_REPO}:third_party-${PIN}${{ matrix.suffix }}" >> "$GITHUB_ENV"
+          echo "base=${BASE_IMAGE_REPO}:third_party-${PIN}" >> "$GITHUB_OUTPUT"
       - name: The compiler has published an image for the pin
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -134,7 +139,7 @@ jobs:
     name: Triton route (smoke gate + coverage sweep)
     needs: base
     if: github.event_name != 'schedule'
-    runs-on: [self-hosted, slurm, big, aarch64]
+    runs-on: [self-hosted, slurm, big, any-arch]
     timeout-minutes: 180
     permissions:
       contents: read
@@ -160,7 +165,10 @@ jobs:
 
       - name: Pull the base image
         id: pull
-        run: docker pull "${BASE_IMAGE}"
+        run: |
+          [ "$(uname -m)" != aarch64 ] || BASE_IMAGE="${BASE_IMAGE}-arm64"
+          echo "BASE_IMAGE=${BASE_IMAGE}" >> "$GITHUB_ENV"
+          docker pull "${BASE_IMAGE}"
 
       # The harness's own kernels, end to end through Spike. This is the gate on
       # the toolchain itself: if these regress, nothing downstream is meaningful.
@@ -243,7 +251,7 @@ jobs:
     name: Model grid (${{ matrix.model }})
     needs: base
     if: github.event_name == 'schedule' || inputs.grid
-    runs-on: [self-hosted, slurm, big, aarch64]
+    runs-on: [self-hosted, slurm, big, any-arch]
     timeout-minutes: 360
     permissions:
       contents: read
@@ -272,7 +280,10 @@ jobs:
           export DOCKER_CONFIG="$RUNNER_TEMP/docker" REGISTRY_AUTH_FILE="$RUNNER_TEMP/docker/auth.json"
           printf %s "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: Pull the base image
-        run: docker pull "${BASE_IMAGE}"
+        run: |
+          [ "$(uname -m)" != aarch64 ] || BASE_IMAGE="${BASE_IMAGE}-arm64"
+          echo "BASE_IMAGE=${BASE_IMAGE}" >> "$GITHUB_ENV"
+          docker pull "${BASE_IMAGE}"
       # The checkout is read-only, so it is copied into the image's own TORCHSIM_DIR, where the tests
       # write their kernels; only summary.tsv leaves the container.
       - name: This model's points

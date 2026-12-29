@@ -200,14 +200,15 @@ def _linear_over(axes, width):
 
 def _takes_in_dram(node, names):
     """Those of the buffers `names` that `node` takes in DRAM alone: all, where it is no generated npu kernel, whose
-    tiles are not known here, or its device has several cores; a tensor no slot holds (not dense, bool); one it
-    accesses by no view of its slot (is_view), or by an index that wraps (_wrapped)."""
+    tiles are not known here, its device has several cores, or it is a convolution's or a pool's template, which masks
+    its tiles at an image's borders; a tensor no slot holds (not dense, bool); one it accesses by no view of its slot
+    (is_view), or by an index that wraps (_wrapped)."""
     import torch
     from torch._inductor.runtime.hints import DeviceProperties
 
     device, real = node.get_device(), V.graph.scheduler.mutation_real_name
     if (device is None or device.type != "npu" or node.is_extern()
-            or DeviceProperties.create(device).multi_processor_count > 1):
+            or DeviceProperties.create(device).multi_processor_count > 1 or _walks_an_image(node)):
         return set(names)
     out = set()
     for name in names:
@@ -227,6 +228,11 @@ def _takes_in_dram(node, names):
                     or (sub in widths and not _linear_over(axes, widths[sub]))):
                 out.add(name)
     return out
+
+
+def _walks_an_image(node):
+    """Whether `node` holds a template of a tensor with height and width: a convolution's or a pool's."""
+    return any(sub.is_template() and len(sub.node.get_layout().size) == 4 for sub in node.get_nodes())
 
 
 def _walks(node):

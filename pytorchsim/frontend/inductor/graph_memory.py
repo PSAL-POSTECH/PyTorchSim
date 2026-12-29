@@ -338,19 +338,23 @@ def over_lanes(plans, lengths, lanes):
 def _lane_steps(lengths):
     """{axis: {(the elements a step of it moves along the last dimension of a tensor the kernel being generated has in
     the scratchpad, that dimension's length)}} of the kernel axes `lengths` that walk one; a node whose loops are not
-    those axes says none."""
+    those axes, or those a reduction leaves, says none."""
+    from torch._inductor.utils import prefix_is_reduction
+
     plan, j = _current()
     if j is None:
         return {}
     node, held, real = V.graph.scheduler.current_node, plan.held.get(j, set()), V.graph.scheduler.mutation_real_name
     axes, out = [p for p, n in lengths.items() if n != 1], {}
+    kept = [p for p in axes if not prefix_is_reduction(p)]
     for sub in node.get_nodes():
         for name, walked, _ in _walks(sub):
             name = real.get(name, name)
             loops = [(n, step) for n, step in walked or () if n != 1]
-            if name not in held or [n for n, _ in loops] != [lengths[p] for p in axes]:
+            over = next((ps for ps in (axes, kept) if [n for n, _ in loops] == [lengths[p] for p in ps]), None)
+            if name not in held or over is None:
                 continue
-            for p, (_, step) in zip(axes, loops):
+            for p, (_, step) in zip(over, loops):
                 columns = slot_layout(name).columns
                 if step % columns:
                     out.setdefault(p, set()).add((step, columns))

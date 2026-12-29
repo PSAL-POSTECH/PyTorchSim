@@ -42,11 +42,10 @@ def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes):
 
 def gemm_tiles(m, n, k, dtype_size, bias=False):
     """This machine's mm tiles for [m, k] @ [k, n] as GemmConfigs: per (tile_M, tile_N) the largest tile_K,
-    ordered by gemm_tile_cost. C is held twice when stored at another width than summed at (fp32 halves);
-    an addmm's bias is a C-sized tile more."""
+    ordered by gemm_tile_cost. C is held twice when stored at another width than summed at (fp32 halves), once in
+    int32 for int8 operands; an addmm's bias is a C-sized tile more."""
     size = int(dtype_size)
-    acc = 4 if size == 2 else size
-    c_bytes = (acc if size == acc else acc + size) + (size if bias else 0)
+    c_bytes = {1: 4, 2: 4 + 2}.get(size, size) + (size if bias else 0)
     m, n, k = int(m), int(n), int(k)
     best = {}
     for t in gemm_tile_candidates(m, n, k, c_bytes, size):

@@ -171,6 +171,17 @@ def _prologue_widths(subs):
     return {sub: max((inner.get(name, 1) for name in sub.get_buffer_names()), default=1) for sub in prologue}
 
 
+def _wrapped(template):
+    """The inputs of an mm template whose tile may pass the tensor's end, where the template's index wraps to its first
+    row again (`% M` of the left one, `% N` of the right): a tile's side is a power of two of at least eight."""
+    hint = V.graph.sizevars.optimization_hint
+    left, right = (template.node.inputs[k] for k in (0, 1))
+    a, b, c = ([int(hint(n)) for n in x.get_layout().size] for x in (left, right, template.node))
+    if len(a) not in (2, 3) or len(b) != len(a) or a[-1] != b[-2] or c[-2:] != [a[-2], b[-1]]:
+        return set()
+    return {x.get_name() for x, n in ((left, a[-2]), (right, b[-1])) if n < 8 or n & (n - 1)}
+
+
 def _linear_over(axes, width):
     """Whether the inner `width` positions of a prologue walk take one constant step. A template
     flattens them to one index. A change of stride inside it turns the load into a gather."""
@@ -190,7 +201,7 @@ def _linear_over(axes, width):
 def _takes_in_dram(node, names):
     """Those of the buffers `names` that `node` takes in DRAM alone: all, where it is no generated npu kernel, whose
     tiles are not known here, or its device has several cores; a tensor no slot holds (not dense, bool); one it
-    accesses by no view of its slot (is_view)."""
+    accesses by no view of its slot (is_view), or by an index that wraps (_wrapped)."""
     import torch
     from torch._inductor.runtime.hints import DeviceProperties
 
@@ -205,11 +216,14 @@ def _takes_in_dram(node, names):
             out.add(name)
     subs = node.get_nodes()
     widths = _prologue_widths(subs) if node.is_template() and len(subs) > 1 else {}
+    template = next((sub for sub in subs if sub.is_template()), None)
+    wrapped = _wrapped(template) if template is not None else set()
     for sub in subs:
         for name, axes, offset in _walks(sub):
+            wraps = (name if sub is template else sub.get_name()) in wrapped
             name = real.get(name, name)
             if name in names and name not in out and (
-                    axes is None or not is_view(axes, offset, slot_layout(name))
+                    wraps or axes is None or not is_view(axes, offset, slot_layout(name))
                     or (sub in widths and not _linear_over(axes, widths[sub]))):
                 out.add(name)
     return out
@@ -284,33 +298,41 @@ def _is_steady(body, symbol, sizes):
 
 def over_lanes(plans, lengths, lanes):
     """Those of the block `plans` [{axis: block}] of the kernel axes `lengths` that walk the last dimension of every
-    tensor the kernel being generated has in the scratchpad from lane 0 at each step: whole, or by whole lane rounds.
-    When none does, each with its short axes at a whole round, the others halved, outermost first, to keep its size."""
+    tensor the kernel being generated has in the scratchpad from lane 0 at each step, by whole lane rounds or to its
+    end, and not on into the next row, which starts at lane 0 again. When none does, each with its axes along one
+    brought to such a block, the others halved, outermost first, to keep its size."""
     steps = _lane_steps(lengths)
 
-    def whole(plan, p):
-        return plan[p] >= lengths[p] or not any(plan[p] * step % lanes for step in steps[p])
+    def past(plan, p):
+        return any(min(plan[p], lengths[p]) * step > columns for step, columns in steps[p])
 
-    fit = [plan for plan in plans if all(whole(plan, p) for p in steps)]
+    def short(plan, p):
+        return any(plan[p] * step % lanes and plan[p] * step < min(lengths[p] * step, columns)
+                   for step, columns in steps[p])
+
+    fit = [plan for plan in plans if not any(past(plan, p) or short(plan, p) for p in steps)]
     if fit:
         return fit
     out = []
     for plan in plans:
-        size, raised = math.prod(plan.values()), dict(plan)
+        size, moved = math.prod(plan.values()), dict(plan)
         for p in steps:
-            while not whole(raised, p):
-                raised[p] *= 2
-        for p in raised:
-            while p not in steps and raised[p] > 1 and math.prod(raised.values()) > size:
-                raised[p] //= 2
-        if raised not in out:
-            out.append(raised)
+            while past(moved, p) and moved[p] > 1:
+                moved[p] //= 2
+            while short(moved, p):
+                moved[p] *= 2
+        for p in moved:
+            while p not in steps and moved[p] > 1 and math.prod(moved.values()) > size:
+                moved[p] //= 2
+        if moved not in out:
+            out.append(moved)
     return out
 
 
 def _lane_steps(lengths):
-    """{axis: the elements a step of it moves along the last dimension of the tensors the kernel being generated has in
-    the scratchpad}, of the kernel axes `lengths` that walk one; a node whose loops are not those axes says none."""
+    """{axis: {(the elements a step of it moves along the last dimension of a tensor the kernel being generated has in
+    the scratchpad, that dimension's length)}} of the kernel axes `lengths` that walk one; a node whose loops are not
+    those axes says none."""
     plan, j = _current()
     if j is None:
         return {}
@@ -323,6 +345,7 @@ def _lane_steps(lengths):
             if name not in held or [n for n, _ in loops] != [lengths[p] for p in axes]:
                 continue
             for p, (_, step) in zip(axes, loops):
-                if step % slot_layout(name).columns:
-                    out.setdefault(p, set()).add(step)
+                columns = slot_layout(name).columns
+                if step % columns:
+                    out.setdefault(p, set()).add((step, columns))
     return out

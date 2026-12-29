@@ -11,14 +11,14 @@ from result_check import check_result
 
 
 class Tied(torch.nn.Module):
-    """A convolution whose weights the graph also sums."""
+    """A convolution whose weights the graph also sums, a sum an output channel."""
 
     def __init__(self):
         super().__init__()
         self.conv = torch.nn.Conv2d(16, 16, 3, padding=1, bias=False)
 
     def forward(self, x):
-        return self.conv(x) + self.conv.weight.sum()
+        return self.conv(x) + self.conv.weight.sum((1, 2, 3)).view(1, -1, 1, 1)
 
 
 class Counted:

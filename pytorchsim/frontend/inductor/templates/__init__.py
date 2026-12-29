@@ -21,7 +21,7 @@ class NPUChoices(InductorChoices):
         cache must not hand a kernel built without a TOG to a timed run, a RISC-V build to the host, nor a tile picked
         for another machine or by another strategy."""
         here = os.path.dirname(__file__)
-        files = [os.path.join(os.path.dirname(here), "gemm_tiles.py")]
+        files = [os.path.join(os.path.dirname(here), f) for f in ("gemm_tiles.py", "graph_memory.py")]
         files += [os.path.join(here, f) for f in sorted(os.listdir(here)) if f.endswith(".py")]
         files.append(config.CONFIG_MACHINE_FILE)
         said = (f"{config.CONFIG_MACHINE_FILE} timing={config.pytorchsim_timing_mode} "

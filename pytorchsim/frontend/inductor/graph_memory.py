@@ -143,6 +143,15 @@ def is_view(axes, offset, at):
     """Whether a kernel that walks `axes` [(size, elements a step)] of a tensor from element `offset` sees its slot,
     laid out as `at`, as it is: the last dimension walked from lane 0, one element a lane, by axes that step powers of
     two or whole lane rounds, and past its end only where it is a power of two long."""
+    # With a partial last round a multi-row slot restarts at lane zero on each row. PTB cannot
+    # prove lane alignment for a column loop or address a full block padded past the row.
+    if at.rows > 1 and at.columns > at.lanes and at.columns % at.lanes:
+        return False
+    # A group of columns repeated by an inner broadcast becomes a divided index when the axes
+    # are merged. Its tile keeps the repeat axis and no longer has unit stride on the lane axis.
+    steps = [step for size, step in axes if size != 1]
+    if any(1 < step < at.columns and inner == 0 for step, inner in zip(steps, steps[1:])):
+        return False
     walked = sorted((step, size) for size, step in axes if size != 1 and step != 0)
     across, reach = [(step, size) for step, size in walked if step % at.columns], 1
     if any(step < 0 or step > at.columns for step, _ in across) or not across and at.columns != 1 or offset < 0:
@@ -153,6 +162,29 @@ def is_view(axes, offset, at):
         reach *= size
     past = reach > at.columns
     return offset % at.columns % at.lanes == 0 and not (past and (offset % at.columns or at.columns & (at.columns - 1)))
+
+
+def _prologue_widths(subs):
+    """For each prologue, the length of the contiguous axis the template reads from its result."""
+    prologue, template, _ = subs[0].get_prologue_template_epilogue(subs)
+    inner = {name: size for name, axes, _ in _walks(template) for size, step in axes if step == 1 and size > 1}
+    return {sub: max((inner.get(name, 1) for name in sub.get_buffer_names()), default=1) for sub in prologue}
+
+
+def _linear_over(axes, width):
+    """Whether the inner `width` positions of a prologue walk take one constant step. A template
+    flattens them to one index. A change of stride inside it turns the load into a gather."""
+    span, next_step = 1, None
+    for size, step in reversed(axes):
+        if span >= width:
+            break
+        if size == 1:
+            continue
+        if next_step is not None and step != next_step:
+            return False
+        span *= size
+        next_step = size * step
+    return span % width == 0
 
 
 def _takes_in_dram(node, names):
@@ -171,11 +203,14 @@ def _takes_in_dram(node, names):
         buffer = V.graph.try_get_buffer(name)
         if getattr(buffer, "layout", None) is None or buffer.dtype == torch.bool or slot_layout(name) is None:
             out.add(name)
-    for sub in node.get_nodes():
+    subs = node.get_nodes()
+    widths = _prologue_widths(subs) if node.is_template() and len(subs) > 1 else {}
+    for sub in subs:
         for name, axes, offset in _walks(sub):
             name = real.get(name, name)
             if name in names and name not in out and (
-                    axes is None or not is_view(axes, offset, slot_layout(name))):
+                    axes is None or not is_view(axes, offset, slot_layout(name))
+                    or (sub in widths and not _linear_over(axes, widths[sub]))):
                 out.add(name)
     return out
 

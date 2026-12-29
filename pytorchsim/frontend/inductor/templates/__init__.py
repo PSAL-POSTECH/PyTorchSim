@@ -9,7 +9,7 @@ from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.select_algorithm import ExternKernelCaller, add_preprocessing_fn
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor.templates import conv, epilogue_loads, mm
+from pytorchsim.frontend.inductor.templates import conv, epilogue_loads, mm, offer
 from pytorchsim.frontend.inductor.templates.common import tog_takes_masked_rows
 
 
@@ -45,6 +45,7 @@ def install():
 
     mm.install()
     epilogue_loads.install()
+    offer.install()
     register_inductor_choices("npu", NPUChoices)
     upstream = utils.is_big_gpu
     if getattr(upstream, "npu", False):

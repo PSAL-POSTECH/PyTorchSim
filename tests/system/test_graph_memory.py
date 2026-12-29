@@ -1,6 +1,5 @@
-"""Graph-level memory (pytorchsim/frontend/inductor/graph_memory.py): the plan `assign` makes of a schedule, and a
-compiled mm -> mm chain whose first kernel leaves its output in the scratchpad for the second, stated as its memory in
-both specs, with the values unchanged, read as it lies and turned. Breaks when the plan or its statement drifts."""
+"""Graph-level memory placement and its statement in the compiled kernels' specs. Direct and transposed
+matrix views stay in the scratchpad. A fused gather and unsupported lane layouts must use DRAM."""
 import json
 import os
 import sys
@@ -12,6 +11,7 @@ import torch  # noqa: E402
 from torch._inductor import config as inductor_config  # noqa: E402
 from torch._inductor.virtualized import V  # noqa: E402
 
+from pytorchsim.backend import compiler_bridge  # noqa: E402
 from pytorchsim.frontend.inductor import backend_options, graph_memory, kernel  # noqa: E402
 
 K = graph_memory.Kernel
@@ -36,6 +36,26 @@ def test_a_buffer_that_does_not_fit_throughout_is_in_dram_for_all():
     assert plan.held == {1: {"m"}, 2: {"m", "n"}, 3: {"n"}}, plan
 
 
+def test_a_multirow_slot_needs_whole_lane_rounds_beyond_one_round():
+    slot = compiler_bridge.compiler_contract("scratchpad").ScratchpadLayout
+    for columns, fits in [(64, True), (128, True), (192, False), (256, True), (8400, False)]:
+        layout = slot(rows=4, columns=columns, lanes=128)
+        for axes in ([(4, columns), (columns, 1), (16, 0)], [(16, 0), (4, columns), (columns, 1)]):
+            assert graph_memory.is_view(axes, 0, layout) == fits, axes
+
+
+def test_a_repeated_column_group_is_not_a_lane_view():
+    slot = compiler_bridge.compiler_contract("scratchpad").ScratchpadLayout(128, 1024, 128)
+    assert graph_memory.is_view([(4, 256), (1, 0), (128, 1024), (256, 1)], 0, slot)
+    assert not graph_memory.is_view([(4, 256), (2, 0), (128, 1024), (256, 1)], 0, slot)
+
+
+def test_a_prologue_only_needs_to_be_linear_within_the_template_axis():
+    assert graph_memory._linear_over([(8, 1024), (4, 128), (128, 1)], 512)
+    assert graph_memory._linear_over([(8, 128), (4, 1024), (128, 1)], 128)
+    assert not graph_memory._linear_over([(8, 128), (4, 1024), (128, 1)], 512)
+
+
 def test_a_compiled_chain_states_the_scratchpad():
     _chain(lambda y: y)
 
@@ -44,8 +64,8 @@ def test_a_compiled_chain_that_turns_the_result_states_the_scratchpad():
     _chain(lambda y: y.T)
 
 
-def _chain(view):
-    """relu(x @ w1), seen through `view`, times w2: its values, and the memories its two kernels state."""
+def _compile(fn, *inputs):
+    """Return the functional result and the specs from the final schedule."""
     specs = []
     real = backend_options.backend_options
 
@@ -55,18 +75,37 @@ def _chain(view):
             specs.append(json.loads(options["pytorchsim_spec"]))
         return options
 
-    g = torch.Generator().manual_seed(0)
-    x, w1, w2 = (torch.randn(128, 128, generator=g, dtype=torch.bfloat16) for _ in range(3))
-    fn = lambda x, w1, w2: view(torch.relu(x @ w1)) @ w2  # noqa: E731
     torch._dynamo.reset()
     with mock.patch.object(kernel, "backend_options", record), \
             mock.patch.object(backend_options, "backend_options", record), \
             inductor_config.patch(force_disable_caches=True):
-        got = torch.compile(fn, dynamic=False)(*[t.to("npu:0") for t in (x, w1, w2)])
+        got = torch.compile(fn, dynamic=False)(*[t.to("npu:0") for t in inputs])
+    return got.cpu(), specs
+
+
+def _chain(view):
+    """relu(x @ w1), seen through `view`, times w2: its values, and the memories its two kernels state."""
+    g = torch.Generator().manual_seed(0)
+    x, w1, w2 = (torch.randn(128, 128, generator=g, dtype=torch.bfloat16) for _ in range(3))
+    got, specs = _compile(lambda x, w1, w2: view(torch.relu(x @ w1)) @ w2, x, w1, w2)
     want = (view(torch.relu(x.float() @ w1.float()).bfloat16().float()) @ w2.float()).bfloat16()
-    torch.testing.assert_close(got.cpu(), want, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(got, want, rtol=5e-2, atol=5e-2)
     kept = [{a["role"] for a in s["args"] if a["memory"] == "scratchpad"} for s in specs]
     assert {"out"} in kept and {"in"} in kept and kept[-1] == {"in"}, kept
+
+
+def test_a_transpose_flattened_into_an_mm_prologue_uses_dram():
+    def fn(x, y, w):
+        return torch.bmm(x, y).transpose(0, 1).reshape(128, -1) @ w.T
+
+    g = torch.Generator().manual_seed(0)
+    # The first product of these small integers is exactly representable in bf16.
+    x, y, w = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in
+               [(8, 128, 128), (8, 128, 256), (2304, 2048)])
+    got, specs = _compile(fn, x, y, w)
+    torch.testing.assert_close(got, fn(x.float(), y.float(), w.float()).bfloat16(), rtol=0, atol=0)
+    uses = {(arg["role"], arg["memory"]) for s in specs for arg in s["args"] if arg["sizes"] == [8, 128, 256]}
+    assert uses == {("out", "dram"), ("in", "dram")}, specs
 
 
 if __name__ == "__main__":

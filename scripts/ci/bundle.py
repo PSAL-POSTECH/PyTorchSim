@@ -1,6 +1,7 @@
 """Write the kernels PyTorchSim builds for the compiler's validation workloads (its tpu_v6e_*.csv rows):
     python scripts/ci/bundle.py OUT [SUITE...] [--jobs N] [--reuse PREV] [--keys KEYS] [--where COL=VALUE...]
-OUT/bundle.json, and per workload OUT/<workload>/manifest.json and <NN>_<kernel>/ (spec, module, inputs)."""
+OUT/bundle.json, and per workload OUT/<workload>/manifest.json and <NN>_<kernel>/ (spec, module, inputs). A workload
+that fails to build leaves no directory and is named, with why, in OUT/failed.json; the rest are built and it exits 1."""
 
 import argparse
 import csv
@@ -669,7 +670,8 @@ def _rank(suite):
 
 def main(out, suites=None, jobs=1, keys=None, prev=None, conditions=None):
     """Write `suites`' workloads (default all, or those `conditions` keep) into `out`, replacing each one's
-    directory there, in `jobs` processes; each one whose key `prev` holds is copied from it instead of built."""
+    directory there, in `jobs` processes; each one whose key `prev` holds is copied from it instead of built.
+    {workload: why} of those that failed, which OUT/failed.json holds as well."""
     os.makedirs(out, exist_ok=True)
     keys = keys or os.path.join(os.path.dirname(out), "keys")
     names, reused = largest_first(suites, conditions), []
@@ -681,22 +683,34 @@ def main(out, suites=None, jobs=1, keys=None, prev=None, conditions=None):
         pool = multiprocessing.get_context("spawn").Pool(jobs)
         built = pool.imap_unordered(_build, [(out, *n, keys) for n in names])
     else:
-        pool, built = None, (build(out, *n, keys) for n in names)
+        pool, built = None, (_build((out, *n, keys)) for n in names)
     for name, kernels in reused:
         print(f"[bundle] {name}: reused {kernels}", flush=True)
-    for name, kernels in built:
-        print(f"[bundle] {name}: {kernels}", flush=True)
-    print(f"[bundle] {len(reused)} reused, {len(names)} built", flush=True)
+    failed = {}
+    for name, kernels, why in built:
+        print(f"[bundle] {name}: {kernels if why is None else 'FAILED, ' + why}", flush=True)
+        if why is not None:
+            failed[name] = why
+    print(f"[bundle] {len(reused)} reused, {len(names) - len(failed)} built, {len(failed)} failed", flush=True)
     if pool is not None:
         pool.close()
         pool.join()
     with open(os.path.join(out, "bundle.json"), "w") as f:
         json.dump({"pytorchsim": pts_commit(), "torch": torch.__version__, **identity()}, f, indent=1,
                   sort_keys=True)
+    with open(os.path.join(out, "failed.json"), "w") as f:
+        json.dump(failed, f, indent=1, sort_keys=True)
+    return failed
 
 
 def _build(args):
-    return build(*args)
+    """build's (name, kernels) and None, or (name, None, why it failed)."""
+    out, _, name, _ = args
+    try:
+        return (*build(*args), None)
+    except Exception as e:
+        shutil.rmtree(os.path.join(out, name), ignore_errors=True)
+        return name, None, f"{type(e).__name__}: {e}"
 
 
 if __name__ == "__main__":
@@ -709,5 +723,5 @@ if __name__ == "__main__":
     ap.add_argument("--where", nargs="+", metavar="COL=VALUE",
                     help="only the workloads the compiler's simulate_shapes.py --where keeps")
     a = ap.parse_args()
-    main(os.path.abspath(a.out), set(a.suites), a.jobs, a.keys and os.path.abspath(a.keys),
-         a.reuse and os.path.abspath(a.reuse), a.where)
+    sys.exit(bool(main(os.path.abspath(a.out), set(a.suites), a.jobs, a.keys and os.path.abspath(a.keys),
+                       a.reuse and os.path.abspath(a.reuse), a.where)))

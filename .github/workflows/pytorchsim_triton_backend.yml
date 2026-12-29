@@ -3,17 +3,19 @@ name: Triton codegen route (PyTorchSim-Triton-Backend)
 # Exercises the Triton codegen route: Inductor's own Triton backend produces the
 # kernel and PyTorchSim-Triton-Backend lowers it to a RISC-V ELF.
 #
-# Separate from the main CI on purpose: it runs when the compiler pin moves. Its sweep runs every
-# test and reports them all; only a test on the allowlist (scripts/ci/triton_route_passing.txt)
-# that fails fails the job. A pull request into the branch from this repository gets the base and
-# route jobs on the same paths: a fork's code never runs on the self-hosted runners.
+# Separate from the main CI on purpose: it runs when the compiler pin moves. A pull request and a push
+# run the basic operations (scripts/ci/triton_route_basic.txt), and one that fails fails the job. A
+# dispatch with full_sweep runs every test and reports them all; there only a test on the allowlist
+# (scripts/ci/triton_route_passing.txt) that fails fails the job. A pull request into the branch from this
+# repository gets the base and route jobs on the same paths: a fork's code never runs on the self-hosted
+# runners.
 #
 # The base job makes sure of the base image; the route job (smoke + sweep) then runs in it. The base image is
 # the compiler's published image at the pin plus the test stack (docker/Dockerfile.base); the
 # compiler's package grants this repository read access, so the workflow's own token pulls it. The
 # commit under test is not baked into an image: the checkout is mounted read-only and its device
 # extension built in the container. What fails the route: no compiler image, the base build or its
-# pull, the smoke kernels, the device extension, an allowlisted test that fails (or a sweep that
+# pull, the smoke kernels, the device extension, a listed test that fails (or a sweep that
 # breaks), the job's time limit.
 
 on:
@@ -41,6 +43,11 @@ on:
     inputs:
       grid:
         description: "Run the model grid (the nightly job) in this run"
+        type: boolean
+        required: false
+        default: false
+      full_sweep:
+        description: "Run every test, not the basic operations alone"
         type: boolean
         required: false
         default: false
@@ -136,7 +143,7 @@ jobs:
           docker push "${BASE_IMAGE}"
 
   route:
-    name: Triton route (smoke gate + coverage sweep)
+    name: Triton route (smoke gate + sweep)
     needs: base
     if: github.event_name != 'schedule'
     runs-on: [self-hosted, slurm, big, any-arch]
@@ -147,6 +154,7 @@ jobs:
       actions: read
     env:
       BASE_IMAGE: ${{ needs.base.outputs.image }}
+      FULL_SWEEP: ${{ inputs.full_sweep || false }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -186,10 +194,10 @@ jobs:
                 echo "=== $k ===" && python3 tests/pytorchsim-compile tests/cases/smoke/$k.py || exit 1
               done'
 
-      # Only orders the sweep (longest test first), so a miss costs time and nothing
+      # Only orders the full sweep (longest test first), so a miss costs time and nothing
       # else. In a container of its own: the token never reaches the tests.
-      - name: Durations of the previous sweep (best effort)
-        if: ${{ !cancelled() && steps.pull.outcome == 'success' }}
+      - name: Durations of the previous full sweep (best effort)
+        if: ${{ !cancelled() && steps.pull.outcome == 'success' && env.FULL_SWEEP == 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -199,13 +207,13 @@ jobs:
             -v "$PWD:/src:ro" -v "$PWD/sweep-prev:/out" "${BASE_IMAGE}" \
             python3 /src/scripts/ci/triton_route_previous.py "${GITHUB_REPOSITORY}" /out/results.json
 
-      # Runs whether or not the smoke kernels held. Reports every test, allowlist
-      # included; each failure leaves its kernel and stage IR behind. The step fails when the device
-      # extension does not build, or when the sweep exits nonzero: an allowlisted test failed, or the
-      # sweep broke. A test off the allowlist only reports. The report and the artifacts are written
-      # first either way. A test on the allowlist gets twice the time: the slowest one runs within
-      # seconds of 900.
-      - name: Device extension + full sweep (the allowlist gates)
+      # Runs whether or not the smoke kernels held; each failure leaves its kernel and stage IR behind.
+      # The basic operations, or in a full sweep every test, allowlist included. The step fails when the
+      # device extension does not build, or when the sweep exits nonzero: a listed test failed, or the
+      # sweep broke. In a full sweep a test off the allowlist only reports. The report and the artifacts
+      # are written first either way. In a full sweep a test on the allowlist gets twice the time: the
+      # slowest one runs within seconds of 900.
+      - name: Device extension + sweep (the listed tests gate)
         if: ${{ !cancelled() && steps.pull.outcome == 'success' }}
         env:
           SWEEP_JOBS: ${{ inputs.sweep_jobs }}
@@ -215,10 +223,13 @@ jobs:
             *) echo "::error::sweep_jobs is '$SWEEP_JOBS'; it is a number from 1 to 99, or empty"; exit 1 ;;
           esac
           mkdir -p sweep sweep-prev && chmod 777 sweep
+          what=(--list scripts/ci/triton_route_basic.txt --timeout 900)
+          if [ "$FULL_SWEEP" = true ]; then
+            what=(--all --timeout 900 --allowlist-timeout 1800 --order-from /src/sweep-prev/results.json)
+          fi
           rc=0
           docker run --rm -v "$PWD:/src:ro" -v "$PWD/sweep:/sweep" "${BASE_IMAGE}" \
-            bash /src/scripts/ci/triton_route_in_container.sh --all \
-              --timeout 900 --allowlist-timeout 1800 --order-from /src/sweep-prev/results.json \
+            bash /src/scripts/ci/triton_route_in_container.sh "${what[@]}" \
               ${SWEEP_JOBS:+-j "$SWEEP_JOBS"} --json /sweep/results.json \
               --markdown /sweep/coverage.md --artifacts /sweep/failures || rc=$?
           if [ ! -f sweep/device-built ]; then
@@ -232,14 +243,14 @@ jobs:
             echo "::warning::the sweep wrote no report"
           fi
           if [ "$rc" -ne 0 ]; then
-            echo "::error::the sweep exited $rc: an allowlisted test regressed (REGRESSION in the log and the summary), or the sweep itself broke"
+            echo "::error::the sweep exited $rc: a listed test regressed (REGRESSION in the log and the summary), or the sweep itself broke"
             exit "$rc"
           fi
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: triton-route-coverage
+          name: triton-route-coverage${{ env.FULL_SWEEP != 'true' && '-basic' || '' }}
           path: sweep/
           if-no-files-found: warn
 

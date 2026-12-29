@@ -14,7 +14,8 @@ on:
 
 # The list below is mirrored by hand from scripts/ci/triton_route_passing.txt, one container per
 # test file, and is not identical to it: a file the allowlist runs as several entries (Gemma's
-# --preset) runs here once without arguments, which runs the same presets in one process, and
+# --preset) runs here once without arguments, which runs the same presets in one process (but
+# test_resnet.py ResNet-18 alone, not its --model_type resnet50 entry), and
 # tests/system tests the allowlist leaves out run here too: test_breakdown_viewer,
 # test_generated_kernel_axes, test_launch_dir, test_npuwattch_json, test_one_layer_kv_write,
 # test_one_layer_mask, test_route_allowlist, test_togsim_exit and test_togsim_result, which emit
@@ -47,12 +48,15 @@ jobs:
           - tests/models/Yolov5/test_yolov5.py
           - tests/models/test_clip.py
           - tests/models/test_convnextv2.py
+          - tests/models/test_resnet.py
           - tests/models/test_single_perceptron.py
           - tests/models/test_transformer.py
           - tests/models/test_vit.py
           - tests/ops/attention/test_gqa.py
           - tests/ops/attention/test_rpa_decode.py
           - tests/ops/attention/test_rpa_prefill.py
+          - tests/ops/conv/test_conv_channels_last.py
+          - tests/ops/conv/test_max_pool.py
           - tests/ops/elementwise/test_activation.py
           - tests/ops/elementwise/test_add.py
           - tests/ops/elementwise/test_exponent.py
@@ -81,6 +85,7 @@ jobs:
           - tests/system/test_session_cycles.py
           - tests/system/test_qemu_placement.py
           - tests/system/test_tensor_placement.py
+          - tests/system/test_timed_conv.py
           - tests/system/test_togsim_exit.py
           - tests/system/test_togsim_result.py
     steps:

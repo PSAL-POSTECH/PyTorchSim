@@ -5,6 +5,7 @@ that fails to build leaves no directory and is named, with why, in OUT/failed.js
 
 import argparse
 import csv
+import functools
 import hashlib
 import importlib.util
 import json
@@ -304,6 +305,19 @@ def _dense_qwen_layer(section, name, T, S):
     return _dense_layer(name, T, S) if section == "layer" else _dense_op(name, T, S)
 
 
+@functools.cache
+def _resnet50_model():
+    """torchvision's ResNet-50 for inference in bf16, its weights drawn."""
+    from torchvision.models import resnet50
+    return resnet50().eval().requires_grad_(False).to(torch.bfloat16)
+
+
+def _resnet50(images):
+    """The whole model over `images` 224 x 224 images, channels last."""
+    return _resnet50_model(), lambda g: [x.to(memory_format=torch.channels_last)
+                                         for x in randn((images, 3, 224, 224))(g)]
+
+
 #: (suite, the csv under validation/<suite>/, the columns that name a workload, the program a row
 #: without a `program` column runs, the function and the maker of its inputs from a generator). The
 #: suite is the compiler's.
@@ -328,6 +342,8 @@ SUITES = [
      lambda d: _qwen_layer(**d)),
     ("qwen3_8b", "tpu_v6e_qwen3_8b_layer_torchxla.csv", ("section", "name", "T", "S"), None,
      lambda d: _dense_qwen_layer(**d)),
+    ("resnet50", "tpu_v6e_resnet50_jax.csv", ("images",), None,
+     lambda d: _resnet50(**d)),
 ]
 
 #: Columns that name a program, a kind or a piece of a model rather than a size.
@@ -535,6 +551,8 @@ def capture(name, fn, make, out):
     LAUNCHED.clear()
     torch._dynamo.reset()
     xs = [x.to("npu:0") for x in make(torch.Generator().manual_seed(0))]
+    if isinstance(fn, torch.nn.Module):
+        fn = fn.to("npu:0", memory_format=torch.channels_last)
     torch.compile(fn, dynamic=False)(*xs)
     kept, launches, made = {}, [], 0
     for launch in LAUNCHED:

@@ -165,7 +165,8 @@ def _launch(kernel):
 
 def install():
     """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
-    passes for npu graphs; and keep every axis of a kernel its own (up to three pointwise, process-wide)."""
+    passes for npu graphs; and, process-wide, keep every axis of a kernel its own (up to three pointwise) and a
+    reduction one kernel: upstream splits one of few outputs for a GPU's parallelism."""
     from pytorchsim.frontend.postgrad import PASSES
 
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
@@ -173,3 +174,4 @@ def install():
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True
+    inductor_config.split_reductions = False

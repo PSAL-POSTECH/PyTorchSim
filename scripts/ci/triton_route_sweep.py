@@ -39,6 +39,8 @@ PASSING = os.path.join(HERE, "triton_route_passing.txt")
 #: The memory the largest tests take, in GB, by the start of their entry. Any other test counts as an even share of
 #: the limit, so tests of that size alone run --jobs at a time.
 MEMORY_GB = {"tests/models/Llama/test_llama4.py": 24, "tests/models/Mixtral8x7B/": 12, "tests/models/Qwen/": 6}
+#: How many of a failed test's last lines the log shows.
+LOG_LINES = 200
 #: The limit when the container has none of its own: what the runner's job asks for.
 DEFAULT_MEMORY_GB = 64
 
@@ -94,12 +96,6 @@ def regressions(results, allow):
     """The allowlisted results that fail the gate: failed, or passed without emitting a kernel,
     which is no longer passing through the route."""
     return [r for r in results if r["test"] in allow and not (r["ok"] and r["exercised"])]
-
-
-def _why(r):
-    """Why a regressed result fails the gate, for the report."""
-    return f"**{r['stage']}** [{r['bucket']}]" if not r["ok"] else \
-        "**passed without emitting a kernel** [route not exercised]"
 
 
 def _slug(entry):
@@ -291,6 +287,8 @@ def run_one(test, timeout, artifacts, scratch):
          # fallback, extern call), so it is not coverage.
          "exercised": bool(workdirs),
          "error": "" if ok else first_error(out)}
+    if not ok:
+        r["log"] = "\n".join(out.strip().splitlines()[-LOG_LINES:])
     if not ok and artifacts:
         r["artifacts"] = os.path.relpath(
             collect(test, dump, artifacts, out, r["bucket"], stage, workdir), ROOT)
@@ -298,61 +296,29 @@ def run_one(test, timeout, artifacts, scratch):
     return r
 
 
-def write_markdown(results, path, regressed=()):
-    """The report a human reads: the allowlisted tests that regressed (what fails the job), counts
-    by cause, then every failure."""
-    passed = [r for r in results if r["ok"]]
-    failed = [r for r in results if not r["ok"]]
-    by = {}
-    for r in failed:
-        by.setdefault(r["bucket"], []).append(r)
+def _failure(r, allow):
+    """One failed result as a row: the test, whether it fails the job, where it stopped, the error."""
+    where = f"{r['stage']} [{r['bucket']}]" if not r["ok"] else "passed without emitting a kernel"
+    error = r["error"][:160].replace("|", "\\|").replace("`", "'")
+    return f"| `{r['test']}` | {'yes' if r['test'] in allow else 'no'} | {where} | {f'`{error}`' if error else ''} |"
 
-    real = [r for r in passed if r["exercised"]]
-    L = ["# Triton route coverage", "",
-         f"**{len(real)}/{len(results)} pass through the Triton route.** "
-         f"({len(passed)-len(real)} more pass without exercising it -- CPU-only, "
-         f"eager fallback, or a path that bypasses Inductor.)", ""]
-    if regressed:
-        L += [f"## REGRESSION: {len(regressed)} allowlisted test(s) failed or left the route", ""]
-        L += [f"- `{r['test']}` — {_why(r)}" for r in regressed] + [""]
-    if failed:
-        L += ["| cause | count | owner |", "|---|---|---|"]
-        OWNER = {
-            "device_op": "device -- op not registered for npu",
-            "triton_helpers": "pytorchsim/frontend/inductor -- needs a vendored copy",
-            "spec_incomplete": "pytorchsim/contract -- a field the compiler requires is missing",
-            "compiler_stage": "the compiler lowering passes",
-            "reduction": "the compiler -- no lane-aware reduction",
-            "dynamic_shape": "pytorchsim/frontend/inductor -- shape-specialised launch",
-            "matmul_timing": "build_tog -- compute node lookup",
-            "togsim": "TOGSim / the TOG",
-            "wrong_values": "numerics -- investigate",
-            "missing_dep": "test environment (present in the CI image)",
-            "timeout": "too slow, or hung",
-            "other": "unclassified",
-        }
-        for b, rs in sorted(by.items(), key=lambda kv: -len(kv[1])):
-            L.append(f"| {b} | {len(rs)} | {OWNER.get(b, '')} |")
-        L += ["", "## Failures", ""]
-        for b, rs in sorted(by.items(), key=lambda kv: -len(kv[1])):
-            L.append(f"### {b} ({len(rs)})")
-            L.append("")
-            for r in sorted(rs, key=lambda r: r["test"]):
-                L.append(f"- `{r['test']}` — **{r['stage']}**")
-                if r["error"]:
-                    L.append(f"  - `{r['error'][:160]}`")
-                if r.get("artifacts"):
-                    L.append(f"  - artifacts: `{r['artifacts']}`")
-            L.append("")
-    if real:
-        L += ["## Passing through the route", ""]
-        L += [f"- `{r['test']}`" for r in real] + [""]
-    other = [r for r in passed if not r["exercised"]]
-    if other:
-        L += ["## Passing without exercising the route", ""]
-        L += [f"- `{r['test']}`" for r in other] + [""]
+
+def write_markdown(results, path, allow=(), title="Tests"):
+    """The report a human reads, one page: how many passed, each failure with its cause, then every test's time."""
+    regressed = regressions(results, allow)
+    bad = regressed + [r for r in results if not r["ok"] and r not in regressed]
+    L = [f"## {title}: {len(results) - len(bad)} of {len(results)} pass", ""]
+    if bad:
+        L += ["| failed | fails the job | where | error |", "|---|---|---|---|"]
+        L += [_failure(r, allow) for r in bad]
+        L += ["", "Each failure's output is in the log, its kernel and stage IR in the artifact.", ""]
+    good = sorted((r for r in results if r not in bad), key=lambda r: -r["seconds"])
+    if good:
+        table = ["| passed | seconds |", "|---|---:|"]
+        table += [f"| `{r['test']}`{'' if r['exercised'] else ' (no kernel emitted)'} | {r['seconds']:.1f} |" for r in good]
+        L += table if len(good) <= 20 else ["<details><summary>Passed</summary>", "", *table, "", "</details>"]
     with open(path, "w") as f:
-        f.write("\n".join(L))
+        f.write("\n".join(L) + "\n")
 
 
 def main():
@@ -398,8 +364,7 @@ def main():
         os.makedirs(args.artifacts, exist_ok=True)
 
     limit = {t: args.allowlist_timeout or args.timeout for t in allow}
-    print(f"Triton route sweep: {len(tests)} tests, {args.jobs} at a time"
-          f"{'' if args.all else ' (allowlist)'}\n")
+    print(f"{len(tests)} tests, {args.jobs} at a time\n")
     results, done = [], 0
 
     def report(r):
@@ -410,6 +375,9 @@ def main():
             else f"  [{r['bucket']}] @{r['stage']}  {r['error'][:70]}"
         print(f"  {done:3d}/{len(tests)}  {mark} {r['seconds']:7.1f}s  "
               f"{r['test']}{extra}", flush=True)
+        log = r.pop("log", None)
+        if log:
+            print(f"::group::output of {r['test']}\n{log}\n::endgroup::", flush=True)
 
     if args.jobs == 1:
         for t in tests:
@@ -431,36 +399,17 @@ def main():
     shutil.rmtree(scratch, ignore_errors=True)
 
     passed = [r for r in results if r["ok"]]
-    failed = [r for r in results if not r["ok"]]
     real = [r for r in passed if r["exercised"]]
     regressed = regressions(results, allow)
 
-    print(f"\n{'='*72}\npassed {len(passed)}/{len(results)}"
-          f"  ({len(real)} through the Triton route, "
-          f"{len(passed)-len(real)} without exercising it)")
-    if failed:
-        by = {}
-        for r in failed:
-            by.setdefault(r["bucket"], []).append(r)
-        print("\nfailures by cause:")
-        for b, rs in sorted(by.items(), key=lambda kv: -len(kv[1])):
-            print(f"  {b:16s} {len(rs):3d}")
-        print("\nwhere they stopped:")
-        st = {}
-        for r in failed:
-            st[r["stage"]] = st.get(r["stage"], 0) + 1
-        for s, n in sorted(st.items()):
-            print(f"  {s:40s} {n:3d}")
+    print(f"\n{len(passed)} of {len(results)} pass"
+          + (f", {len(passed) - len(real)} of them without emitting a kernel" if len(passed) > len(real) else ""))
 
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=2)
-        print(f"\nwrote {args.json}")
     if args.markdown:
-        write_markdown(results, args.markdown, regressed)
-        print(f"wrote {args.markdown}")
-    if args.artifacts and failed:
-        print(f"wrote {args.artifacts}/ ({len(failed)} failure dirs)")
+        write_markdown(results, args.markdown, allow, "Every test" if args.all else "Basic operations")
 
     if args.update_allowlist:
         dropped = write_allowlist([r["test"] for r in real])
@@ -469,13 +418,10 @@ def main():
             print(f"  dropped: {t}")
         return 1 if dropped else 0
 
-    if regressed:
-        print(f"\nREGRESSION: {len(regressed)} allowlisted test(s) failed or left the route")
-        for r in regressed:
-            print(f"  {r['test']}  " + (f"[{r['bucket']}] {r['error']}" if not r["ok"]
-                                        else "passed without emitting a kernel"))
-        return 1
-    return 0
+    for r in regressed:
+        why = f"[{r['bucket']}] {r['error']}" if not r["ok"] else "passed without emitting a kernel"
+        print(f"::error::{r['test']}: {why}")
+    return 1 if regressed else 0
 
 
 if __name__ == "__main__":

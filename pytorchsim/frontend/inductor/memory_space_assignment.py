@@ -1041,14 +1041,14 @@ def _lane_steps(lengths):
 
 
 def _accesses(node, reads):
-    """{buffer: bytes} `node` reads (or writes), upstream's count: a fused node's accesses together, at most the buffer and
-    none of one that stays inside it; a template reads its inputs whole. A mutated buffer goes by its own name; a
-    dependence that only orders is no access."""
+    """{buffer: bytes} `node` reads (or writes), upstream's count: a fused node's accesses together, at most the buffer,
+    none of one that stays inside it and no read of one it makes; a template reads its inputs whole. A mutated buffer
+    goes by its own name; a dependence that only orders is no access."""
     from torch._inductor.dependencies import WeakDep
     from torch._inductor.virtualized import V
 
     kinds = {"include_reads": reads, "include_writes": not reads}
-    parts = Counter()
+    made, parts = node.get_buffer_names() if reads else (), Counter()
     for sub in node.get_nodes():
         parts.update(sub.get_read_write_buffer_accesses(**kinds))
     whole = node.get_read_write_buffer_accesses(**kinds)
@@ -1058,7 +1058,7 @@ def _accesses(node, reads):
             whole[x.get_name()] = parts[x.get_name()] = int(size) * x.get_dtype().itemsize
     out = {}
     for dep in node.read_writes.reads if reads else node.read_writes.writes:
-        if not isinstance(dep, WeakDep) and (dep.name in whole or not whole):
+        if not isinstance(dep, WeakDep) and dep.name not in made and (dep.name in whole or not whole):
             name = V.graph.scheduler.mutation_real_name.get(dep.name, dep.name)
             out[name] = max(out.get(name, 0), min(whole.get(dep.name, 0), parts[dep.name]))
     return out

@@ -14,7 +14,7 @@ from torch._inductor import config as inductor_config  # noqa: E402
 from torch._inductor.virtualized import V  # noqa: E402
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb  # noqa: E402
 
-from pytorchsim.frontend.inductor import backend_options, kernel  # noqa: E402
+from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_assignment  # noqa: E402
 from pytorchsim.frontend.inductor.memory_space_assignment import (  # noqa: E402
     Kernel, Machine, Prefetch, Value, Walk, _linear_over, _merged, assign, is_view, sees_slot)
 from pytorchsim_triton_compiler.contract.scratchpad import scratchpad_layout  # noqa: E402
@@ -142,6 +142,20 @@ def test_a_compiled_chain_states_its_memories():
     torch.testing.assert_close(got, want, rtol=5e-2, atol=5e-2)
     kept = [{a["role"] for a in s["args"] if a["memory"] == "scratchpad"} for s in specs]
     assert "out" in kept[0] and kept[-1] == {"in"}, kept
+
+
+def test_a_value_made_inside_a_kernel_is_no_input_of_the_plan():
+    others, real = [], memory_space_assignment.assign
+
+    def record(kernels, values, *args):
+        others.append({v.name for v in values if v.is_input} - V.graph.graph_inputs.keys())
+        return real(kernels, values, *args)
+
+    g = torch.Generator().manual_seed(0)
+    x, y, w = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [(8, 128, 32), (128, 128), (256, 128)])
+    with mock.patch.object(memory_space_assignment, "assign", record):
+        _compile(lambda x, y, w: x.transpose(0, 1).reshape(128, -1) @ w + y, x, y, w)
+    assert others == [set()], others
 
 
 def test_a_transpose_flattened_into_an_mm_prologue_uses_dram():

@@ -318,6 +318,34 @@ def _resnet50(images):
                                          for x in randn((images, 3, 224, 224))(g)]
 
 
+def _scale(x, dim):
+    """torchao's symmetric int8 scale of x over `dim`, in x's dtype."""
+    low, high = x.amin(dim, keepdim=True).clamp(max=0), x.amax(dim, keepdim=True).clamp(min=0)
+    return (torch.maximum(-low, high) / 127.5).float().clamp(min=torch.finfo(torch.float32).eps)
+
+
+def _quantized(x, scale):
+    return torch.round(x * scale.reciprocal()).clamp(-128, 127).to(torch.int8)
+
+
+def _w8a8(program, M, K, N):
+    """torchao's W8A8 Linear with a bias as torch.compile sees it: the bf16 input int8 at a scale per row (dynamic)
+    or at one given scale (static), the int8 matmul summed in int32, then the product scaled back to bf16. The int8
+    weight [N, K] has a scale per output channel (dynamic) or one (static)."""
+    static = program == "w8a8_static"
+
+    def run(x, w, w_scale, bias, scale=None):
+        s = scale if static else _scale(x, 1).to(x.dtype).float()
+        acc = torch.mm(_quantized(x, s).to(torch.int32), w.t().to(torch.int32))
+        return ((acc * s).to(x.dtype) * w_scale + bias).to(x.dtype)
+
+    def make(g):
+        x, w, bias = randn((M, K))(g) + randn((N, K), scale=K ** -0.5)(g) + randn((N,))(g)
+        w_scale = _scale(w, (0, 1) if static else 1)
+        return [x, _quantized(w, w_scale), w_scale.reshape(-1), bias] + ([_scale(x, (0, 1))] if static else [])
+    return run, make
+
+
 #: (suite, the csv under validation/<suite>/, the columns that name a workload, the program a row
 #: without a `program` column runs, the function and the maker of its inputs from a generator). The
 #: suite is the compiler's.
@@ -344,6 +372,8 @@ SUITES = [
      lambda d: _dense_qwen_layer(**d)),
     ("resnet50", "tpu_v6e_resnet50_jax.csv", ("images",), None,
      lambda d: _resnet50(**d)),
+    ("quant", "tpu_v6e_w8a8_jax.csv", ("program", "M", "K", "N"), None,
+     lambda d: _w8a8(**d)),
 ]
 
 #: Columns that name a program, a kind or a piece of a model rather than a size.

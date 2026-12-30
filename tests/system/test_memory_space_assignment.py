@@ -200,6 +200,19 @@ def test_halves_of_rows_swapped_as_a_rotary_embedding_does():
         assert specs[0]["args"][-1]["memory"] == memory, (rows, specs)
 
 
+def test_a_part_of_the_axis_masked_to_one_row_is_walked_by_whole_blocks():
+    def fn(x, table):
+        cos, sin = (table * 2).unsqueeze(1), (table + 1).unsqueeze(1)
+        a, b = x.chunk(2, -1)
+        return torch.cat([a * cos - b * sin, a * sin + b * cos], -1)
+
+    g = torch.Generator().manual_seed(0)
+    x, table = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [(32, 8, 128), (32, 64)])
+    got, specs = _compile(fn, x, table)
+    torch.testing.assert_close(got, fn(x, table), rtol=0, atol=0)
+    assert [a["memory"] for a in specs[-1]["args"] if a["sizes"] == [32, 64]] == ["scratchpad"] * 2, specs[-1]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

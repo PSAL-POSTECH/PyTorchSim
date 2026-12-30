@@ -186,6 +186,21 @@ def test_rows_a_tile_passes_use_dram():
         assert uses == {("out", memory), ("in", memory)}, (rows, specs)
 
 
+def test_rows_of_one_lane_round_are_walked_as_one_run():
+    def fn(x, w):
+        return (x @ w).view(256, 4, 2, 128).permute(1, 0, 2, 3).contiguous()
+
+    g = torch.Generator().manual_seed(0)
+    x, w = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [(2048, 64), (64, 128)])
+    blocks, over_lanes = [], memory_space_assignment.over_lanes
+    record = lambda *args: blocks.append(over_lanes(*args)) or blocks[-1]
+    with mock.patch.object(memory_space_assignment, "over_lanes", record):
+        got, specs = _compile(fn, x, w)
+    torch.testing.assert_close(got, fn(x.float(), w.float()).bfloat16(), rtol=0, atol=0)
+    assert {a["memory"] for s in specs for a in s["args"] if a["sizes"] == [2048, 128]} == {"scratchpad"}, specs
+    assert blocks[-1][0]["x"] == 256, blocks
+
+
 def test_halves_of_rows_swapped_as_a_rotary_embedding_does():
     def fn(x, w, cos, sin):
         q = (x @ w).view(1, -1, 8, 128).transpose(1, 2)

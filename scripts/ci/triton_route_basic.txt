@@ -2,6 +2,7 @@
 tests/ops/attention/test_sdpa.py
 tests/ops/elementwise/test_add.py
 tests/ops/gemm/test_grouped_gemm.py
+tests/ops/gemm/test_int8_matmul.py int_mm w8a8_dynamic
 tests/ops/gemm/test_matmul.py
 tests/ops/reduce/test_layernorm.py
 tests/ops/reduce/test_reduce.py

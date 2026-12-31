@@ -7,7 +7,7 @@ import triton.language as tl
 from torch.library import wrap_triton
 
 from pytorchsim.frontend.inductor.triton_kernels.attention import (
-    FusedSDPA, _attend, _bias_as_strides, _decode_kernel)
+    FusedSDPA, _attend, _bias_as_strides, _decode_kernel, _within)
 
 
 class TokenwiseSDPA(FusedSDPA):
@@ -67,8 +67,8 @@ def _tokenwise_decode_kernel(q_ptr, k_ptr, v_ptr, o_ptr, m_ptr, HKV: tl.constexp
         mbase = b * MB + (h * G + tl.where(rows, rg[:, None], 0)) * MH
         for start in range(0, S, BKV):
             m_i, l_i, acc = _attend(q, qx, m_i, l_i, acc, k_ptr, v_ptr, b * KB + h * KH, b * VB + h * VH, pos,
-                                    start + tl.arange(0, BKV), KS, VS, DA, DB, DV, SCALE, False,
-                                    KEYS, DW, VW, 0, m_ptr, mbase, 0, MK, MKIND)
+                                    start + tl.arange(0, BKV), _within(start + tl.arange(0, BKV), KEYS),
+                                    KS, VS, DA, DB, DV, SCALE, False, KEYS, DW, VW, 0, m_ptr, mbase, 0, MK, MKIND)
         op = o_ptr + (b * HKV + h) * (G * DV) + rg[:, None] * DV + rv[None, :]
         out = (acc / l_i[:, None]).to(o_ptr.dtype.element_ty)
         if VW > 0:

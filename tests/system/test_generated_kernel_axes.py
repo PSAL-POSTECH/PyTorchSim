@@ -139,9 +139,15 @@ def test_a_convolution_of_wide_channels_is_a_dot_a_tap():
     assert source.count("tl.dot(") == 9, source
 
 
+def test_a_convolution_of_several_images_is_one_tile_of_all_their_pixels():
+    source = _source(_convolution(64, 1), _images(8, 64, 56))
+    assert _constant(source, "BLOCK_M") >= 8 * 56 * 56, source
+
+
 if __name__ == "__main__":
     test_generated_kernel_axes()
     test_an_mm_epilogue_loads_a_channel_vector_once_a_column()
     test_a_max_pool_is_one_program_of_the_rows_it_has()
     test_a_convolution_of_wide_channels_is_a_dot_a_tap()
+    test_a_convolution_of_several_images_is_one_tile_of_all_their_pixels()
     print("PASS")

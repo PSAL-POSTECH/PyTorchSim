@@ -15,6 +15,7 @@ from torch._inductor.virtualized import V
 from pytorchsim import config
 from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 from pytorchsim.frontend.inductor.gemm_tiles import gemm_tiles
+from pytorchsim.frontend.inductor.templates import common, conv
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +33,10 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
     bias = False
 
     def _tiles(self, m, n, k, dtype_size):
-        """The tiles offered for an m x n x k GEMM, cheapest first."""
-        return gemm_tiles(m, n, k, dtype_size, bias=self.bias)[:offered()]
+        """The tiles offered for an m x n x k GEMM, cheapest first; a 1x1 convolution's, whose rows are every image's
+        pixels, may be as large as Triton takes."""
+        most = {} if conv.conv_node() is None else {"most": common.TRITON_MAX_TENSOR_NUMEL}
+        return gemm_tiles(m, n, k, dtype_size, bias=self.bias, **most)[:offered()]
 
     def _get_config_generator(self):
         def configs(m, n, k, **kwargs):

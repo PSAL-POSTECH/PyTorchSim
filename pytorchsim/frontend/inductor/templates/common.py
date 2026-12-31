@@ -1,8 +1,8 @@
 """What the npu's own templates share: the device tests, how many tiles one is offered, the scratchpad budget."""
 
 import torch
-from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL  # noqa: F401
 from torch._inductor.runtime.runtime_utils import next_power_of_2  # noqa: F401
+from triton.language.core import TRITON_MAX_TENSOR_NUMEL  # noqa: F401
 
 from pytorchsim import config
 

@@ -44,7 +44,7 @@ CASES = [
     ("3x3, 256 to 256", True, (1, 256, 7, 7), [conv(256, 256, 3, padding=1, bias=False)]),
     ("1x3, one row and one border column", True, (1, 16, 1, 10),
      [conv(16, 16, (1, 3), stride=2, padding=(0, 1))]),
-    ("3x3 to one pixel", False, (2, 16, 3, 3), [conv(16, 40, 3, bias=False)]),
+    ("3x3 to one pixel", True, (2, 16, 3, 3), [conv(16, 40, 3, bias=False)]),
     ("3x3, 20 to 30 channels", True, (1, 20, 10, 10), [conv(20, 30, 3, padding=1)]),
     ("3x3, BN and ReLU fused", True, (1, 64, 14, 14),
      [conv(64, 64, 3, padding=1, bias=False), torch.nn.BatchNorm2d(64), torch.nn.ReLU()]),

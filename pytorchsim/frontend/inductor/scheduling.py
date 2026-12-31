@@ -2,6 +2,7 @@
 of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader (a reduction, what a broadcast reads);
 NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
+import functools
 import math
 
 import sympy
@@ -372,6 +373,27 @@ def _install_own_buffers():
     user_lowerings[convert] = convert_reduction
 
 
+def _put_in_rows(put, copied, x, indices, values, accumulate=False):
+    """The index_put `put` into `x`, or a copy of it, that no buffer holds, made in one with the indexed dimensions
+    outermost, as XLA lays a scatter's result; what reads it sees x's order. None where they are, or x has a buffer."""
+    from torch._inductor.lowering import clone, permute
+
+    sizes, at = x.get_size(), [d for d, index in enumerate(indices) if index is not None]
+    rest = [d for d in range(len(sizes)) if d not in at]
+    if isinstance(x.data, ir.BaseView) or ir.IRNode.is_realized_node(x.data.data) or all(
+            sizes[d] == 1 for d in rest if d < at[-1]) or any(
+            indices[d].get_dtype() in (torch.bool, torch.uint8) for d in at):
+        return None
+    x, order = clone(x) if copied else x, at + rest
+    rows = clone(permute(x, order))
+    rows.realize()
+    rows.data.freeze_layout()
+    seen = permute(rows, [order.index(d) for d in range(len(sizes))])
+    put(seen, indices, values, accumulate)
+    x.data.data = clone(seen).data.data
+    return x
+
+
 def _install_data_movement():
     """Make a buffer of each computed operand of a slice, a concatenation, a pad, an index or an index_put: XLA fuses no
     computation into one of them. A slice is computed too where it is joined or padded. An operand of the first three
@@ -389,6 +411,11 @@ def _install_data_movement():
             made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
             if NpuScheduling.is_own_buffer(made.data if isinstance(made, ir.StorageBox) else made, broadcast=True):
                 x.realize()
+
+    def in_rows(put, copied, x, *args, **kwargs):
+        """_put_in_rows of `x`, or of a copy of it, with its operands realized."""
+        realize_operands(x, *args, **kwargs)
+        return _put_in_rows(put, copied, x, *args, **kwargs) if ir.get_device_type(x) == "npu" else None
 
     def order_operands(*args, **kwargs):
         """realize_operands, and the layout of each computed operand fixed."""
@@ -424,6 +451,14 @@ def _install_data_movement():
         user_lowerings[op] = order_operands
     for op in JOINING_OPS:
         user_lowerings[op] = join(op)
+    aten = torch.ops.aten
+    for op, put, copied in (
+            (aten.index_put.default, index_put_, True), (aten.index_put_.default, index_put_, False),
+            (aten._unsafe_index_put.default, _unsafe_index_put_, True),
+            (inductor_prims._unsafe_index_put_, _unsafe_index_put_, False)):
+        user_lowerings[op] = functools.partial(in_rows, put, copied)
+
+
 def _install_views():
     """Lower a view of a view as one of what the first views, whose index Inductor would compute through both."""
     from torch._inductor.lowering import user_lowerings

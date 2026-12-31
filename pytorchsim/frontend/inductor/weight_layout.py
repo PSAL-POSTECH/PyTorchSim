@@ -1,16 +1,17 @@
-"""An inference graph's convolution weights laid out once, before it runs, in the order their kernel reads them: its
-wrapper makes each copy at the first call and again only where the weight changed, where Inductor turns them at every
-call. A GraphModule's meta names them: META, {the input's index: its stride order}, read as laid_out(input, order)."""
+"""An inference graph's convolution weights laid out once, before it runs, in the order their kernel reads them: copied
+at the first call and again only where a weight changed. A GraphModule's meta names them: META, {the input's index: its
+stride order}, read as laid_out(input, order); and what folded convolutions read, FOLDED (fold.fold_convolutions)."""
 
 import torch
 from torch.utils.weak import WeakIdKeyDictionary
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.fold import fold_convolutions
 from pytorchsim.frontend.inductor.templates.common import is_npu
 
 logger = config.setup_logger()
 
-META = "npu_weight_stride_orders"
+META, FOLDED = "npu_weight_stride_orders", "npu_folded_inputs"
 
 OUTPUTS_LAST = (0, 1, 3, 2)
 
@@ -23,9 +24,10 @@ def install():
     upstream = compile_fx._compile_fx_inner
 
     def _compile_fx_inner(gm, example_inputs, *args, **kwargs):
-        """Inductor's, the weights _get_weights names in their orders among `example_inputs`."""
+        """Inductor's, the weights _get_weights names in their orders among `example_inputs`, and the folded copies."""
         if kwargs.get("is_inference"):
             example_inputs = list(example_inputs)
+            gm.meta[FOLDED] = fold_convolutions(gm, example_inputs)
             gm.meta[META] = _get_weights(gm, example_inputs, kwargs.get("static_input_idxs") or ())
             for i, order in gm.meta[META].items():
                 example_inputs[i] = _turned(example_inputs[i], order)

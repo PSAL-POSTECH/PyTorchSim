@@ -20,7 +20,9 @@ DRAM, SPAD, SCRATCHPAD = "dram", "spad", "scratchpad"
 FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE = (
     "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made")
 
-IN_DRAM = "npu_in_dram"
+IN_DRAM, AWAITED, SCRATCH = "npu_in_dram", "npu_awaited", "npu_scratch"
+"""What a template's node notes of its buffers (annotations): those it takes in DRAM alone; the inputs whose copies it
+waits for where no kernel before it covers them; and its scratch, on chip while it runs."""
 
 MIB = 1 << 20
 _PLANS, _SLOTS = weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary()
@@ -77,13 +79,15 @@ class Machine(NamedTuple):
 
 
 class Kernel(NamedTuple):
-    """A kernel of the schedule: its compute seconds, the bytes it reads and writes of each buffer, and those of them it
-    takes in DRAM alone."""
+    """A kernel of the schedule: its compute seconds, the bytes it reads and writes of each buffer, those of them it
+    takes in DRAM alone, the inputs whose copies it waits for, and the bytes of each scratch it has on chip."""
     name: str
     compute: float
     reads: dict
     writes: dict
     dram: frozenset = frozenset()
+    awaited: frozenset = frozenset()
+    scratch: dict = {}
 
 
 class Value(NamedTuple):
@@ -163,6 +167,7 @@ class Assignment:
             self.until.append(self.until[-1] + seconds)
         self.slots = [int(seconds * 1e12) for seconds in self.elapsed]
         self.longest = options.longest * machine.budget / machine.dram
+        self.own = [machine.scoped + sum(k.scratch.values()) for k in kernels]
         self.chunks, self.copies = [], []
         self.in_dram, self.allocations, self.why, self.repacks = set(), {}, {}, 0
         self.uses = {v.name: [j for j, k in enumerate(kernels) if v.name in k.reads or v.name in k.writes]
@@ -219,8 +224,8 @@ class Assignment:
                    for start, end in self._definitions(value))
 
     def _free(self, a, b):
-        """The free regions [low, high) over the kernels a..b, past the kernels' own share."""
-        low = self.machine.scoped
+        """The free regions [low, high) over the kernels a..b, past the kernels' own share and scratch."""
+        low = max(self.own[max(a, 0):b + 1], default=self.machine.scoped)
         for lo, hi in sorted((o, o + size) for p, q, o, size in self.chunks if p <= b and q >= a):
             if lo > low:
                 yield low, lo
@@ -382,7 +387,8 @@ class Assignment:
 
     def _prefetch(self, value, home, use, times):
         """(FITS, the allocation) of a copy of `value` from its DRAM `home` done before `use`: at the first start
-        where its pieces fit, else the first where the whole copy does; or (why not, None)."""
+        where its pieces fit, else the first where the whole copy does, else at `use` itself where the kernel waits for
+        it; or (why not, None)."""
         if not value.is_input or self.writers[value.name]:
             return NOT_MADE, None
         sizes, whole, why = self._slices(value), None, TOO_SHORT
@@ -405,11 +411,15 @@ class Assignment:
                     full_at = max(full_at, start) if why == FULL and not sizes else full_at
             if whole and not sizes:
                 break
+        if whole is None and value.name in self.kernels[use].awaited:
+            offset = self._place(value.footprint, use, use, times)
+            whole = None if offset is None else (use - 1, offset)
         if whole is None:
             return why, None
         start, offset = whole
         self.chunks.append((start + 1, use, offset, value.footprint))
-        self._add_copy(start, use, self._seconds(value.bytes))
+        if start + 1 < use:
+            self._add_copy(start, use, self._seconds(value.bytes))
         return FITS, Allocation("copy", SPAD, start, use, offset, start, use, [(start + 1, 0, value.footprint)])
 
     def _needs_dram(self, name, t):
@@ -593,8 +603,8 @@ def assign(kernels, values, machine, copy_bytes=None):
 
 def memories(args):
     """The memory of each of `args` ([(the buffers it is, role)] in spec order) for the kernel being generated: the
-    scratchpad where every buffer it reads through the argument is found there, and every one it writes left there, in
-    one layout; DRAM before the scheduler generates a node (a choice benchmarked while lowering)."""
+    scratchpad where every buffer it reads through the argument is found there and every one it writes left there, in
+    one layout, and for its scratch; DRAM before the scheduler generates a node (a choice timed while lowering)."""
     from torch._inductor.virtualized import V
 
     scheduler, plan = V.graph.scheduler, _get_plan()
@@ -608,7 +618,7 @@ def memories(args):
         written = names & kernel.writes.keys() if role != "in" else set()
         held = (read | written and read <= plan.reads.get(j, set()) and written <= plan.writes.get(j, set())
                 and len({slot_layout(name) for name in read | written}) == 1)
-        out.append(SCRATCHPAD if held else DRAM)
+        out.append(SCRATCHPAD if held or names & kernel.scratch.keys() else DRAM)
     return out
 
 
@@ -777,15 +787,38 @@ def _plan(scheduler):
         if isinstance(node, NopKernelSchedulerNode):
             unwritten.update(writes)
             continue
-        reads = {name: size for name, size in reads.items() if name not in unwritten}
+        scratch = {name: _footprint(name) for name in _noted(node, SCRATCH)}
+        reads = {name: size for name, size in reads.items() if name not in unwritten | scratch.keys()}
+        writes = {name: size for name, size in writes.items() if name not in scratch}
         unwritten.difference_update(writes)
         nodes.append(node)
         kernels.append(Kernel(node.get_name(), _compute_seconds(node, machine), reads, writes,
-                              frozenset(_takes_in_dram(node, reads.keys() | writes.keys()))))
+                              frozenset(_takes_in_dram(node, reads.keys() | writes.keys())),
+                              frozenset(_noted(node, AWAITED)), scratch))
     values = _values(nodes, kernels)
     plan = assign(kernels, values, machine, _copy_bytes(nodes, values))
     _log(plan)
     return plan
+
+
+def _noted(node, what):
+    """The buffers the template of `node` notes as `what`, a mutated one by its own name."""
+    from torch._inductor.virtualized import V
+
+    real = V.graph.scheduler.mutation_real_name
+    return {real.get(name, name) for sub in node.get_nodes() if sub.is_template()
+            for name in sub.node.annotations.get(what, ())}
+
+
+def _footprint(name):
+    """The scratchpad bytes over all lanes of the slot of buffer `name`."""
+    from torch._inductor.virtualized import V
+
+    from pytorchsim.backend import compiler_bridge
+
+    target = compiler_bridge.target()
+    return target.vector_lanes * compiler_bridge.compiler_contract("scratchpad").argument_lane_bytes(
+        target, *slot_shape(name), V.graph.get_dtype(name).itemsize)
 
 
 def _machine(target):
@@ -1095,9 +1128,6 @@ def _values(nodes, kernels):
     from torch._inductor.utils import sympy_product
     from torch._inductor.virtualized import V
 
-    from pytorchsim.backend import compiler_bridge
-
-    scratchpad, target = compiler_bridge.compiler_contract("scratchpad"), compiler_bridge.target()
     hint, real = V.graph.sizevars.optimization_hint, V.graph.scheduler.mutation_real_name
     returned = {real.get(name, name) for name in V.graph.get_output_names()}
     values = []
@@ -1110,11 +1140,8 @@ def _values(nodes, kernels):
         axes = [(int(hint(stride)), int(hint(size))) for stride, size in zip(layout.stride, layout.size)]
         written = any(name in k.writes for k in kernels)
         is_input = name in V.graph.graph_inputs or not written
-        held = slot_layout(name) is not None
         values.append(Value(
-            name, span * itemsize,
-            scratchpad.argument_lane_bytes(target, *slot_shape(name), itemsize) * target.vector_lanes
-            if held else span * itemsize,
+            name, span * itemsize, span * itemsize if slot_layout(name) is None else _footprint(name),
             max((axis for axis in axes if axis[1] > 1), default=(1, 1))[1], is_input, name in returned,
             name in V.graph.graph_inputs and name not in returned and not written and _is_weight(name, nodes),
             int(hint(sympy_product(layout.size))) <= 1))

@@ -73,6 +73,21 @@ def test_of_the_copies_launched_together_the_first_used_goes_first():
     assert [(c.name, c.launched, c.used) for c in plan.prefetches] == [("x", 0, 1), ("y", 0, 2)], plan
 
 
+def test_a_kernel_waits_for_the_copy_of_an_input_it_awaits():
+    ks = [Kernel("a", 20e-6, {"x": 8 * MIB, "y": 8 * MIB}, {"o": MIB}, awaited=frozenset("x"))]
+    values = [value("x", 8, is_input=True), value("y", 8, is_input=True), value("o", 1, is_output=True)]
+    plan = assign(ks, values, MACHINE)
+    assert plan.prefetches == [Prefetch("x", 0, 0, 0, 8 * MIB)] and plan.reads == {0: {"x"}}, plan
+
+
+def test_the_scratch_of_a_kernel_takes_room_while_it_runs():
+    for scratch, reads in [({}, {2: {"t"}}), ({"s": 90 * MIB}, {})]:
+        ks = [Kernel("a", 0, {}, {"t": 10 * MIB}), Kernel("b", 0, {}, {}, scratch=scratch),
+              Kernel("c", 0, {"t": 10 * MIB}, {"o": MIB})]
+        plan = assign(ks, [value("t", 10), value("o", 1, is_output=True)], MACHINE)
+        assert plan.reads == reads, plan
+
+
 def test_the_largest_weight_is_resident_and_its_reader_finds_it_on_chip():
     ks = [Kernel("a", 0, {"x": MIB, "w": 8 * MIB}, {"o": MIB})]
     vs = [value("x", 1, is_input=True), value("w", 8, is_input=True, is_weight=True), value("o", 1, is_output=True)]

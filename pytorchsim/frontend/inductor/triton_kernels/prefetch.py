@@ -16,13 +16,18 @@ from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 
 
 @triton.jit
-def _prefetch_kernel(x_ptr, o_ptr, FIRST: tl.constexpr, ROWS: tl.constexpr, COLUMNS: tl.constexpr,
-                         STRIDE: tl.constexpr, ROW_BLOCK: tl.constexpr, COLUMN_BLOCK: tl.constexpr):
-    column = tl.arange(0, COLUMN_BLOCK)[None, :]
-    for start in range(0, ROWS, ROW_BLOCK):
-        row = start + tl.arange(0, ROW_BLOCK)[:, None]
-        at, live = FIRST + row * STRIDE + column, column < COLUMNS
-        tl.store(o_ptr + at, tl.load(x_ptr + at, mask=live), mask=live)
+def _prefetch_kernel(x_ptr, o_ptr, FIRST: tl.constexpr, RUNS: tl.constexpr, RUN_STEP: tl.constexpr,
+                     ROWS: tl.constexpr, ROW_STEP: tl.constexpr, COLUMNS: tl.constexpr, COLUMN_STEP: tl.constexpr,
+                     ROW_BLOCK: tl.constexpr, COLUMN_BLOCK: tl.constexpr):
+    row, column = tl.arange(0, ROW_BLOCK)[:, None], tl.arange(0, COLUMN_BLOCK)[None, :]
+    for run in range(0, RUNS):
+        for block in range(0, ROWS // ROW_BLOCK):
+            at = FIRST + run * RUN_STEP + (block * ROW_BLOCK + row) * ROW_STEP + column * COLUMN_STEP
+            tl.store(o_ptr + at, tl.load(x_ptr + at, mask=column < COLUMNS), mask=column < COLUMNS)
+        if ROWS % ROW_BLOCK != 0:
+            at = FIRST + run * RUN_STEP + (ROWS // ROW_BLOCK * ROW_BLOCK + row) * ROW_STEP + column * COLUMN_STEP
+            live = (row < ROWS % ROW_BLOCK) & (column < COLUMNS)
+            tl.store(o_ptr + at, tl.load(x_ptr + at, mask=live), mask=live)
 
 
 def launch(wrapper, name, start=0, size=None, out=False, **launched):

@@ -63,6 +63,16 @@ def test_a_large_input_comes_in_pieces_and_one_a_kernel_writes_does_not():
     assert sorted(c.start for c in plan.prefetches) == [n * 4 * MIB for n in range(4)], plan
 
 
+def test_of_the_copies_launched_together_the_first_used_goes_first():
+    ks = [Kernel("a", 20e-6, {}, {"t": MIB}), Kernel("b", 2e-6, {"t": MIB, "x": MIB}, {"u": MIB}),
+          Kernel("c", 0, {"u": MIB, "y": 8 * MIB}, {"o": MIB})]
+    vs = [value("x", 1, is_input=True), value("y", 8, is_input=True), value("t", 1), value("u", 1),
+          value("o", 1, is_output=True)]
+    plan = assign(ks, vs, MACHINE)
+    assert list(plan.placed.allocations)[0] == "y", plan
+    assert [(c.name, c.launched, c.used) for c in plan.prefetches] == [("x", 0, 1), ("y", 0, 2)], plan
+
+
 def test_the_largest_weight_is_resident_and_its_reader_finds_it_on_chip():
     ks = [Kernel("a", 0, {"x": MIB, "w": 8 * MIB}, {"o": MIB})]
     vs = [value("x", 1, is_input=True), value("w", 8, is_input=True, is_weight=True), value("o", 1, is_output=True)]

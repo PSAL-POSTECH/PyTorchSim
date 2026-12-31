@@ -142,10 +142,11 @@ class Plan(NamedTuple):
 
     @property
     def prefetches(self):
-        """The Prefetch of each piece brought in beside the kernels, in the order they are launched."""
+        """The Prefetch of each piece brought in beside the kernels, in the order they are launched: those launched
+        together, the first used first."""
         return sorted((Prefetch(name, t, a.before, start, size) for name, stays in self.placed.allocations.items()
                        for a in stays if a.kind in ("copy", "slices") for t, start, size in a.pieces),
-                      key=lambda prefetch: prefetch.launched)
+                      key=lambda prefetch: (prefetch.launched, prefetch.used))
 
 
 class Assignment:

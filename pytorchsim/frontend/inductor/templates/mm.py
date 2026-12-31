@@ -13,6 +13,7 @@ from torch._inductor.runtime.runtime_utils import ceildiv
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor import memory_space_assignment
 from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 from pytorchsim.frontend.inductor.gemm_tiles import gemm_tiles
 
@@ -30,10 +31,22 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
     """mm and bmm: the offered tiles of this machine, and the spec their choices are timed with."""
 
     bias = False
+    a_on_chip = False
+
+    def _get_template_configs_impl(self, kernel_inputs, op_name, **kwargs):
+        """Upstream's, for the tiles of a GEMM whose A is where memory_space_assignment will have it: one another
+        kernel makes, of no more bytes than the scratchpad gives a graph, is on chip; an input of the graph is read
+        from DRAM."""
+        a = kernel_inputs.nodes()[kernel_inputs._mat1_idx]
+        held = memory_space_assignment._machine(config.CONFIG_MACHINE).budget
+        size = V.graph.sizevars.optimization_hint(a.get_layout().storage_size()) * a.get_dtype().itemsize
+        self.a_on_chip = a.get_name() not in V.graph.graph_inputs and size <= held
+        yield from super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs)
 
     def _tiles(self, m, n, k, dtype_size):
         """The tiles offered for an m x n x k GEMM, cheapest first."""
-        return gemm_tiles(m, n, k, dtype_size, bias=self.bias)[:offered()]
+        return gemm_tiles(m, n, k, dtype_size, bias=self.bias, a_on_chip=self.a_on_chip)[:offered()]
+
 
     def _get_config_generator(self):
         def configs(m, n, k, **kwargs):

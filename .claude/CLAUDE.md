@@ -111,7 +111,9 @@ the rest and builds the fastest. Inductor's own conv templates keep their first 
   buffers takes. The axes inside the lane axis fill one lane innermost-out: the next power of two over the axis
   while it holds them, else the largest power of two left, and the axis loops inside the program. The lane axis
   takes what is left of a lane times `vector_lanes`; every block is within Triton's `TRITON_MAX_TENSOR_NUMEL`.
-  A reduction is persistent when its axes fit whole.
+  A reduction is persistent when its axes fit whole. `LanesFirst`, Inductor's post-fusion pass, has moved a pointwise
+  kernel's longest axis outermost where the one there is shorter than the lanes and the kernel's accesses leave the
+  order of the two open.
   In a reduction kernel the lane axis is instead the one its widest read steps by least in memory (`minor_axis`),
   XLA's row-major lane dimension and the one PTB's anchor-layouts takes, reduced or not; the other axes fill one lane.
 - **Smaller blocks.** The buffers the compiler adds (a scan's, a cast's) are not in that count, so a kernel can

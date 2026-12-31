@@ -16,10 +16,12 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.custom_graph_pass import CustomSchedulerPass, get_hash_for_files
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL, DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
-from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import (
+    FusedSchedulerNode, SchedulerNode, pick_loop_order, refresh_group_node_dependencies)
 from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 
@@ -122,6 +124,47 @@ def one_each(axes, ranges, reduction_numel):
     except CantSplit:
         return False
     return all(len(p) <= 1 for p in placed)
+
+
+class LanesFirst(CustomSchedulerPass):
+    """Inductor's scheduler nodes once fused: a pointwise npu kernel whose outermost loop, the lanes', is shorter than
+    they are has the longest loop its accesses put neither outside nor inside the ones before it moved there."""
+
+    def __call__(self, nodes):
+        lanes = config.CONFIG_MACHINE.vector_lanes
+        for node in nodes:
+            parts = node.get_nodes()
+            if node.get_device() is None or node.get_device().type != "npu" or any(
+                    type(n) is not SchedulerNode or n.is_template() or n.is_reduction() for n in parts):
+                continue
+            for part in parts:
+                part.merge_loops()
+            (sizes, *others), steps = {tuple(n._sizes[0]) for n in parts}, [s for n in parts for s in _steps(n._body)]
+            if others or not all(isinstance(n, (int, sympy.Integer)) for n in sizes) or not sizes or sizes[0] >= lanes:
+                continue
+            free = [k for k, n in enumerate(sizes) if n > sizes[0] and all(_unordered(steps, i, k) for i in range(k))]
+            if free:
+                first = max(free, key=lambda k: sizes[k])
+                for part in parts:
+                    part.apply_new_loop_order([first, *(k for k in range(len(sizes)) if k != first)])
+            if isinstance(node, FusedSchedulerNode):
+                refresh_group_node_dependencies(node)
+        return nodes
+
+    def uuid(self):
+        """What Inductor adds to the key of a compiled graph it caches: a hash of this file."""
+        return get_hash_for_files((__file__,))
+
+
+def _steps(body):
+    """The elements each access of a loop body moves a step of each of its loops."""
+    return [V.graph.sizevars.stride_hints(body.indexing_exprs[e.index_name], [*body.iter_vars, *body.reduce_vars])
+            for entries in body.memory_usage.values() for e in entries if e.buffer_name is not None]
+
+
+def _unordered(steps, i, k):
+    """Whether accesses that move `steps` leave upstream no reason to put loop `i` outside loop `k` or inside it."""
+    return all(pick_loop_order([[s[a], s[b]] for s in steps], (2, 2)) == [1, 0] for a, b in ((i, k), (k, i)))
 
 
 class NpuScheduling(TritonScheduling):
@@ -278,14 +321,15 @@ def _install_own_buffers():
 
 
 def install():
-    """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
-    passes for npu graphs; and, process-wide, keep every axis of a kernel its own (up to three pointwise), a reduction
-    one kernel (upstream splits one of few outputs for a GPU's parallelism), and round a cast of an intermediate."""
+    """Register npu with Inductor: NpuScheduling, NpuWrapperCodegen, no-op device overrides, npu's post-grad passes and
+    LanesFirst; and, process-wide, keep every axis of a kernel its own (up to three pointwise), a reduction one kernel
+    (upstream splits one of few outputs for a GPU's parallelism), and round a cast of an intermediate."""
     from pytorchsim.frontend.postgrad import PASSES
 
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
+    inductor_config._post_fusion_custom_pass = LanesFirst()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True

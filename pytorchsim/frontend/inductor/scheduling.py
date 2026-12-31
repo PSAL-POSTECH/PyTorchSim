@@ -340,6 +340,26 @@ def _install_own_buffers():
     user_lowerings[convert] = convert_reduction
 
 
+def _install_order():
+    """Order an npu graph's kernels as XLA's HloMemoryScheduler does: by its greedy order, the most bytes freed first,
+    unless another has a lower peak. Upstream keeps the trace's order where the peaks are equal."""
+    from torch._inductor import memory
+
+    upstream = memory.reorder_for_peak_memory
+
+    def reorder(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs):
+        """Upstream's order, or the greedy one where its peak is no higher."""
+        order = upstream(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs)
+        if not any(node.get_device() is not None and node.get_device().type == "npu" for node in nodes):
+            return order
+        _, inputs = memory.prepare_planning_info(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs)
+        greedy = memory.topological_sort_lpmf(nodes, inputs, name_to_buf, graph_outputs)
+        peaks = [memory.estimate_peak_memory(each, inputs, graph_outputs)[0] for each in (greedy, order)]
+        return greedy if peaks[0] <= peaks[1] else order
+
+    memory.reorder_for_peak_memory = reorder
+
+
 def install():
     """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
     passes for npu graphs; and, process-wide, keep every axis of a kernel its own (up to three pointwise), a reduction
@@ -349,6 +369,7 @@ def install():
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
+    _install_order()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True

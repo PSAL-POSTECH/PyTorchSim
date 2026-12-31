@@ -6,8 +6,9 @@ name: PyTorchSim CI
 # full_sweep. A basic operation that fails fails the job; in a full sweep a test on the allowlist
 # (scripts/ci/triton_route_passing.txt) does and any other only reports.
 #
-# The summary is one page: what failed and why, then each test's time. In the log what passes is a line,
-# and what fails prints its output.
+# The summary is one page: what failed and why, then each test's time, and of one that is timed (ResNet-50) its
+# simulated cycles, over those of the newest run on the branch it merges into. In the log what passes is a line, and
+# what fails prints its output.
 #
 # The commit is not baked into an image: the checkout is mounted read-only and its device extension built in the
 # container. A fork's code never runs on the self-hosted runners.
@@ -28,7 +29,7 @@ on:
       - 'scripts/ci/triton_route_*'
       - '.github/workflows/pytorchsim_triton_backend.yml'
   pull_request:
-    branches: [ "pytorchsim-triton-backend" ]
+    branches: [ "pytorchsim-triton-backend", "validation/**" ]  # the second: a pull request that stands on another
     paths: *route_paths
   workflow_dispatch:
     inputs:
@@ -171,18 +172,20 @@ jobs:
                 else echo "FAIL  $k"; cat /tmp/$k.log; echo "::error::the smoke kernel $k failed"; exit 1; fi
               done'
 
-      # Only orders the full sweep (longest test first), so a miss costs time and nothing
-      # else. In a container of its own: the token never reaches the tests.
-      - name: Durations of the previous full sweep (best effort)
-        if: ${{ !cancelled() && steps.pull.outcome == 'success' && env.FULL_SWEEP == 'true' }}
+      # The previous full sweep's durations order a full sweep (longest test first); else the cycles of the newest run
+      # on the branch this merges into are what this run's are set against. A miss costs time, or that column, and
+      # nothing else. In a container of its own: the token never reaches the tests.
+      - name: Durations and cycles of a previous run (best effort)
+        if: ${{ !cancelled() && steps.pull.outcome == 'success' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p sweep-prev && chmod 777 sweep-prev
+          branch=("${GITHUB_BASE_REF:-$GITHUB_REF_NAME}"); [ "$FULL_SWEEP" != true ] || branch=()
           docker run --rm -e GH_TOKEN -e GITHUB_RUN_ID -e GITHUB_API_URL \
             -v "$PWD:/src:ro" -v "$PWD/sweep-prev:/out" "${BASE_IMAGE}" \
-            python3 /src/scripts/ci/triton_route_previous.py "${GITHUB_REPOSITORY}" /out/results.json
+            python3 /src/scripts/ci/triton_route_previous.py "${GITHUB_REPOSITORY}" /out/results.json "${branch[@]}"
 
       # Runs whether or not the smoke kernels held. Each failure leaves its kernel and stage IR in the artifact. In
       # a full sweep a test on the allowlist gets twice the time: the slowest one runs within seconds of 900.
@@ -196,7 +199,7 @@ jobs:
             *) echo "::error::sweep_jobs is '$SWEEP_JOBS'; it is a number from 1 to 99, or empty"; exit 1 ;;
           esac
           mkdir -p sweep sweep-prev && chmod 777 sweep
-          what=(--list scripts/ci/triton_route_basic.txt --timeout 900)
+          what=(--list scripts/ci/triton_route_basic.txt --timeout 900 --base /src/sweep-prev/results.json)
           if [ "$FULL_SWEEP" = true ]; then
             what=(--all --timeout 900 --allowlist-timeout 1800 --order-from /src/sweep-prev/results.json)
           fi

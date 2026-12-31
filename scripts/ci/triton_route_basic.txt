@@ -1,4 +1,6 @@
-# The basic operations a pull request runs, each a test on the allowlist's terms: it passes and emits a kernel.
+# The basic operations a pull request runs, and ResNet-50, whose cycles the summary sets against the base branch's: each
+# a test on the allowlist's terms, it passes and emits a kernel.
+tests/models/test_resnet.py --model_type resnet50 --timing
 tests/ops/attention/test_sdpa.py
 tests/ops/elementwise/test_add.py
 tests/ops/gemm/test_grouped_gemm.py

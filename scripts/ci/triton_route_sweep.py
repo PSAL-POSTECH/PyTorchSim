@@ -70,6 +70,9 @@ BUCKETS = [
     ("timeout",        r"^__timeout__$"),
 ]
 
+#: What a TOGSim session prints as it closes (pytorchsim/simulator/timing/session.py): last, the program's cycles.
+CYCLES = re.compile(r"^\[TOGSim\] (?:session simulated|program): ([1-9]\d*) cycles", re.M)
+
 #: Lines torch prints alongside an error that are not the error.
 NOISE = re.compile(
     r"TORCHDYNAMO_VERBOSE|torch\._dynamo|You can suppress this|set TORCH_LOGS|"
@@ -133,14 +136,21 @@ def write_allowlist(tests, path=PASSING):
     return [t for t in old if t not in set(tests)]
 
 
+def previous(path, what):
+    """{test: its `what`} of a previous run's results.json, less the tests without; empty when it cannot be read."""
+    try:
+        with open(path) as f:
+            return {r["test"]: r[what] for r in json.load(f) if r.get(what)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"{path}: {e!r}; going on without it")
+        return {}
+
+
 def longest_first(tests, path):
     """Order by a previous run's results.json: longest first, a test it has not
     seen before those, ties by path. Path order when it cannot be read."""
-    try:
-        with open(path) as f:
-            prev = {r["test"]: float(r["seconds"]) for r in json.load(f)}
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        print(f"--order-from {path}: {e!r}; keeping path order")
+    prev = previous(path, "seconds")
+    if not prev:
         return tests
     known = sum(t in prev for t in tests)
     print(f"--order-from {path}: longest first, {known} of {len(tests)} tests "
@@ -276,11 +286,13 @@ def run_one(test, timeout, artifacts, scratch):
         out, code, timed_out = pre + "\n__timeout__", 124, True
 
     ok = code == 0
+    cycles = CYCLES.findall(out)
     workdirs = glob.glob(os.path.join(dump, "triton_*"))
     stage, workdir = (None, None) if ok else failed_kernel(
         workdirs, int(env["TORCHSIM_TIMING_MODE"]), timed_out)
     r = {"test": test, "ok": ok, "returncode": code,
          "seconds": round(time.time() - t0, 1),
+         "cycles": int(cycles[-1]) if cycles else None,
          "bucket": None if ok else classify(out, timed_out),
          "stage": stage,
          # No kernel emitted = the route was never used (CPU-only, eager
@@ -303,8 +315,15 @@ def _failure(r, allow):
     return f"| `{r['test']}` | {'yes' if r['test'] in allow else 'no'} | {where} | {f'`{error}`' if error else ''} |"
 
 
-def write_markdown(results, path, allow=(), title="Tests"):
-    """The report a human reads, one page: how many passed, each failure with its cause, then every test's time."""
+def _cycles(r, base):
+    """A test's simulated cycles, and over those of the same test in `base`; empty cells for one that is not timed."""
+    cycles, before = r.get("cycles"), base.get(r["test"])
+    return f"{cycles:,} | {f'{cycles / before:.3f}' if before else '-'}" if cycles else " | "
+
+
+def write_markdown(results, path, allow=(), title="Tests", base=None):
+    """The report a human reads, one page: how many passed, each failure with its cause, then every test's time and
+    the cycles of those that are timed, over those of `base` ({test: cycles})."""
     regressed = regressions(results, allow)
     bad = regressed + [r for r in results if not r["ok"] and r not in regressed]
     L = [f"## {title}: {len(results) - len(bad)} of {len(results)} pass", ""]
@@ -314,8 +333,9 @@ def write_markdown(results, path, allow=(), title="Tests"):
         L += ["", "Each failure's output is in the log, its kernel and stage IR in the artifact.", ""]
     good = sorted((r for r in results if r not in bad), key=lambda r: -r["seconds"])
     if good:
-        table = ["| passed | seconds |", "|---|---:|"]
-        table += [f"| `{r['test']}`{'' if r['exercised'] else ' (no kernel emitted)'} | {r['seconds']:.1f} |" for r in good]
+        table = ["| passed | seconds | simulated cycles | ÷ base branch |", "|---|---:|---:|---:|"]
+        table += [f"| `{r['test']}`{'' if r['exercised'] else ' (no kernel emitted)'} | {r['seconds']:.1f} | "
+                  f"{_cycles(r, base or {})} |" for r in good]
         L += table if len(good) <= 20 else ["<details><summary>Passed</summary>", "", *table, "", "</details>"]
     with open(path, "w") as f:
         f.write("\n".join(L) + "\n")
@@ -340,6 +360,8 @@ def main():
                     help="a previous run's --json: start the tests that took "
                          "longest first, so the last one to finish is not one "
                          "that was started last")
+    ap.add_argument("--base", metavar="RESULTS_JSON",
+                    help="the base branch's --json, whose cycles the report sets this run's against")
     ap.add_argument("--json", help="write the full result list here")
     ap.add_argument("--artifacts", metavar="DIR",
                     help="per-failure kernel + stage IR + error, for reporting")
@@ -409,7 +431,8 @@ def main():
         with open(args.json, "w") as f:
             json.dump(results, f, indent=2)
     if args.markdown:
-        write_markdown(results, args.markdown, allow, "Every test" if args.all else "Basic operations")
+        write_markdown(results, args.markdown, allow, "Every test" if args.all else "Basic operations",
+                       previous(args.base, "cycles") if args.base else None)
 
     if args.update_allowlist:
         dropped = write_allowlist([r["test"] for r in real])

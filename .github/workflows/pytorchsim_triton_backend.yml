@@ -1,10 +1,10 @@
 name: PyTorchSim CI
 
-# Two jobs. `base` makes sure of the base image (docker/Dockerfile.base): the compiler's published image at the
-# pin plus the test stack, one an architecture. `tests` then runs in it the compiler's smoke kernels and the tests: the
-# basic operations (scripts/ci/triton_route_basic.txt) on a pull request and a push, every test when dispatched with
-# full_sweep. A basic operation that fails fails the job; in a full sweep a test on the allowlist
-# (scripts/ci/triton_route_passing.txt) does and any other only reports.
+# `pin` asks the registry for the compiler's published image at the pin, and for the base image of each architecture:
+# that image plus the test stack (docker/Dockerfile.base). `base` builds one that is missing. `tests` then runs in it the
+# compiler's smoke kernels and the tests: the basic operations (scripts/ci/triton_route_basic.txt) on a pull request and
+# a push, every test when dispatched with full_sweep. A basic operation that fails fails the job; in a full sweep a test
+# on the allowlist (scripts/ci/triton_route_passing.txt) does and any other only reports.
 #
 # The summary is one page: what failed and why, then each test's time, and of one that is timed (ResNet-50) its
 # simulated cycles, over those of the newest run on the branch it merges into. In the log what passes is a line, and
@@ -53,9 +53,50 @@ env:
   SOURCE_SHA: ${{ github.sha }}
 
 jobs:
+  # On GitHub's runner, which comes at once. A self-hosted x86_64 one takes minutes to come, for a question to the registry.
+  pin:
+    name: Images of the pin
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      compiler: ${{ steps.ask.outputs.compiler }}
+      base: ${{ steps.ask.outputs.base }}
+      missing: ${{ steps.ask.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: The compiler's image, and the base images that are missing
+        id: ask
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PTB_IMAGE="${PTB_IMAGE_REPO}:$(jq -r .pytorchsim_triton_backend.ref third_party/pytorchsim-triton-backend.json)-runtime"
+          BASE_IMAGE="${BASE_IMAGE_REPO}:third_party-$(bash scripts/ci/third_party_base_pin.sh)"
+          code=$(bash scripts/ci/ghcr_manifest_code.sh "${PTB_IMAGE}")
+          echo "registry says $code for ${PTB_IMAGE}"
+          if [ "$code" != 200 ]; then
+            echo "::error::${PTB_IMAGE} is not in the registry: the compiler's images workflow pushes one tag per commit on its main and develop, and a pin elsewhere has none. If the tag exists, this repository has lost read access to the package."
+            exit 1
+          fi
+          missing='[]'
+          for one in aarch64:-arm64 x86_64:; do
+            code=$(bash scripts/ci/ghcr_manifest_code.sh "${BASE_IMAGE}${one#*:}")
+            echo "registry says $code for ${BASE_IMAGE}${one#*:}"
+            [ "$code" = 200 ] || missing=$(jq -c --arg one "$one" '. + [$one / ":" | {arch: .[0], suffix: .[1]}]' <<< "$missing")
+          done
+          { echo "compiler=${PTB_IMAGE}"; echo "base=${BASE_IMAGE}"; echo "missing=$missing"; } | tee -a "$GITHUB_OUTPUT"
+
   # The base image the route runs in, built and pushed when the pin has none.
   base:
     name: Base image (${{ matrix.arch }})
+    needs: pin
+    if: needs.pin.outputs.missing != '[]'
     # One base an architecture, for the jobs below run on either (any-arch): an aarch64 node when one is
     # free, where the sweep takes half the time, else an x86_64 one. The aarch64 runners have rootless
     # podman behind `docker`, without buildx, so the registry is asked with curl and the base is built
@@ -63,17 +104,15 @@ jobs:
     # give it, third_party-<PIN>; the aarch64 one adds -arm64.
     strategy:
       matrix:
-        include:
-          - {arch: aarch64, suffix: -arm64}
-          - {arch: x86_64, suffix: ""}
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        include: ${{ fromJSON(needs.pin.outputs.missing) }}
     runs-on: [self-hosted, slurm, big, "${{ matrix.arch }}"]
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
-    outputs:
-      image: ${{ steps.pin.outputs.base }}
+    env:
+      PTB_IMAGE: ${{ needs.pin.outputs.compiler }}
+      BASE_IMAGE: ${{ needs.pin.outputs.base }}${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,45 +128,15 @@ jobs:
           export DOCKER_CONFIG="$RUNNER_TEMP/docker" REGISTRY_AUTH_FILE="$RUNNER_TEMP/docker/auth.json"
           printf %s "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           uname -m; nproc; docker --version
-      - name: Pins
-        id: pin
-        run: |
-          PTB_REF=$(jq -r '.pytorchsim_triton_backend.ref' third_party/pytorchsim-triton-backend.json)
-          PIN="$(bash scripts/ci/third_party_base_pin.sh)"
-          echo "PTB_IMAGE=${PTB_IMAGE_REPO}:${PTB_REF}-runtime" >> "$GITHUB_ENV"
-          echo "BASE_IMAGE=${BASE_IMAGE_REPO}:third_party-${PIN}${{ matrix.suffix }}" >> "$GITHUB_ENV"
-          echo "base=${BASE_IMAGE_REPO}:third_party-${PIN}" >> "$GITHUB_OUTPUT"
-      - name: The compiler has published an image for the pin
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          code=$(bash scripts/ci/ghcr_manifest_code.sh "${PTB_IMAGE}")
-          echo "registry says $code for ${PTB_IMAGE}"
-          if [ "$code" != 200 ]; then
-            echo "::error::${PTB_IMAGE} is not in the registry: the compiler's images workflow pushes one tag per commit on its main and develop, and a pin elsewhere has none. If the tag exists, this repository has lost read access to the package."
-            exit 1
-          fi
-      - name: Check base image exists
-        id: exists
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          code=$(bash scripts/ci/ghcr_manifest_code.sh "${BASE_IMAGE}")
-          echo "registry says $code for ${BASE_IMAGE}"
-          if [ "$code" = 200 ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build and push base image (missing pin)
-        if: steps.exists.outputs.ok != 'true'
+      - name: Build and push the base image
         run: |
           docker build -f docker/Dockerfile.base --build-arg PTB_IMAGE="${PTB_IMAGE}" -t "${BASE_IMAGE}" .
           docker push "${BASE_IMAGE}"
 
   tests:
     name: ${{ inputs.full_sweep && 'Every test' || 'Basic operations' }}
-    needs: base
+    needs: [pin, base]
+    if: ${{ !cancelled() && needs.pin.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.base.result) }}
     runs-on: [self-hosted, slurm, big, any-arch]
     timeout-minutes: 180
     permissions:
@@ -135,7 +144,7 @@ jobs:
       packages: read
       actions: read
     env:
-      BASE_IMAGE: ${{ needs.base.outputs.image }}
+      BASE_IMAGE: ${{ needs.pin.outputs.base }}
       FULL_SWEEP: ${{ inputs.full_sweep || false }}
     steps:
       - uses: actions/checkout@v4

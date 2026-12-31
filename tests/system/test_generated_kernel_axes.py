@@ -1,8 +1,6 @@
-"""The Triton kernels Inductor generates on an npu of 4 cores, read as source: a fixed grid of at most 4 programs,
-the program id decoded before the first access, no // or % but in that decode, power-of-two blocks, a mask where a
-block is over its piece; blocks of a large broadcast held within a lane's scratchpad, compiled and checked against
-cpu. The 4-core machine file sits in TOGSim's configs, where its DRAM config resolves; Inductor's cached device
-properties are dropped around the swap."""
+"""The kernels Inductor generates on an npu of 4 cores (a file in TOGSim's configs), read as source: a grid of at most
+4 programs, the program id decoded first, power-of-two blocks within a lane's scratchpad, a mask where one is over its
+piece; and an mm template's epilogue."""
 import ast
 import os
 import re
@@ -107,6 +105,14 @@ def test_generated_kernel_axes():
         DeviceProperties.create.cache_clear()
 
 
+def test_an_mm_epilogue_loads_a_channel_vector_once_a_column():
+    r = lambda *shape: torch.randn(*shape, dtype=torch.bfloat16, device="npu:0")
+    source = _source(lambda x, w, v: (x @ w) * v, r(64, 128), r(128, 256), r(256))
+    vector, = [line for line in source.splitlines() if "tl.load(in_ptr" in line]
+    assert "broadcast_to" not in vector and source.count("acc.to(tl.bfloat16)") == 1, source
+
+
 if __name__ == "__main__":
     test_generated_kernel_axes()
+    test_an_mm_epilogue_loads_a_channel_vector_once_a_column()
     print("PASS")

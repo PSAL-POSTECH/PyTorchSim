@@ -172,18 +172,18 @@ def test_a_transpose_flattened_into_an_mm_prologue_uses_dram():
     assert uses == {("out", "dram"), ("in", "dram")}, specs
 
 
-def test_rows_a_tile_passes_use_dram():
+def test_rows_a_tile_passes_state_the_scratchpad():
     def fn(x, w1, w2):
         return torch.relu(x @ w1) @ w2
 
     g = torch.Generator().manual_seed(0)
-    for rows, memory in [(100, "dram"), (64, "scratchpad")]:
+    for rows in (24, 64, 100, 3136):
         x, w1, w2 = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in
                      [(rows, 128), (128, 64), (64, 128)])
         got, specs = _compile(fn, x, w1, w2)
         torch.testing.assert_close(got, fn(x.float(), w1.float(), w2.float()).bfloat16(), rtol=0, atol=0)
         uses = {(a["role"], a["memory"]) for s in specs for a in s["args"] if a["sizes"] == [rows, 64]}
-        assert uses == {("out", memory), ("in", memory)}, (rows, specs)
+        assert uses == {("out", "scratchpad"), ("in", "scratchpad")}, (rows, specs)
 
 
 def test_halves_of_rows_swapped_as_a_rotary_embedding_does():

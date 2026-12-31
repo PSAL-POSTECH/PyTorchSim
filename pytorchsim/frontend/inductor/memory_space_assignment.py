@@ -803,20 +803,6 @@ def _prologue_widths(subs):
     return {sub: max((inner.get(name, 1) for name in sub.get_buffer_names()), default=1) for sub in prologue}
 
 
-def _wrapped(template):
-    """The inputs of an mm template whose tile may pass the tensor's end, where the template's index wraps to its first
-    row again (`% M` of the left one, `% N` of the right): a tile's side is a power of two of at least eight. The two
-    operands are the last inputs: an addmm's bias comes first."""
-    from torch._inductor.virtualized import V
-
-    hint = V.graph.sizevars.optimization_hint
-    left, right = template.node.inputs[-2:]
-    a, b, c = ([int(hint(n)) for n in x.get_layout().size] for x in (left, right, template.node))
-    if len(a) not in (2, 3) or len(b) != len(a) or a[-1] != b[-2] or c[-2:] != [a[-2], b[-1]]:
-        return set()
-    return {x.get_name() for x, n in ((left, a[-2]), (right, b[-1])) if n < 8 or n & (n - 1)}
-
-
 def _linear_over(axes, width):
     """Whether the inner `width` positions of a prologue walk take one constant step. A template
     flattens them to one index. A change of stride inside it turns the load into a gather."""
@@ -834,12 +820,9 @@ def _linear_over(axes, width):
 
 
 def _takes_in_dram(node, names):
-    """Those of the buffers `names` that `node` takes in DRAM alone: all, where it is no generated npu kernel, whose
-    tiles are not known here, its device has several cores, or it is a convolution's or a pool's template, which masks
-    its tiles at an image's borders; a tensor no slot holds (not dense, bool); one it accesses in a way the compiler
-    does not take from its slot (sees_slot), an input by a load it converts too: one is prefetched for the kernels that
-    see it as it is; by an index that wraps (_wrapped); or by a template's tile, longer than the lanes, of rows that are
-    parts of the slot's: a view has a row's lane rounds one after another or its rows, not both."""
+    """Those of the buffers `names` that `node` takes in DRAM alone: all where its tiles are not known here (no kernel
+    npu generates, several cores, a convolution's or a pool's template); else one no slot holds, one accessed as no slot
+    is read (sees_slot), an input a load converts, or a template's tile longer than the lanes of split rows."""
     import torch
     from torch._inductor.runtime.hints import DeviceProperties
     from torch._inductor.virtualized import V
@@ -856,18 +839,16 @@ def _takes_in_dram(node, names):
     subs = node.get_nodes()
     widths = _prologue_widths(subs) if node.is_template() and len(subs) > 1 else {}
     template = next((sub for sub in subs if sub.is_template()), None)
-    wrapped = _wrapped(template) if template is not None else set()
     row = int(V.graph.sizevars.optimization_hint(template.node.get_layout().size[-1])) if template is not None else 0
     for sub in subs:
         for name, walk in _walks(sub):
-            wraps = (name if sub is template else sub.get_name()) in wrapped
             name = real.get(name, name)
             if name not in names or name in out:
                 continue
             at, run = slot_layout(name), widths.get(sub, row)
             if sub is template:
                 run = max((size for size, step in walk.axes if step == 1), default=1)
-            if (wraps or at.lanes < run < at.columns or not sees_slot(walk, at, whole=name in V.graph.graph_inputs)
+            if (at.lanes < run < at.columns or not sees_slot(walk, at, whole=name in V.graph.graph_inputs)
                     or (sub in widths and not _linear_over(walk.axes, widths[sub]))):
                 out.add(name)
     return out

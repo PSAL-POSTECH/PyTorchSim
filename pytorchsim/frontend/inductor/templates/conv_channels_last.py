@@ -304,8 +304,9 @@ def plan(input_nodes, layout, conv):
 
 
 def _tap_tiles(c, out, kh, kw, size):
-    """The tiles that fit of the folded form, fewest rows through the matrix units first: a dot a tap, whose input is in
-    the scratchpad and costs no read and which holds two taps at once."""
+    """The tiles that fit of the folded form, fewest rows through the matrix units first, the image's once and the
+    weights' again in every tile (a tile's rows past the image are not pushed): a dot a tap, whose input is in the
+    scratchpad and costs no read and which holds two taps at once."""
     lanes, sublanes = int(config.CONFIG_MACHINE.vector_lanes), _sublanes()
     _, oh, ow, oc = out
     if kh * kw + 1 > MAX_LOADS:
@@ -322,7 +323,7 @@ def _tap_tiles(c, out, kh, kw, size):
                     or slot * max(m, bn) > TRITON_MAX_TENSOR_NUMEL):
                 continue
             across = ceildiv(oc, bn)
-            priced.append(((down * m * across * ceildiv(bn, width), down * across), dict(
+            priced.append(((across * ceildiv(bn, width) * (oh * ow + down * k), down * across, m), dict(
                 BLOCK_H=bh, BLOCK_S=bs, BLOCK_M=m, BLOCK_N=bn, SLOT=slot, STRIPS=strips, TILES_H=down, BORDER=0)))
     return [tile for _, tile in sorted(priced, key=lambda p: p[0])]
 

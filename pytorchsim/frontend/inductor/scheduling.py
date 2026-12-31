@@ -214,28 +214,98 @@ class NpuScheduling(TritonScheduling):
     backend_features = TritonScheduling.backend_features - {BackendFeature.FOREACH}
 
     def can_fuse(self, node1, node2):
-        """Upstream's answer, and no unless one node's merged ranges are axes every other node's ranges take one
-        each: those are the kernel's axes, and a node that divides one would address through // and %."""
-        if not super().can_fuse(node1, node2):
+        """Upstream's answer, and no unless one node's merged ranges are axes every other node's ranges take one each:
+        those are the kernel's axes, and a node that divides one would address through // and %. The axes of a
+        template are its output's, for the loops that follow it."""
+        own = [not n.is_template() and not V.graph.invoke_quant_ops.isdisjoint(n.get_operation_names())
+               for n in (node1, node2)]
+        if own[1] or own[0] and not node2.is_template():
             return False
         nodes = [*node1.get_nodes(), *node2.get_nodes()]
-        if not all(type(n) is SchedulerNode and not n.is_template() for n in nodes):
+        template = next((i for i, n in enumerate(nodes) if n.is_template()), None)
+        if template is not None and mm.reduces_rows(nodes):
+            if not self._joins_template(node1, node2) or not mm.holds_rows(nodes):
+                return False
+        elif not super().can_fuse(node1, node2):
+            return False
+        if any(memory_space_assignment.copies_to_other_lanes(node) for node in nodes):
+            return False
+        if not all(type(n) is SchedulerNode for n in nodes):
             return True
+        if template is not None:
+            sizes = [n for n in nodes[template].node.get_layout().size if n != 1]
+            return all(one_each((sizes, []), n._body.merge_loops().sizes, 1) for n in nodes[template + 1:]
+                       if not n.is_reduction())
         _, (_, reduction_numel) = max(nodes, key=lambda n: int(n.is_reduction())).group
         ranges = [n._body.merge_loops().sizes for n in nodes]
         return any(all(one_each(axes, r, reduction_numel) for r in ranges) for axes in ranges)
 
-    can_fuse_horizontal = can_fuse
+    def _joins_template(self, node1, node2):
+        """Upstream's can_fuse of two kernels, one a template's that reduces its rows, asked of its template and what
+        computes the operand node1 is part of; a kernel does not read back what it reduced."""
+        if node1.is_template():
+            template = next(n for n in node1.get_nodes() if n.is_template())
+            reduced = {name for n in node1.get_nodes() if n.is_reduction() for name in n.get_buffer_names()}
+            return (not node2.is_reduction() and reduced.isdisjoint(node2.used_buffer_names())
+                    and super().can_fuse(template, node2))
+        made = node1.get_buffer_names()
+        return all(super(NpuScheduling, self).can_fuse(node1, n) for n in node2.get_nodes()
+                   if n.is_template() or not made.isdisjoint(n.used_buffer_names()) and not n.is_reduction())
+
+    def can_fuse_reduction_epilogue(self, node1, node2):
+        """Whether node2, one reduction, folds each row of the output of the mm template of node1, as the template or
+        a loop behind it makes it, or each of the equal parts of a row of the product itself, in a tile of whole rows
+        (mm.holds_rows)."""
+        nodes = node1.get_nodes()
+        template = next((n.node for n in nodes if n.is_template()), None)
+        if template is None or not _is_reduction(node2) or mm.reduces_rows(nodes) or not isinstance(
+                node2.node.data, ir.Reduction) or node2.node.data.reduction_type not in PLAIN_REDUCTION_TYPES:
+            return False
+        body, layout = node2._body.merge_loops(), template.get_layout()
+        made = {name for n in nodes if not n.is_template() for name in n.get_buffer_names()} | {template.get_name()}
+        kept, folded = (math.prod(sizes) for sizes in body.sizes)
+        rows = [n for n in layout.size if n != 1]
+        if len(rows) < 2 or not all(isinstance(n, (int, sympy.Integer)) for n in (kept, folded, *layout.size)):
+            return False
+        product = len(template.inputs) == 2 and body.get_all_read_expr(template.get_name())
+        whole = folded == layout.size[-1] or (
+            product and folded == next_power_of_2(int(folded)) and layout.size[-1] % folded == 0)
+        walk = sympy_dot(ir.FlexibleLayout.contiguous_strides([n for sizes in body.sizes for n in sizes]),
+                         [v for vs in body.vars for v in vs])
+        reads = [index for name in made for index in body.get_all_read_expr(name)]
+        if any(_is_reduction(user.node) and user.node is not node2 for name in made if body.get_all_read_expr(name)
+               for user in self.scheduler.name_to_buf[name].users):
+            return False
+        return (whole and kept * folded == math.prod(layout.size) and reads != []
+                and all(sympy.expand(index - walk) == 0 for index in reads) and mm.holds_rows([*nodes, node2]))
+
+    def can_fuse_horizontal(self, node1, node2):
+        """can_fuse, and no when either gathers or scatters: as in XLA, whose sibling fusion takes neither."""
+        if any(_gathers_or_scatters(n) for n in (*node1.get_nodes(), *node2.get_nodes())):
+            return False
+        return self.can_fuse(node1, node2)
 
     def can_fuse_vertical(self, node1, node2):
-        """can_fuse, and no when node2 reads node1's reduction or that reduction's conversion, unless all node2 does is
-        convert a reduction: as in XLA, a reduction is fused into no reader and its kernel writes it converted."""
+        """can_fuse, and no when node2 scatters, or reads node1's reduction or its conversion, unless all node2 does
+        is convert a reduction: as in XLA, a scatter reads its operands from memory, and a reduction, which its kernel
+        writes converted, is fused into no reader."""
+        if node1.is_template() and _is_dot_input(node2):
+            return False
+        if any(isinstance(getattr(n.node, "data", None), ir.Scatter) for n in node2.get_nodes()):
+            return False
         ends = {name for n in node1.get_nodes() if _is_reduction(n) or self._converts_reduction(n)
                 for name in n.get_buffer_names()}
         if (any(dep.name in ends for dep in node2.unmet_dependencies)
                 and not all(self._converts_reduction(n) for n in node2.get_nodes())):
             return False
+        if node2.is_template() and all(type(n) is SchedulerNode and not n.is_template()
+                                       and memory_space_assignment.transposes(n._body) for n in node1.get_nodes()):
+            return False
         return self.can_fuse(node1, node2)
+
+    def get_fusion_pair_priority(self, node1, node2):
+        """A matmul or a convolution takes what computes on its result before a kernel without one does."""
+        return 0 if node1.is_template() or node2.is_template() else 1
 
     def _converts_reduction(self, node):
         """Whether node's whole body is one load of a reduction's result, its to_dtype and one store."""
@@ -330,6 +400,15 @@ class NpuScheduling(TritonScheduling):
 def _is_reduction(node):
     """Whether `node` is one generated reduction."""
     return type(node) is SchedulerNode and not node.is_template() and node.is_reduction()
+
+
+def _is_dot_input(node):
+    """Whether all `node` does is compute what one matmul, and nothing else, reads."""
+    if type(node) is not SchedulerNode or node.is_template() or node.is_reduction():
+        return False
+    users = [user.node for out in node.get_outputs() for user in out.users]
+    return (len(users) == 1 and hasattr(users[0], "is_template") and users[0].is_template()
+            and node.get_name() in users[0].get_template_node_or_throw().get_allowed_prologue_inps())
 
 
 def _launch(kernel):

@@ -22,7 +22,7 @@ from torch._inductor.runtime import hints
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
-from torch._inductor.utils import prefix_is_reduction
+from torch._inductor.utils import prefix_is_reduction, sympy_dot
 from torch._inductor.virtualized import V
 from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
@@ -30,6 +30,7 @@ from pytorchsim import config
 from pytorchsim.frontend.inductor import memory_space_assignment, reduction_window
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
+from pytorchsim.frontend.inductor.templates import mm
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
 
 logger = config.setup_logger()
@@ -222,13 +223,56 @@ class NpuScheduling(TritonScheduling):
         if own[1] or own[0] and not node2.is_template():
             return False
         nodes = [*node1.get_nodes(), *node2.get_nodes()]
-        if not all(type(n) is SchedulerNode and not n.is_template() for n in nodes):
+        template = next((i for i, n in enumerate(nodes) if n.is_template()), None)
+        if template is not None and mm.reduces_rows(nodes):
+            if not self._joins_template(node1, node2) or not mm.holds_rows(nodes):
+                return False
+        elif not super().can_fuse(node1, node2):
+            return False
+        if not all(type(n) is SchedulerNode for n in nodes):
             return True
+        if template is not None:
+            sizes = [n for n in nodes[template].node.get_layout().size if n != 1]
+            return all(one_each((sizes, []), n._body.merge_loops().sizes, 1) for n in nodes[template + 1:]
+                       if not n.is_reduction())
         _, (_, reduction_numel) = max(nodes, key=lambda n: int(n.is_reduction())).group
         ranges = [n._body.merge_loops().sizes for n in nodes]
         return any(all(one_each(axes, r, reduction_numel) for r in ranges) for axes in ranges)
 
-    can_fuse_horizontal = can_fuse
+    def _joins_template(self, node1, node2):
+        """Upstream's can_fuse of two kernels, one a template's that reduces its rows, asked of its template and what
+        computes the operand node1 is part of; a kernel does not read back what it reduced."""
+        if node1.is_template():
+            template = next(n for n in node1.get_nodes() if n.is_template())
+            reduced = {name for n in node1.get_nodes() if n.is_reduction() for name in n.get_buffer_names()}
+            return (not node2.is_reduction() and reduced.isdisjoint(node2.used_buffer_names())
+                    and super().can_fuse(template, node2))
+        made = node1.get_buffer_names()
+        return all(super(NpuScheduling, self).can_fuse(node1, n) for n in node2.get_nodes()
+                   if n.is_template() or not made.isdisjoint(n.used_buffer_names()) and not n.is_reduction())
+
+    def can_fuse_reduction_epilogue(self, node1, node2):
+        """Whether node2, one reduction, folds each row, or each of the equal parts of a row, of the output of the mm
+        template of node1, as the template or a loop behind it makes it, in a tile of whole rows (mm.holds_rows). XLA
+        fuses such a reduction into the dot that makes its operand."""
+        nodes = node1.get_nodes()
+        template = next((n.node for n in nodes if n.is_template()), None)
+        if template is None or not _is_reduction(node2) or mm.reduces_rows(nodes) or not isinstance(
+                node2.node.data, ir.Reduction) or node2.node.data.reduction_type not in PLAIN_REDUCTION_TYPES:
+            return False
+        body, layout = node2._body.merge_loops(), template.get_layout()
+        made = {name for n in nodes if not n.is_template() for name in n.get_buffer_names()} | {template.get_name()}
+        kept, folded = (math.prod(sizes) for sizes in body.sizes)
+        rows = [n for n in layout.size if n != 1]
+        if len(rows) < 2 or not all(isinstance(n, (int, sympy.Integer)) for n in (kept, folded, *layout.size)):
+            return False
+        whole = folded == layout.size[-1] or folded == next_power_of_2(int(folded)) and layout.size[-1] % folded == 0
+        walk = sympy_dot(ir.FlexibleLayout.contiguous_strides([n for sizes in body.sizes for n in sizes]),
+                         [v for vs in body.vars for v in vs])
+        reads = [index for name in made for index in body.get_all_read_expr(name)]
+        return (whole and kept * folded == math.prod(layout.size) and reads != []
+                and all(sympy.expand(index - walk) == 0 for index in reads) and mm.holds_rows([*nodes, node2]))
+
     def can_fuse_horizontal(self, node1, node2):
         """can_fuse, and no when either gathers or scatters: as in XLA, whose sibling fusion takes neither."""
         if any(_gathers_or_scatters(n) for n in (*node1.get_nodes(), *node2.get_nodes())):
@@ -276,10 +320,12 @@ class NpuScheduling(TritonScheduling):
         used = made.inner_fn_opcount().used_ops
         return not FREE_OPS.issuperset(used) if broadcast else not EXPENSIVE_OPS.isdisjoint(used)
 
-    def _codegen_single_template(self, kernel, *args, **kwargs):
-        """Upstream's, the kernel's triton_meta preset so PTB's options join it when its decorator renders."""
+    def _codegen_single_template(self, kernel, render, *args, **kwargs):
+        """Upstream's, at a tile that fits what is fused, and the kernel's triton_meta preset so PTB's options join it
+        when its decorator renders."""
+        render = mm.fit(kernel, render, V.graph.scheduler.current_node)
         kernel.triton_meta = TemplateMeta(kernel)
-        return super()._codegen_single_template(kernel, *args, **kwargs)
+        return super()._codegen_single_template(kernel, render, *args, **kwargs)
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
         """One kernel, planned here as a fixed config: its pointwise axes split over the cores, a block per axis within

@@ -122,16 +122,18 @@ class Fusion:
         return best[1]
 
     def tile(self, window, most):
-        """`window` as block sizes: each side the power of two over it, then halved, each time the side whose half costs
-        fewest cycles, until the tile has at most `most` elements; none below a chunk, which the cost counts whole."""
+        """`window` as block sizes: each side the power of two over it, then halved until the tile has at most `most`
+        elements, each time the side whose half costs fewest cycles; a reduced one after the others, as a loop over it
+        carries a whole tile of partial sums; none below a chunk, which the cost counts whole."""
         tile = [next_power_of_2(min(w * u, n)) for w, u, n in zip(window, self.units, self.sizes)]
 
         def cycles(t):
             return self.cost([min(ceildiv(b, u), c) for b, u, c in zip(t, self.units, self.counts)])
 
         while math.prod(tile) > most:
-            tile = min((tile[:i] + [b // 2] + tile[i + 1:] for i, (b, u) in enumerate(zip(tile, self.units))
-                        if b > u), key=cycles)
+            halves = [(self.reduced[i], tile[:i] + [b // 2] + tile[i + 1:])
+                      for i, (b, u) in enumerate(zip(tile, self.units)) if b > u]
+            tile = min(halves, key=lambda half: (half[0], cycles(half[1])))[1]
         return tile
 
 

@@ -243,6 +243,7 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
     rows = rg[:, None] < G
     NP: tl.constexpr = HKV // 2
     NI: tl.constexpr = PPS * PS // BKV * NP
+    pos = tl.load(lens_ptr + b) - 1  # first: the first block computed needs it
     qs, kns, vns = (), (), ()
     for h in tl.static_range(HKV):
         q, kn, vn = _rpa_new_token(q_ptr, k_ptr, v_ptr, b, h, HKV, G, GP, D)
@@ -251,7 +252,6 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
     for k in tl.static_range(AHEAD + 1):
         if k < NI:
             ahead = ahead + (_rpa_pair_kv(c_ptr, pages_ptr, b, k, HKV, D, PS, PPS, BKV),)
-    pos = tl.load(lens_ptr + b) - 1
     slot = tl.load(pages_ptr + b * PPS + pos // PS) * PS + pos % PS
     ls, accs = (), ()
     for h in tl.static_range(HKV):

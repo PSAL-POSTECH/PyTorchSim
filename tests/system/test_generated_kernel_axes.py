@@ -1,6 +1,6 @@
 """The kernels Inductor generates on an npu of 4 cores (a file in TOGSim's configs), read as source: a grid of at most
 4 programs, the program id decoded first, power-of-two blocks within a lane's scratchpad, a mask where one is over its
-piece; and an mm template's epilogue, a pool's tiles."""
+piece; and an mm template's epilogue, a pool's and a convolution's tiles."""
 import ast
 import os
 import re
@@ -128,8 +128,20 @@ def test_a_max_pool_is_one_program_of_the_rows_it_has():
     assert _constant(source, "BLOCK_H") == 64, source
 
 
+def _convolution(channels, kernel):
+    """A bf16 convolution on npu of `channels` to as many, whose graph holds its weights in the order it reads."""
+    conv = torch.nn.Conv2d(channels, channels, kernel, padding=kernel // 2, bias=False)
+    return conv.to(torch.bfloat16).to("npu:0").requires_grad_(False).eval()
+
+
+def test_a_convolution_of_wide_channels_is_a_dot_a_tap():
+    source = _source(_convolution(64, 3), _images(1, 64, 56))
+    assert source.count("tl.dot(") == 9, source
+
+
 if __name__ == "__main__":
     test_generated_kernel_axes()
     test_an_mm_epilogue_loads_a_channel_vector_once_a_column()
     test_a_max_pool_is_one_program_of_the_rows_it_has()
+    test_a_convolution_of_wide_channels_is_a_dot_a_tap()
     print("PASS")

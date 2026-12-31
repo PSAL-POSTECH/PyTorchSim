@@ -16,8 +16,8 @@ from pytorchsim.frontend.inductor import memory_space_assignment
 def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=(), scalar_values=None):
     """The options of `kernel`, read while its graph is live: a tensor Inductor writes in place or lists as mutated is
     inout, another in or out by the kernel's buffers; its memory is memory_space_assignment's, asked of every buffer
-    an argument is (one written in place of another is both), and the sizes and strides of one in the scratchpad its
-    slot's.
+    an argument is (one written in place of another is both), the sizes and strides of one in the scratchpad its slot's,
+    and its readers how the graph's kernels walk it.
     A tensor passed by value (a CPU scalar) is a scalar of the kernel, not a tensor of the spec."""
     buffers = kernel.args
     signature = (kernel.triton_meta or {}).get("signature", {})
@@ -36,7 +36,9 @@ def backend_options(kernel, grid, parallel_axes, grid_rule, mutated_arg_names=()
             for (role, layout), memory in zip(tensors, memory_space_assignment.memories(placed))]
     for arg, ((name, *_), _) in zip(args, placed):
         if arg["memory"] == memory_space_assignment.SCRATCHPAD:
-            arg["sizes"], arg["strides"] = memory_space_assignment.slot_shape(real.get(name, name))
+            arg.update(memory_space_assignment.slot_fields(real.get(name, name)))
+    for arg, (names, _) in zip(args, placed):
+        arg["readers"] = memory_space_assignment.readers(names)
     return options(args, grid, parallel_axes, grid_rule, scalar_values)
 
 

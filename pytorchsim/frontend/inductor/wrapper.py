@@ -15,7 +15,7 @@ from pytorchsim.frontend.inductor.triton_kernels import prefetch
 
 class NpuWrapperCodegen(PythonWrapperCodegen):
     cross_program_prefetched = False
-    prefetches_launched, under_way = 0, ()
+    copies_launched, under_way = 0, ()
 
     @staticmethod
     def create(is_subgraph, subgraph_name, parent_wrapper, partition_signatures=None):
@@ -38,8 +38,8 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
                                           grids, epilogue_fusion, launch_kwargs):
         """Upstream's, PTB's options joining the launch kwargs it filters into backend_options: a tensor the launch
         writes (upstream's analysis of the kernel's TTIR) inout, else in; the launch's grid over z, y, x, the largest
-        of its configs' (grid_rule true, as Triton's grids are); its integer scalars. Its tensors are in DRAM: what
-        tiles it accesses them by is not known before it is compiled (memory_space_assignment._takes_in_dram)."""
+        of its configs' (grid_rule true, as Triton's grids are); its integer scalars. Its tensors are where
+        memory_space_assignment has them, one in the scratchpad by the sizes and strides of its slot; their readers."""
         hint = V.graph.sizevars.optimization_hint
         writes = {dep.name for dep in V.graph.scheduler.current_node.node.arg_accesses.read_writes.writes}
         args, scalars = [], {}
@@ -47,7 +47,12 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
             arg = kwargs.get(param.name)
             if isinstance(arg, (ir.Buffer, ir.ReinterpretView)):
                 role = "inout" if param.name in writes else "in"
-                args.append(tensor_arg(role, arg.get_layout(), view=True))
+                [memory] = memory_space_assignment.memories([((arg.get_name(),), role)])
+                args.append(tensor_arg(role, arg.get_layout(), memory, view=True))
+                if memory == memory_space_assignment.SCRATCHPAD:
+                    args[-1].update(memory_space_assignment.slot_fields(
+                        V.graph.scheduler.mutation_real_name.get(arg.get_name(), arg.get_name())))
+                args[-1]["readers"] = memory_space_assignment.readers((arg.get_name(),))
             elif not param.is_constexpr and isinstance(arg, (int, sympy.Expr)):
                 scalars[param.name] = int(hint(arg))
         grid = [max(int(hint(([*g] + [1, 1, 1])[i])) for g in grids) for i in range(3)]
@@ -59,10 +64,10 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
     def generate_kernel_call(self, kernel_name, call_args, *, triton=True, raw_keys=None, raw_args=None,
                              triton_meta=None, cross_program_prefetch=False, asynchronous=None, **kwargs):
         """Upstream's call, after `name_launch({parameter: buffer})`: parameters from the user kernel's raw_keys, else
-        the order of triton_meta's signature, which is the call's. In timing mode the prefetches due come before it,
+        the order of triton_meta's signature, which is the call's. In timing mode the copies due come before it,
         themselves launched `cross_program_prefetch`, or `asynchronous` under that name."""
         if triton and config.pytorchsim_timing_mode and not cross_program_prefetch and asynchronous is None:
-            self._generate_prefetches()
+            self._generate_copies()
         if triton:
             params = raw_keys if raw_keys is not None else list((triton_meta or {}).get("signature", ()))
             raws = raw_args if raw_args is not None else [None] * len(call_args)
@@ -74,26 +79,26 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
         super().generate_kernel_call(kernel_name, call_args, triton=triton, raw_keys=raw_keys,
                                      raw_args=raw_args, triton_meta=triton_meta, **kwargs)
 
-    def _generate_prefetches(self):
+    def _generate_copies(self):
         """What comes before the call of the kernel being generated: before the graph's first, the launch of its
-        cross-program prefetch; the launch of each prefetch due by now (a kernel without such a call may have passed);
-        and a wait for each one this kernel is the first to read."""
+        cross-program prefetch; the launch of each copy due by now (a kernel without such a call may have passed); and a
+        wait for each one this kernel is the first to need done."""
         if not self.cross_program_prefetched:
             self.cross_program_prefetched = True
             name = memory_space_assignment.cross_program_prefetch()
             if name is not None:
                 prefetch.launch(self, name, cross_program_prefetch=True)
-        planned, at = memory_space_assignment.prefetches_due()
-        while self.prefetches_launched < len(planned) and planned[self.prefetches_launched].launched <= at:
-            piece = planned[self.prefetches_launched]
-            self.prefetches_launched += 1
-            launch = f"{piece.name}+{piece.start}"
-            prefetch.launch(self, piece.name, piece.start, piece.bytes, asynchronous=launch)
-            self.under_way = (*self.under_way, (piece.used, launch))
-        for launch in (launch for used, launch in self.under_way if used == at):
+        planned, at = memory_space_assignment.copies_to_launch()
+        while self.copies_launched < len(planned) and planned[self.copies_launched].launched <= at:
+            piece = planned[self.copies_launched]
+            self.copies_launched += 1
+            launch = f"{piece.name}+{piece.start}#{self.copies_launched}"
+            prefetch.launch(self, piece.name, piece.start, piece.bytes, piece.out, asynchronous=launch)
+            self.under_way = (*self.under_way, (piece.needed, launch))
+        for launch in (launch for needed, launch in self.under_way if needed <= at):
             self.add_import_once("from pytorchsim.backend.launcher import join_launch")
             self.writeline(f"join_launch({launch!r})")
-        self.under_way = tuple((used, launch) for used, launch in self.under_way if used != at)
+        self.under_way = tuple((needed, launch) for needed, launch in self.under_way if needed > at)
 
 
 def _buffer_name(arg, raw):

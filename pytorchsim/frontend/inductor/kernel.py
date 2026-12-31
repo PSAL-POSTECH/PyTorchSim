@@ -142,6 +142,24 @@ class NpuTemplateKernel(TritonTemplateKernel):
         """Behind the loop: the store of each reduction."""
         return self._register_hook("<ROWS_END>", lambda: "\n".join(self.rows[1]))
 
+    def _setup_contiguous_index_state(self, indices, index_symbols, lengths, *args, **kwargs):
+        """Upstream's; what an index over several dimensions next to each other, as a fused node that merged them has, is
+        in the template's own indices."""
+        index = super()._setup_contiguous_index_state(indices, index_symbols, lengths, *args, **kwargs)
+        strides, ends = ir.FlexibleLayout.contiguous_strides(lengths), range(len(lengths) + 1)
+        for first, end in ((i, j) for i in ends for j in ends if 1 < j - i < len(lengths)):
+            step = strides[end - 1]
+            self._merged[step, sympy_product(lengths[first:end])] = sympy_dot(
+                [stride / step for stride in strides[first:end]], index_symbols[first:end])
+        return index
+
+    def codegen_iteration_ranges_entry(self, entry):
+        """Upstream's, which divides the template's one index; an index over whole dimensions from theirs instead."""
+        merged = self._merged.get((entry.divisor, entry.length)) if entry.root is self.range_trees[0] else None
+        if merged is None:
+            return super().codegen_iteration_ranges_entry(entry)
+        self.body.writeline(f"{entry.name} = {self.kexpr(self.rename_indexing(merged))}")
+
     def split_and_set_ranges(self, lengths):
         """Upstream's; the ranges a reduction keeps and those it folds are together those of the template's output."""
         kept, folded = lengths

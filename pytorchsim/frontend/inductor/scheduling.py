@@ -2,6 +2,7 @@
 of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader (a reduction, what a broadcast reads);
 NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
+import collections
 import functools
 import itertools
 import math
@@ -695,6 +696,78 @@ def _moves_lanes(x, view):
         {memory_space_assignment.lane_dimension([int(n) for n in shape]) for shape in shapes}) > 1
 
 
+def _install_order():
+    """Order an npu graph's kernels as the v6e's are: by the one of two of XLA's HloMemoryScheduler's orders with the
+    lower peak, the post order or the depth-first one, the first in a tie; no layer measured was in its third, the
+    greedy one."""
+    from torch._inductor import memory
+
+    upstream = memory.reorder_for_peak_memory
+
+    def reorder(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs):
+        """Upstream's order where no node is on npu, else XLA's; what a kernel alone reads of its own takes no
+        memory."""
+        if not any(node.get_device() is not None and node.get_device().type == "npu" for node in nodes):
+            return upstream(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs)
+        _, inputs = memory.prepare_planning_info(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs)
+        for node in nodes:
+            for buf in node.get_outputs():
+                if buf.get_name() not in graph_outputs and buf.users and all(
+                        name_to_fused_node.get(user.get_name()) is node for user in buf.users):
+                    buf.mpi_buffer.size_alloc = buf.mpi_buffer.size_free = 0
+            node.mpi_node.size = sum(buf.mpi_buffer.size_alloc for buf in node.get_outputs())
+        return min(_depth_first_orders(nodes, graph_outputs), key=lambda order: memory.estimate_peak_memory(order, inputs, graph_outputs)[0])
+
+    memory.reorder_for_peak_memory = reorder
+
+
+def _depth_first_orders(nodes, outputs):
+    """XLA's post order and DFS of the kernels `nodes`, both from the graph's `outputs` down, each kernel after its
+    operands: as the kernel reads them, or those with the most other users above them first, then the most bytes. What
+    reads nothing, the room a kernel is given for its result, comes last."""
+    made = {name: node for node in nodes for name in node.get_buffer_names()}
+    before = {node: list(node.mpi_node.pred_nodes) for node in nodes}
+    operands = {node: list(dict.fromkeys(p for p in [made.get(name) for name in _reads(node)] + before[node]
+                                         if p in before[node])) for node in nodes}
+    users = collections.Counter(p for ps in operands.values() for p in ps)
+    extra, held, seen = {}, {}, 0
+    for node in nodes:
+        size = sum(int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))) * V.graph.get_dtype(name).itemsize
+                   for name in node.get_buffer_names())
+        seen += size
+        extra[node] = min(max(users[node] - 1, 0) + sum(extra[p] for p in operands[node]), len(nodes))
+        held[node] = min(size + sum(held[p] for p in operands[node]), seen)
+    roots = list(dict.fromkeys(made[name] for name in outputs if name in made))
+
+    def order(key):
+        done, out = set(), []
+        todo = [(node, False) for node in reversed(sorted(roots, key=key) + nodes)]
+        while todo:
+            node, ready = todo.pop()
+            if ready:
+                out.append(node)
+            elif node not in done:
+                done.add(node)
+                todo.append((node, True))
+                todo += [(p, False) for p in reversed(sorted(operands[node], key=key)) if p not in done]
+        return out
+
+    is_room = {node: not _reads(node) for node in nodes}
+    return order(is_room.get), order(lambda node: (is_room[node], -extra[node], -held[node]))
+
+
+def _reads(node):
+    """The buffers `node` reads, in the order its nodes do: a template's or extern call's inputs, a loop's loads."""
+    out = []
+    for sub in node.get_nodes():
+        body = getattr(sub, "_body", None)
+        if isinstance(body, LoopBody):
+            out += [entry.buffer_name for entry in body.memory_usage[MemoryUsageType.LOAD]]
+        else:
+            out += [x.get_name() for x in getattr(sub.node, "inputs", ()) if hasattr(x, "get_name")]
+    return [V.graph.scheduler.mutation_real_name.get(name, name) for name in out]
+
+
 def install():
     """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
     passes for npu graphs; and, process-wide, keep every axis of a kernel its own (up to three pointwise), a reduction
@@ -708,6 +781,7 @@ def install():
     _install_concatenations()
     _install_prologues()
     _install_views()
+    _install_order()
     _install_loops()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3

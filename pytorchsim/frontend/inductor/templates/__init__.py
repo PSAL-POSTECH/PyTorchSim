@@ -4,6 +4,7 @@ the first tile."""
 
 import os
 
+from torch._inductor import config as inductor_config
 from torch._inductor.choices import InductorChoices, register_inductor_choices
 from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.select_algorithm import ExternKernelCaller, add_preprocessing_fn
@@ -14,7 +15,8 @@ from pytorchsim.frontend.inductor.templates.common import tog_takes_masked_rows
 
 
 class NPUChoices(InductorChoices):
-    """Inductor's choices on npu: the conv config of this machine."""
+    """Inductor's choices on npu: the conv config of this machine, and the fusion of loops that read one buffer at
+    different indices, as XLA fuses siblings, which Inductor's min_overlap_ratio turns off."""
 
     def uuid(self):
         """The hash of the files that decide the configs, the machine file they are for and its contents, the timing
@@ -36,6 +38,32 @@ class NPUChoices(InductorChoices):
         if device_type == "npu":
             return conv.NPUConvConfigHeuristic()
         return super().get_config_heuristics(device_type)
+
+    @staticmethod
+    def can_fuse(scheduler, node1, node2, shared_data_score):
+        """Upstream's answer for the bytes _shared_data counts."""
+        score = _shared_data(scheduler, node1, node2, shared_data_score)
+        return InductorChoices.can_fuse(scheduler, node1, node2, score)
+
+    @staticmethod
+    def can_fuse_horizontal(scheduler, node1, node2, shared_data_score):
+        """Upstream's answer for the bytes _shared_data counts."""
+        score = _shared_data(scheduler, node1, node2, shared_data_score)
+        return InductorChoices.can_fuse_horizontal(scheduler, node1, node2, score)
+
+    @staticmethod
+    def score_fusion(scheduler, node1, node2):
+        """Upstream's score, the buffers read at different indices counted."""
+        with inductor_config.patch(min_overlap_ratio=0):
+            return InductorChoices.score_fusion(scheduler, node1, node2)
+
+
+def _shared_data(scheduler, node1, node2, score):
+    """`score`, the bytes two nodes share, or, for none, those of the buffers both read, whatever the indices."""
+    if score:
+        return score
+    with inductor_config.patch(min_overlap_ratio=0):
+        return scheduler.score_fusion_memory(node1, node2, allow_mix_order_reduction=False)
 
 
 def install():

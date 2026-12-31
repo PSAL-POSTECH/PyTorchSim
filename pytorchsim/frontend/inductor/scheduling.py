@@ -37,6 +37,29 @@ FREE_OPS = frozenset(("load", "constant", "to_dtype", "index_expr"))
 
 EXPENSIVE_OPS = frozenset(("indirect_indexing", "load_seed", "sin", "cos", "tan"))
 
+INDEXING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, overload in (
+    ("index", "Tensor"), ("_unsafe_index", "Tensor"), ("gather", "default"), ("index_put", "default"),
+    ("_unsafe_index_put", "default"), ("index_put_", "default")))
+
+SLICING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, overload in (
+    ("slice", "Tensor"), ("select", "int"), ("split", "Tensor"), ("split_with_sizes", "default"), ("unbind", "int")))
+
+JOINING_OPS = (torch.ops.aten.cat.default, torch.ops.aten.constant_pad_nd.default)
+
+
+def _gathers_or_scatters(node):
+    """Whether a scheduler node stores at computed indices, or loads at ones that differ over its loops: a row chosen
+    once for the whole kernel is XLA's dynamic-slice."""
+    if isinstance(getattr(node.node, "data", None), ir.Scatter):
+        return True
+    body = getattr(node, "_body", None)
+    if not isinstance(body, LoopBody):
+        return False
+    loops = {v for some in body.vars for v in some}
+    symbols = {symbol for load in body.memory_usage[MemoryUsageType.LOAD]
+               for symbol in body.indexing_exprs[load.index_name].free_symbols & set(body.indirect_vars)}
+    return any(not memory_space_assignment.is_steady(body, symbol, dict.fromkeys(loops)) for symbol in symbols)
+
 
 def split(lengths, cores):
     """{prefix: (programs, piece)} of the pointwise axes `lengths`, outermost first: an axis takes
@@ -200,10 +223,19 @@ class NpuScheduling(TritonScheduling):
         return any(all(one_each(axes, r, reduction_numel) for r in ranges) for axes in ranges)
 
     can_fuse_horizontal = can_fuse
+    def can_fuse_horizontal(self, node1, node2):
+        """can_fuse, and no when either gathers or scatters: as in XLA, whose sibling fusion takes neither."""
+        if any(_gathers_or_scatters(n) for n in (*node1.get_nodes(), *node2.get_nodes())):
+            return False
+        return self.can_fuse(node1, node2)
 
     def can_fuse_vertical(self, node1, node2):
-        """can_fuse, and no when node2 reads node1's reduction or that reduction's conversion, unless all node2 does is
-        convert a reduction: as in XLA, a reduction is fused into no reader and its kernel writes it converted."""
+        """can_fuse, and no when node2 scatters, or reads node1's reduction or its conversion, unless all node2 does is
+        convert a reduction, or when a template of node2 reads what node1 only copies: as in XLA, a scatter reads its
+        operands from memory, a reduction, which its kernel writes converted, is fused into no reader, and a copy that
+        lays a dot's operand out anew is a kernel."""
+        if any(isinstance(getattr(n.node, "data", None), ir.Scatter) for n in node2.get_nodes()):
+            return False
         ends = {name for n in node1.get_nodes() if _is_reduction(n) or self._converts_reduction(n)
                 for name in n.get_buffer_names()}
         if (any(dep.name in ends for dep in node2.unmet_dependencies)
@@ -340,6 +372,73 @@ def _install_own_buffers():
     user_lowerings[convert] = convert_reduction
 
 
+def _install_data_movement():
+    """Make a buffer of each computed operand of a slice, a concatenation, a pad, an index or an index_put: XLA fuses no
+    computation into one of them. A slice is computed too where it is joined or padded. An operand of the first three
+    has its dimensions in order in memory and no padding, which Inductor adds to a buffer whose layout is open. An
+    index_put's result is laid out by _put_in_rows."""
+    from torch._inductor import inductor_prims
+    from torch._inductor.lowering import _unsafe_index_put_, index_put_, lowerings, user_lowerings
+    from torch.utils._pytree import tree_leaves, tree_map
+
+    def realize_operands(*args, **kwargs):
+        """None, for upstream's lowering, with the computed operands realized."""
+        for x in tree_leaves((args, kwargs)):
+            if not isinstance(x, ir.TensorBox) or ir.get_device_type(x) != "npu":
+                continue
+            made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+            if NpuScheduling.is_own_buffer(made.data if isinstance(made, ir.StorageBox) else made, broadcast=True):
+                x.realize()
+
+    def order_operands(*args, **kwargs):
+        """realize_operands, and the layout of each computed operand fixed."""
+        realize_operands(*args, **kwargs)
+        for x in tree_leaves((args, kwargs)):
+            if isinstance(x, ir.TensorBox) and ir.get_device_type(x) == "npu":
+                made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+                if isinstance(made, ir.StorageBox) and isinstance(made.data, ir.ComputedBuffer):
+                    made.data.freeze_layout()
+
+    def copy_part(x):
+        """A buffer of the elements of `x` where it is a view of a part of one on npu, else `x`."""
+        if not isinstance(x, ir.TensorBox) or ir.get_device_type(x) != "npu" or not isinstance(x.data, ir.BaseView):
+            return x
+        whole = x.data.unwrap_view()
+        if not V.graph.sizevars.statically_known_true(sympy.Lt(x.get_numel(), whole.get_numel())):
+            return x
+        copy = lowerings[torch.ops.aten.clone.default](x)
+        copy.realize()
+        return copy
+
+    def join(op):
+        def lower(*args, **kwargs):
+            """Upstream's lowering of `op`, on buffers alone."""
+            args, kwargs = tree_map(copy_part, (args, kwargs), is_leaf=lambda x: isinstance(x, ir.IRNode))
+            order_operands(*args, **kwargs)
+            return lowerings[op](*args, **kwargs)
+        return lower
+
+    for op in INDEXING_OPS:
+        user_lowerings[op] = realize_operands
+    for op in SLICING_OPS:
+        user_lowerings[op] = order_operands
+    for op in JOINING_OPS:
+        user_lowerings[op] = join(op)
+def _install_views():
+    """Lower a view of a view as one of what the first views, whose index Inductor would compute through both."""
+    from torch._inductor.lowering import user_lowerings
+
+    def view(x, sizes):
+        """The view, for a view no buffer holds, of what that one views; else None, upstream's."""
+        made = x.data if isinstance(x, ir.TensorBox) else x
+        if type(made) is not ir.View or ir.get_device_type(x) != "npu":
+            return None
+        return ir.TensorBox(ir.View.create(made.data, sizes))
+
+    for op in (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, torch.ops.aten.reshape.default):
+        user_lowerings[op] = view
+
+
 def _install_order():
     """Order an npu graph's kernels as XLA's HloMemoryScheduler does: by its greedy order, the most bytes freed first,
     unless another has a lower peak. Upstream keeps the trace's order where the peaks are equal."""
@@ -369,6 +468,8 @@ def install():
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
+    _install_data_movement()
+    _install_views()
     _install_order()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3

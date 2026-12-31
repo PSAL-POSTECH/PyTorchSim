@@ -18,6 +18,7 @@ def install():
 
     tokenwise = config.CONFIG_KVCACHE_LAYOUT == "tokenwise"
     lowering.install([attention_tokenwise.TOKENWISE_SDPA if tokenwise else attention.FUSED_SDPA,
+                      attention.SDPA_IN_PARTS,
                       grouped_mm.GROUPED_MM, sort.SORT, topk.TOPK, depthwise_conv.DEPTHWISE,
                       ragged_paged_attention_decode.RPA_DECODE, ragged_paged_attention_prefill.RPA_PREFILL])
 

@@ -2,6 +2,7 @@
 of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader (a reduction, what a broadcast reads);
 NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
+import functools
 import math
 
 import sympy
@@ -20,8 +21,8 @@ from torch._inductor.loop_body import LoopBody, MemoryUsageType
 from torch._inductor.runtime import hints
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
-from torch._inductor.scheduler import SchedulerNode
-from torch._inductor.utils import prefix_is_reduction
+from torch._inductor.scheduler import BaseSchedulerNode, Scheduler, SchedulerNode
+from torch._inductor.utils import prefix_is_reduction, sympy_dot
 from torch._inductor.virtualized import V
 from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
@@ -37,6 +38,32 @@ logger = config.setup_logger()
 FREE_OPS = frozenset(("load", "constant", "to_dtype", "index_expr"))
 
 EXPENSIVE_OPS = frozenset(("indirect_indexing", "load_seed", "sin", "cos", "tan"))
+
+INDEXING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, overload in (
+    ("index", "Tensor"), ("_unsafe_index", "Tensor"), ("gather", "default"), ("index_put", "default"),
+    ("_unsafe_index_put", "default"), ("index_put_", "default")))
+
+SLICING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, overload in (
+    ("slice", "Tensor"), ("select", "int"), ("split", "Tensor"), ("split_with_sizes", "default"), ("unbind", "int")))
+
+JOINING_OPS = (torch.ops.aten.cat.default, torch.ops.aten.constant_pad_nd.default)
+
+
+def _gathers_or_scatters(node):
+    """Whether a scheduler node stores at computed indices, or loads at ones that differ over its loops: a row chosen
+    once for the whole kernel is XLA's dynamic-slice."""
+    if isinstance(getattr(node.node, "data", None), ir.Scatter):
+        return True
+    body = getattr(node, "_body", None)
+    if not isinstance(body, LoopBody):
+        return False
+    loops = {v for some in body.vars for v in some}
+    symbols = {symbol for load in body.memory_usage[MemoryUsageType.LOAD]
+               for symbol in body.indexing_exprs[load.index_name].free_symbols & set(body.indirect_vars)}
+    return any(not memory_space_assignment.is_steady(body, symbol, dict.fromkeys(loops)) for symbol in symbols)
+RESHAPES = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, torch.ops.aten.reshape.default)
+
+MATMULS = frozenset((torch.ops.aten.mm.default, torch.ops.aten.mm.dtype, torch.ops.aten.addmm.default))
 
 
 def split(lengths, cores):
@@ -343,6 +370,204 @@ def _install_own_buffers():
     user_lowerings[convert] = convert_reduction
 
 
+def _put_in_rows(put, copied, x, indices, values, accumulate=False):
+    """The index_put `put` into `x`, or a copy of it, that no buffer holds, made in one with the indexed dimensions
+    outermost, as XLA lays a scatter's result; what reads it sees x's order. None where they are, or x has a buffer."""
+    from torch._inductor.lowering import clone, permute
+
+    sizes, at = x.get_size(), [d for d, index in enumerate(indices) if index is not None]
+    rest = [d for d in range(len(sizes)) if d not in at]
+    if isinstance(x.data, ir.BaseView) or ir.IRNode.is_realized_node(x.data.data) or all(
+            sizes[d] == 1 for d in rest if d < at[-1]) or any(
+            indices[d].get_dtype() in (torch.bool, torch.uint8) for d in at):
+        return None
+    x, order = clone(x) if copied else x, at + rest
+    rows = clone(permute(x, order))
+    rows.realize()
+    rows.data.freeze_layout()
+    seen = permute(rows, [order.index(d) for d in range(len(sizes))])
+    put(seen, indices, values, accumulate)
+    x.data.data = clone(seen).data.data
+    return x
+
+
+def _install_data_movement():
+    """Make a buffer of each computed operand of a slice, a concatenation, a pad, an index or an index_put: XLA fuses
+    no computation into one of them. A slice is computed too where it is joined or padded."""
+    from torch._inductor import inductor_prims
+    from torch._inductor.lowering import _unsafe_index_put_, index_put_, lowerings, user_lowerings
+    from torch.utils._pytree import tree_leaves, tree_map
+
+    def realize_operands(*args, **kwargs):
+        """None, for upstream's lowering, with the computed operands realized."""
+        for x in tree_leaves((args, kwargs)):
+            if not isinstance(x, ir.TensorBox) or ir.get_device_type(x) != "npu":
+                continue
+            made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+            if NpuScheduling.is_own_buffer(made.data if isinstance(made, ir.StorageBox) else made, broadcast=True):
+                x.realize()
+
+    def in_rows(put, copied, x, *args, **kwargs):
+        """_put_in_rows of `x`, or of a copy of it, with its operands realized."""
+        realize_operands(x, *args, **kwargs)
+        return _put_in_rows(put, copied, x, *args, **kwargs) if ir.get_device_type(x) == "npu" else None
+
+    def order_operands(*args, **kwargs):
+        """realize_operands, and the layout of each computed operand fixed."""
+        realize_operands(*args, **kwargs)
+        for x in tree_leaves((args, kwargs)):
+            if isinstance(x, ir.TensorBox) and ir.get_device_type(x) == "npu":
+                made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+                if isinstance(made, ir.StorageBox) and isinstance(made.data, ir.ComputedBuffer):
+                    made.data.freeze_layout()
+
+    def copy_part(x):
+        """A buffer of the elements of `x` where it is a view of a part of one on npu, else `x`."""
+        if not isinstance(x, ir.TensorBox) or ir.get_device_type(x) != "npu" or not isinstance(x.data, ir.BaseView):
+            return x
+        whole = x.data.unwrap_view()
+        if not V.graph.sizevars.statically_known_true(sympy.Lt(x.get_numel(), whole.get_numel())):
+            return x
+        copy = lowerings[torch.ops.aten.clone.default](x)
+        copy.realize()
+        return copy
+
+    def join(op):
+        def lower(*args, **kwargs):
+            """Upstream's lowering of `op`, on buffers alone."""
+            args, kwargs = tree_map(copy_part, (args, kwargs), is_leaf=lambda x: isinstance(x, ir.IRNode))
+            order_operands(*args, **kwargs)
+            return lowerings[op](*args, **kwargs)
+        return lower
+
+    for op in INDEXING_OPS:
+        user_lowerings[op] = realize_operands
+    for op in SLICING_OPS:
+        user_lowerings[op] = order_operands
+    for op in JOINING_OPS:
+        user_lowerings[op] = join(op)
+    aten = torch.ops.aten
+    for op, put, copied in (
+            (aten.index_put.default, index_put_, True), (aten.index_put_.default, index_put_, False),
+            (aten._unsafe_index_put.default, _unsafe_index_put_, True),
+            (inductor_prims._unsafe_index_put_, _unsafe_index_put_, False)):
+        user_lowerings[op] = functools.partial(in_rows, put, copied)
+
+
+def _install_concatenations():
+    """Make a buffer of each operand a concatenation would compute, once for every element of the result, as XLA fuses
+    none into one; one Pointwise of a concatenation that only matmuls read, which is fused into the matmul's input,
+    its operands that turn their buffer's axes copied first; and a buffer of a stack along the last dimension."""
+    from torch._inductor.lowering import clone, pointwise_cat, user_lowerings
+
+    def cat(inputs, dim=0):
+        """The Pointwise, or else the lowering _install_data_movement gives a concatenation."""
+        if ir.get_device_type(inputs[0]) != "npu":
+            return join(inputs, dim)
+        for x in inputs:
+            made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+            made = made.data if isinstance(made, ir.StorageBox) else made
+            if NpuScheduling.is_own_buffer(made, broadcast=True):
+                x.realize()
+        alike = len({(x.get_dtype(), len(x.get_size())) for x in inputs}) == 1 and len(inputs[0].get_size()) > 1
+        last = len(inputs[0].get_size()) - 1
+        if alike and dim % (last + 1) == last and all(x.get_size()[last] == 1 for x in inputs):
+            stacked = pointwise_cat(inputs, last)
+            stacked.realize()
+            return stacked
+        if not alike or not _readers(V.current_node) <= MATMULS:
+            return join(inputs, dim)
+        inputs = [_copied(x) if _is_transposed(x.data) else x for x in inputs]
+        return pointwise_cat(inputs, dim % len(inputs[0].get_size()))
+
+    def _copied(x):
+        """`x` in a buffer of its own axis order."""
+        copy = clone(x)
+        copy.realize()
+        return copy
+
+    join, user_lowerings[torch.ops.aten.cat.default] = user_lowerings[torch.ops.aten.cat.default], cat
+
+
+def _is_transposed(x):
+    """Whether the views `x` is made of read a buffer's axes in another order than the buffer has them."""
+    while isinstance(x, ir.BaseView):
+        if isinstance(x, ir.PermuteView):
+            return True
+        if isinstance(x, ir.ReinterpretView):
+            strides = [s for n, s in zip(x.layout.size, x.layout.stride) if n != 1]
+            if any(a < b for a, b in zip(strides, strides[1:])):
+                return True
+        x = x.data
+    return False
+
+
+def _readers(node):
+    """The targets of what reads graph node `node`, through reshapes."""
+    return {t for user in node.users for t in (_readers(user) if user.target in RESHAPES else (user.target,))}
+
+
+def _install_loops():
+    """Keep the loops over a buffer's lanes (memory_space_assignment.lane_loops) apart where Inductor merges a
+    node's."""
+    upstream = LoopBody.merge_loops
+
+    def merge_loops(self):
+        """Upstream's on npu, with an index of each such loop alone among the body's, which no merged loop gives."""
+        stored = self.memory_usage[MemoryUsageType.STORE] or self.memory_usage[MemoryUsageType.LOAD]
+        if not stored or V.graph.get_buffer(stored[0].buffer_name).get_device().type != "npu":
+            return upstream(self)
+        exprs = self.indexing_exprs
+        apart = {f"lane_loop{k}": v for k, v in enumerate(memory_space_assignment.lane_loops(self))}
+        self.indexing_exprs = {**exprs, **apart}
+        try:
+            merged = upstream(self)
+        finally:
+            self.indexing_exprs = exprs
+        for name in apart:
+            merged.indexing_exprs.pop(name, None)
+        return merged
+
+    LoopBody.merge_loops = merge_loops
+
+
+def _install_views():
+    """Lower a view of a view as one of what the first views, whose index Inductor would compute through both; and
+    write a loop's buffer again in the shape a view reads it in, where a slot of that shape has another dimension over
+    the lanes, as XLA copies it (a matmul's or a convolution's buffer is laid out as it is read)."""
+    from torch._inductor.lowering import clone, lowerings, user_lowerings
+
+    def lowering(op):
+        def view(x, sizes):
+            """The view or its copy; None, for upstream's, where it is neither."""
+            if ir.get_device_type(x) != "npu":
+                return None
+            made = x.data if isinstance(x, ir.TensorBox) else x
+            out = ir.TensorBox(ir.View.create(made.data, sizes)) if type(made) is ir.View else None
+            read = out or lowerings[op](x, sizes)
+            if not _moves_lanes(x, read):
+                return out
+            copy = clone(read)
+            copy.realize()
+            return copy
+        return view
+
+    for op in RESHAPES:
+        user_lowerings[op] = lowering(op)
+
+
+def _moves_lanes(x, view):
+    """Whether `x` is a loop's buffer and a slot of the shape of `view`, its reshape, has another dimension over the
+    lanes."""
+    made = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+    made = made.data if isinstance(made, ir.StorageBox) else made
+    if type(made) is not ir.ComputedBuffer:
+        return False
+    shapes = made.get_size(), view.get_size()
+    return all(isinstance(n, (int, sympy.Integer)) for shape in shapes for n in shape) and len(
+        {memory_space_assignment.lane_dimension([int(n) for n in shape]) for shape in shapes}) > 1
+
+
 def install():
     """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
     passes for npu graphs; and, process-wide, keep every axis of a kernel its own (up to three pointwise), a reduction
@@ -352,6 +577,10 @@ def install():
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
+    _install_data_movement()
+    _install_concatenations()
+    _install_views()
+    _install_loops()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True

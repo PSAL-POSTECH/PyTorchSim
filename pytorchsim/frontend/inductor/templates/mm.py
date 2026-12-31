@@ -103,6 +103,44 @@ WINDOWED_MM = r"""
     {{store_output(("idx_m", "idx_n"), "acc", "mask", val_shape=("BLOCK_M", "BLOCK_N"))}}
 """
 
+HELD_MM = r"""
+{{def_kernel("A", "B")}}
+    M = {{size("A", 0)}}
+    N = {{size("B", 1)}}
+    K = {{size("A", 1)}}
+
+    im, jn = tl.arange(0, BLOCK_M).to(INDEX_DTYPE), tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
+    rk = tl.arange(0, BLOCK_K).to(INDEX_DTYPE)
+    rn = tl.program_id(0).to(INDEX_DTYPE) * {{WINDOW_N}} + jn
+    n_mask, k_mask = (jn < {{WINDOW_N}}) & (rn < N), rk < K
+    b_mask = k_mask[:, None] & n_mask[None, :]
+    b_row, b_column = rk[:, None], rn[None, :]
+    {{load_input("B", "b", ("b_row", "b_column"), mask="b_mask", indent_width=4, index_shape=("BLOCK_K", "BLOCK_N"))}}
+    xindex = im[:, None] + jn[None, :]  # load_input's own name: a loop keeps a name's shape, the store's here
+
+    for m_idx in range(0, tl.cdiv(M, {{WINDOW_M}})):
+        rm = m_idx * {{WINDOW_M}} + im
+        m_mask = (im < {{WINDOW_M}}) & (rm < M)
+        a_mask = m_mask[:, None] & k_mask[None, :]
+        a_row, a_column = rm[:, None], rk[None, :]
+        {{load_input("A", "a", ("a_row", "a_column"), mask="a_mask", indent_width=8, index_shape=("BLOCK_M", "BLOCK_K"))}}
+
+        acc = tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
+
+        idx_m = rm[:, None]
+        idx_n = rn[None, :]
+        mask = m_mask[:, None] & n_mask[None, :]
+        {{store_output(("idx_m", "idx_n"), "acc", "mask", indent_width=8, val_shape=("BLOCK_M", "BLOCK_N"))}}
+"""
+
+
+@SymbolicGridFn
+def held_mm_grid(m, n, meta, *, cdiv):
+    return cdiv(n, meta["WINDOW_N"]), 1, 1
+
+
+held_mm_template = TritonTemplate(name="held_mm", grid=held_mm_grid, source=HELD_MM, prologue_loads_all_inputs=True)
+
 
 @SymbolicGridFn
 def windowed_mm_grid(m, n, meta, *, cdiv):
@@ -323,7 +361,9 @@ def fit(kernel, render, node):
             return render
         blocks = dict(zip(("BLOCK_M", "BLOCK_N", "BLOCK_K"), map(next_power_of_2, best)), EVEN_K=k % best[2] == 0)
         if template == mm_template.template:
-            template, kernel.grid_fn = windowed_mm_template.template, windowed_mm_grid
+            holds = best[0] < m and best[2] >= k
+            template, kernel.grid_fn = (held_mm_template.template, held_mm_grid) if holds else (
+                windowed_mm_template.template, windowed_mm_grid)
             blocks.update(zip(("WINDOW_M", "WINDOW_N", "WINDOW_K"), best))
     if all(meta.get(name) == value for name, value in blocks.items()):
         return render

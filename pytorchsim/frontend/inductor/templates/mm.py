@@ -1,7 +1,8 @@
 """The configs mm, bmm, addmm and baddbmm templates are offered on npu: this machine's gemm_tiles, the first only, or
 the top k when the mapping strategy autotunes in timing mode, for upstream's selection to time on TOGSim; none when
-no tile is a legal block. Registered with Inductor's template heuristics."""
+no tile is a legal block. Registered with Inductor's template heuristics; `fit` settles the tile at codegen."""
 
+import functools
 import logging
 
 import torch
@@ -25,8 +26,11 @@ from pytorchsim import config
 from pytorchsim.frontend.inductor import memory_space_assignment
 from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 from pytorchsim.frontend.inductor.gemm_tiles import batches_a_tile, fitting_tiles, gemm_tiles, placed_tile
+from pytorchsim.frontend.inductor.kernel import NpuTemplateKernel
 
 log = logging.getLogger(__name__)
+logger = config.setup_logger()
+
 BATCHED_BMM = r"""
 {{def_kernel("A", "B")}}
     M = {{size("A", -2)}}
@@ -62,6 +66,52 @@ BATCHED_BMM = r"""
     mask = (idx_m < M) & (idx_n < N) & (idx_q < BATCH)
     {{store_output(("idx_q", "idx_m", "idx_n"), "acc", "mask", val_shape=("BLOCK_Q", "BLOCK_M", "BLOCK_N"))}}
 """
+
+WINDOWED_MM = r"""
+{{def_kernel("A", "B")}}
+    M = {{size("A", 0)}}
+    N = {{size("B", 1)}}
+    K = {{size("A", 1)}}
+
+    grid_m = (M + {{WINDOW_M}} - 1) // {{WINDOW_M}}
+    pid = tl.program_id(0).to(INDEX_DTYPE)
+    im, jn = tl.arange(0, BLOCK_M).to(INDEX_DTYPE), tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
+    ik = tl.arange(0, BLOCK_K).to(INDEX_DTYPE)
+    rm, rn = pid % grid_m * {{WINDOW_M}} + im, pid // grid_m * {{WINDOW_N}} + jn
+    m_mask, n_mask = (im < {{WINDOW_M}}) & (rm < M), (jn < {{WINDOW_N}}) & (rn < N)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
+    for k_idx in range(0, tl.cdiv(K, {{WINDOW_K}})):
+        rk = k_idx * {{WINDOW_K}} + ik
+        k_mask = (ik < {{WINDOW_K}}) & (rk < K)
+        a_mask = m_mask[:, None] & k_mask[None, :]
+        b_mask = k_mask[:, None] & n_mask[None, :]
+
+        idx_m = rm[:, None]
+        idx_n = rk[None, :]
+        {{load_input("A", "a", ("idx_m", "idx_n"), mask="a_mask", indent_width=8, index_shape=("BLOCK_M", "BLOCK_K"))}}
+
+        idx_m = rk[:, None]
+        idx_n = rn[None, :]
+        {{load_input("B", "b", ("idx_m", "idx_n"), mask="b_mask", indent_width=8, index_shape=("BLOCK_K", "BLOCK_N"))}}
+
+        acc += tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
+
+    idx_m = rm[:, None]
+    idx_n = rn[None, :]
+    mask = m_mask[:, None] & n_mask[None, :]
+    {{store_output(("idx_m", "idx_n"), "acc", "mask", val_shape=("BLOCK_M", "BLOCK_N"))}}
+"""
+
+
+@SymbolicGridFn
+def windowed_mm_grid(m, n, meta, *, cdiv):
+    return cdiv(m, meta["WINDOW_M"]) * cdiv(n, meta["WINDOW_N"]), 1, 1
+
+
+windowed_mm_template = TritonTemplate(name="windowed_mm", grid=windowed_mm_grid, source=WINDOWED_MM,
+                                      prologue_loads_all_inputs=True)
+
 
 @SymbolicGridFn
 def batched_bmm_grid(b, m, n, meta, *, cdiv):
@@ -219,8 +269,76 @@ def _lower_mm_dtype(mat1, mat2, out_dtype=None, *, layout=None):
     return autotune_select_algorithm("mm", choices, kernel_inputs.nodes(), layout)[0]
 
 
+def reduces_rows(nodes):
+    """Whether scheduler nodes `nodes`, a template's kernel, reduce the rows of its output."""
+    return any(not n.is_template() and n.is_reduction() for n in nodes)
+
+
+def holds_rows(nodes):
+    """Whether the kernel of scheduler nodes `nodes`, in order, is an mm's or a bmm's that `fit` finds a tile of whole
+    rows of the output for, beside a tile of each tensor the others read or write."""
+    at = next(i for i, n in enumerate(nodes) if n.is_template())
+    node = nodes[at].node
+    if not isinstance(node, ir.TritonTemplateBuffer) or node.make_kernel_render is None:
+        return False
+    _, render = node.make_kernel_render(node)
+    if render.args[0] not in (mm_template.template, bmm_template.template):
+        return False
+    *bias, a, b = node.inputs
+    sides = {**{x.get_name(): "mn" for x in (*bias, node)}, a.get_name(): "mk", b.get_name(): "kn"}
+    for n in reversed(nodes[:at]):
+        of = next(sides.pop(name) for name in n.get_buffer_names() if name in sides)
+        sides = {**{dep.name: of for dep in n.read_writes.reads}, **sides}
+    for n in nodes[at + 1:]:
+        sides = {**{dep.name: "mn" for dep in (*n.read_writes.reads, *n.read_writes.writes)}, **sides}
+    held = [(V.graph.get_dtype(name).itemsize, *of, False) for name, of in sides.items()]
+    m, n, k = (int(V.graph.sizevars.optimization_hint(s)) for s in (*node.get_size()[-2:], a.get_size()[-1]))
+    return any(tile[1] >= n for tile in fitting_tiles(m, n, k, a.get_dtype().itemsize, bool(bias), held))
+
+
+def fit(kernel, render, node):
+    """`render` of the template kernel of scheduler node `node`, now that it is fused and placed."""
+    template, meta = render.args
+    if template not in (mm_template.template, bmm_template.template, batched_bmm_template.template):
+        return render
+    hint = lambda size: int(V.graph.sizevars.optimization_hint(size))
+    *bias, a, b = kernel.input_nodes
+    m, k, n = (hint(s) for s in (*a.get_size()[-2:], b.get_size()[-1]))
+    gemm, size = (m, n, k), a.get_dtype().itemsize
+    tile, held = (meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"]), memory_space_assignment.template_tiles(node)
+    whole = reduces_rows(node.get_nodes())
+    if held is None and not whole:
+        return render
+    if template == batched_bmm_template.template:
+        blocks = {"BLOCK_Q": min(meta["BLOCK_Q"], batches_a_tile(hint(a.get_size()[0]), tile, gemm, size, held=held))}
+    else:
+        if offered() > 1 and (tile[1] >= n or not whole) and tile in fitting_tiles(*gemm, size, bool(bias), held):
+            return render
+        *added, left, right, out = memory_space_assignment.template_sides(node)
+        out = out._replace(reads=[read for side in added for read in side.reads] + out.reads)
+        best = placed_tile(gemm, size, bool(bias), held, left, right, out, template == mm_template.template, whole)
+        if best is None and whole:
+            raise RuntimeError(f"{node.get_name()} reduces rows of {n}, and no tile of whole rows fits beside {held}")
+        if best is None:
+            return render
+        blocks = dict(zip(("BLOCK_M", "BLOCK_N", "BLOCK_K"), map(next_power_of_2, best)), EVEN_K=k % best[2] == 0)
+        if template == mm_template.template:
+            template, kernel.grid_fn = windowed_mm_template.template, windowed_mm_grid
+            blocks.update(zip(("WINDOW_M", "WINDOW_N", "WINDOW_K"), best))
+    if all(meta.get(name) == value for name, value in blocks.items()):
+        return render
+    logger.info("[mm tile] %s: %s, not %s, beside %s", node.get_name(), blocks, tile, held)
+    kernel.meta = {**meta, **blocks}
+    for name, value in meta.items():
+        kernel.defines = kernel.defines.replace(f"{name} : tl.constexpr = {value}\n",
+                                                f"{name} : tl.constexpr = {kernel.meta[name]}\n")
+    return functools.partial(kernel.render, template, kernel.meta)
+
+
 def install():
-    """Register both for npu, under mm and bmm's templates and their addmm forms."""
+    """Register both for npu, under mm and bmm's templates and their addmm forms, whose kernels are NpuTemplateKernels,
+    and the batched bmm's, whose lowerings Inductor asks before its own."""
+    mm_template.kernel_type = bmm_template.kernel_type = NpuTemplateKernel
     register_template_heuristic(batched_bmm_template.uid, "npu")(NPUBatchedBMMTemplateConfigHeuristic)
     register_template_heuristic(batched_bmm_template.uid, "npu", op_name="baddbmm")(
         NPUBatchedBaddbmmTemplateConfigHeuristic)

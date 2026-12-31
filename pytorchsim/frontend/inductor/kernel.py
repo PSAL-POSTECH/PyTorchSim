@@ -1,11 +1,18 @@
 """NpuKernel: upstream's TritonKernel on a one-dimensional fixed grid, a program a core's work. Each pointwise axis
-starts at its piece of the split, decoded from the program id once, and loops when its block is under the piece."""
+starts at its piece of the split, decoded from the program id once, and loops when its block is under the piece.
+NpuTemplateKernel: upstream's TritonTemplateKernel, which reduces the rows of its output too."""
 
 import math
 
-from torch._inductor.codegen.triton import TritonKernel
+import sympy
+import torch
+from torch._inductor import ir
+from torch._inductor.codegen.common import DeferredLine
+from torch._inductor.codegen.simd import constant_repr
+from torch._inductor.codegen.triton import TritonKernel, get_triton_reduction_function, low_precision_fp
 from torch._inductor.runtime import triton_heuristics
-from torch._inductor.utils import Placeholder
+from torch._inductor.select_algorithm import TritonTemplateKernel
+from torch._inductor.utils import Placeholder, sympy_dot, sympy_index_symbol, sympy_subs
 from torch._inductor.virtualized import V
 
 from pytorchsim.frontend.inductor import first_fit
@@ -108,3 +115,61 @@ class NpuKernel(TritonKernel):
         code.writeline(f"{entry.name} = {x}offset + {ranges}")
         code.writeline(self.create_constant_mask(entry) if self._has_constant_mask(entry)
                        else f"{entry.mask_name()} = {mask}")
+
+
+class NpuTemplateKernel(TritonTemplateKernel):
+    """Upstream's, generating a reduction fused behind the template (NpuScheduling.can_fuse_reduction_epilogue): of each
+    row of its output, or of each equal part of one, in a tile that holds whole rows."""
+
+    def split_and_set_ranges(self, lengths):
+        """Upstream's; the ranges a reduction keeps and those it folds are together those of the template's output."""
+        kept, folded = lengths
+        if not folded:
+            return super().split_and_set_ranges(lengths)
+        positions, _ = super().split_and_set_ranges([[*kept, *folded], []])
+        return [positions[:len(kept)], positions[len(kept):]]
+
+    def _part(self):
+        """(the elements the current reduction folds into one, those of a row of the template's output)."""
+        _, (_, folded) = self.current_node.group
+        return int(folded), int(self.output_node.get_size()[-1])
+
+    def reduction(self, dtype, src_dtype, reduction_type, value):
+        """The rows of the tile, or their parts, reduced: the elements past the output's end as the reduction's
+        identity, and in float32 for a narrower float, as upstream's."""
+        part, row = self._part()
+        wide = torch.float32 if low_precision_fp(value.dtype) else value.dtype
+        value = V.ops.to_dtype(value, wide) if wide != value.dtype else value
+        rows, columns = self.template_out_shape
+        identity = constant_repr(ir.Reduction.default_value(reduction_type, wide))
+        code = f"tl.where({self.template_mask}, {value}, {identity})"
+        fold = get_triton_reduction_function(reduction_type)
+        if part == row:
+            code, shape = f"{fold}({code}, 1)[:, None]", (rows, "1")
+        else:
+            code = f"{fold}(tl.reshape({code}, ({rows}, {columns} // {part}, {part})), 2)"
+            shape = (rows, f"{columns} // {part}")
+        out = self.cse.generate(self.compute, code, dtype=wide, shape=shape)
+        return V.ops.to_dtype(out, dtype) if dtype != wide else out
+
+    def store_reduction(self, name, index, value):
+        """Store what `reduction` left, at `index` of the first element of each row, or part of one: of the rows of the
+        output, and of the program's window where the template has one."""
+        part, row = self._part()
+        sizes = self.output_node.get_size()
+        first = [sympy_index_symbol(i) for i in self.template_indices[:-1]]
+        inside = ["m_mask[:, None]"] if "WINDOW_M" in self.meta else [
+            f"({i} < {n})" for i, n in zip(self.template_indices[:-1], sizes)]
+        if part == row:
+            first.append(sympy.S.Zero)
+        else:
+            parts = f"{self.template_out_shape[-1]} // {part}"
+            at = self.cse.generate(self.compute, f"tl.arange(0, {parts})[None, :]", dtype=torch.int32,
+                                   shape=("1", parts))
+            first.append(part * sympy_index_symbol(str(at)))
+            inside.append(f"({at} < {row // part})")
+        index = sympy_subs(index, {position: entry.expr for position, entry in self.range_tree_nodes.items()})
+        index = sympy_subs(index, {self.range_trees[0].symbol(): sympy_dot(
+            ir.FlexibleLayout.contiguous_strides(sizes), first)})
+        self.stores.writeline(DeferredLine(
+            name, f"tl.store({self.args.output(name)} + ({self.index_to_str(index)}), {value}, {' & '.join(inside)})"))

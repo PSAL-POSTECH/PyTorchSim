@@ -29,6 +29,7 @@ from pytorchsim import config
 from pytorchsim.frontend.inductor import memory_space_assignment, reduction_window
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
+from pytorchsim.frontend.inductor.templates import mm
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
 
 logger = config.setup_logger()
@@ -231,10 +232,12 @@ class NpuScheduling(TritonScheduling):
         used = made.inner_fn_opcount().used_ops
         return not FREE_OPS.issuperset(used) if broadcast else not EXPENSIVE_OPS.isdisjoint(used)
 
-    def _codegen_single_template(self, kernel, *args, **kwargs):
-        """Upstream's, the kernel's triton_meta preset so PTB's options join it when its decorator renders."""
+    def _codegen_single_template(self, kernel, render, *args, **kwargs):
+        """Upstream's, at a tile that fits what is fused, and the kernel's triton_meta preset so PTB's options join it
+        when its decorator renders."""
+        render = mm.fit(kernel, render, V.graph.scheduler.current_node)
         kernel.triton_meta = TemplateMeta(kernel)
-        return super()._codegen_single_template(kernel, *args, **kwargs)
+        return super()._codegen_single_template(kernel, render, *args, **kwargs)
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
         """One kernel, planned here as a fixed config: its pointwise axes split over the cores, a block per axis within

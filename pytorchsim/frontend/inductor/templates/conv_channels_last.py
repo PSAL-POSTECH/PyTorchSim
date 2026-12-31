@@ -1,13 +1,16 @@
 """The npu's channels-last conv2d template. Where no tap of a pixel is padding, a kernel row's taps are one run of
 KERNEL_W * C values in memory, read by one load a kernel row; the border columns, whose runs the padding cuts, are
-a small tile of their own. Offered in place of Inductor's conv2d template, which gathers a tap a pixel at a time."""
+a small tile of their own. The weights are [KERNEL_H, KERNEL_W, C, O] in memory, as a dot reads them."""
 
+import torch
 from torch._inductor import ir
-from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate
+from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate, autotune_select_algorithm
+from torch._inductor.utils import pad_listlike
 
 from pytorchsim import config
 from pytorchsim.frontend.inductor.templates.common import (
     TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, offered, tog_takes_masked_rows)
+from pytorchsim.frontend.inductor.weight_layout import OUTPUTS_LAST
 
 logger = config.setup_logger()
 
@@ -40,6 +43,7 @@ from triton.language.extra.pytorchsim import layout_constraint
     stride_xh = {{stride("X", 2)}}
     stride_xw = {{stride("X", 3)}}
     stride_wc_out = {{stride("W", 0)}}
+    stride_wc = {{stride("W", 1)}}
     stride_wh = {{stride("W", 2)}}
 
     tiles_h = tl.cdiv(OUT_H, BLOCK_H)
@@ -64,7 +68,7 @@ from triton.language.extra.pytorchsim import layout_constraint
 {% endfor %}
     aw = tl.arange(0, TAPS * SLOT)
 {% for i in range(0, KERNEL_H, ROWS) %}
-    w_{{i}} = tl.load(W + (aw + {{i * run}})[:, None] + oc[None, :] * stride_wc_out,
+    w_{{i}} = tl.load(W + (aw + {{i * run}})[:, None] * stride_wc + oc[None, :] * stride_wc_out,
                       mask=(aw < {{ROWS * run}})[:, None] & (oc < OUT_C)[None, :], other=0.0)
 {% endfor %}
 {% else %}
@@ -79,7 +83,7 @@ from triton.language.extra.pytorchsim import layout_constraint
 {% set rows = ROWS if i + ROWS <= KERNEL_H else LAST_ROWS %}
     kh = tl.arange(0, {{rows}}) + {{i}}
     w_{{i}} = tl.load(
-        W + kh[:, None, None] * stride_wh + at[None, :, None] + oc[None, None, :] * stride_wc_out,
+        W + kh[:, None, None] * stride_wh + at[None, :, None] * stride_wc + oc[None, None, :] * stride_wc_out,
         mask=(kh < KERNEL_H)[:, None, None] & (at < {{run}})[None, :, None] & (oc < OUT_C)[None, None, :],
         other=0.0).reshape({{rows}} * SLOT, BLOCK_N)
 {% endfor %}
@@ -160,43 +164,24 @@ def grid(n, h, w, c, meta, *, cdiv):
 conv_channels_last_template = TritonTemplate(name="convolution2d_channels_last", grid=grid, source=SOURCE)
 
 
-class ChannelsLastLayout(ir.FixedLayout):
-    """A conv2d's output as the contiguous [N, H, W, C] tensor this template writes: an epilogue's loops run in the
-    order of memory, and Inductor fuses the two only where they agree."""
-
-
-def output_layout(x, weight, layout, stride, padding, dilation, transposed, output_padding, groups):
-    """ChannelsLastLayout for a conv2d this template takes, else `layout`, Inductor's; the arguments are conv_layout's
-    but the bias. It takes none of a graph Inductor keeps contiguous, whose inputs are laid out again in the output's
-    order."""
-    from torch._inductor.virtualized import V
-    kernel = _ints(weight.get_size()[2:])
-    if (not V.graph.layout_opt or len(kernel) != 2 or transposed or any(d != 1 for d in dilation)
-            or all(v == 1 for v in (*kernel, *stride))):
-        return layout
-    conv = dict(KERNEL_H=kernel[0], KERNEL_W=kernel[1], STRIDE_H=stride[0], STRIDE_W=stride[1], PADDING_H=padding[0],
-                PADDING_W=padding[1], GROUPS=groups)
-    n, c, h, w = layout.size
-    size = [n, h, w, c]
-    taken = ChannelsLastLayout(layout.device, layout.dtype, size, ir.FlexibleLayout.contiguous_strides(size))
-    why, _ = plan((x, weight), taken, conv)
+def lower(append, x, weight, stride, padding, dilation, transposed, output_padding, groups):
+    """The [N, C, H, W] values of a convolution's lowering, whose arguments these are but the bias, as this template's
+    node, its choices added by `append`; None, logged, for one left to Inductor's lowering."""
+    from torch._inductor.lowering import aten, lowerings as L
+    why, out, conv, tiles = plan(x, weight, stride, padding, dilation, transposed, groups)
     if why is not None:
-        logger.info("[conv_channels_last] Inductor's conv2d template: %s", why)
-    return layout if why is not None else taken
-
-
-def append_choices(choices, append, *, input_nodes, layout, **conv):
-    """Append this template's choices for the conv2d `conv` (Inductor's conv2d template's kwargs) once a lowering, by
-    `append`; False where output_layout left the output to Inductor's template."""
-    if not isinstance(layout, ChannelsLastLayout):
-        return False
-    if any(c.name.startswith(conv_channels_last_template.name) for c in choices):
-        return True
-    _, tiles = plan(input_nodes, layout, conv)
-    shared = {k: v for k, v in conv.items() if not k.startswith("BLOCK_") and k not in ("GROUPS", "UNROLL")}
+        logger.info("[conv_channels_last] Inductor's lowering: %s", why)
+        return None
+    x.realize()
+    weight.realize()
+    x = ir.ExternKernel.require_channels_last(x)
+    weight = ir.ExternKernel.require_stride_order(weight, OUTPUTS_LAST)
+    layout, choices = ir.FixedLayout(x.get_device(), x.get_dtype(), out), []
     for tile in tiles[:offered()]:
-        append(choices, input_nodes=input_nodes, layout=layout, **shared, **tile)
-    return True
+        append(choices, input_nodes=[x, weight], layout=layout, num_stages=1, num_warps=1,
+               ALLOW_TF32=torch.backends.cudnn.allow_tf32, **conv, **tile)
+    node, _ = autotune_select_algorithm("conv2d", choices, [x, weight], layout)
+    return L[aten.permute](node, [0, 3, 1, 2])
 
 
 def is_channels_last(channels, width, stride):
@@ -205,34 +190,33 @@ def is_channels_last(channels, width, stride):
     return (channels == 1 or stride[1] == 1) and (width == 1 or stride[3] == channels)
 
 
-def plan(input_nodes, layout, conv):
-    """(why this template does not take the conv, or None; its tiles as template kwargs, best first)."""
-    x, w = input_nodes
-    if conv["GROUPS"] != 1:
-        return f"{conv['GROUPS']} groups", None
+def plan(x, weight, stride, padding, dilation, transposed, groups):
+    """(why this template does not take the convolution, or None; its output's [N, H, W, C]; its window as template
+    kwargs; its tiles as template kwargs, best first)."""
     try:
-        (_, c, h, width), out = (_ints(x.get_size()), _ints(layout.size))
-        x_stride, w_stride = _ints(x.get_stride()), _ints(w.get_stride())
+        (n, c, *image), (oc, _, *kernel) = (_ints(v.get_size()) for v in (x, weight))
     except TypeError as e:
-        return f"a size that is not static ({e})", None
-    kh, kw = conv["KERNEL_H"], conv["KERNEL_W"]
-    if not (is_channels_last(c, width, x_stride) and is_channels_last(c, kw, w_stride)):
-        return "an input or weights not channels last", None
-    stride, pad = conv["STRIDE_W"], conv["PADDING_W"]
-    inner = -(-pad // stride), min(out[2], (width - kw + pad) // stride + 1)
-    if inner[0] >= inner[1]:
-        return "no output column clear of the padding", None
+        return f"a size that is not static ({e})", None, None, None
+    if len(kernel) != 2 or len(image) != 2 or transposed or groups != 1 or any(d != 1 for d in dilation):
+        return f"{len(kernel)} axes, {groups} groups, dilation {dilation}, transposed {transposed}", None, None, None
+    (kh, kw), (sh, sw), (ph, pw) = kernel, pad_listlike(stride, 2), pad_listlike(padding, 2)
+    if (kh, kw, sh, sw) == (1, 1, 1, 1):
+        return "a matmul", None, None, None
+    out = [n, *((i + 2 * p - k) // s + 1 for i, k, s, p in zip(image, kernel, (sh, sw), (ph, pw))), oc]
+    inner = -(-pw // sw), min(out[2], (image[1] - kw + pw) // sw + 1)
+    if inner[0] >= inner[1] or min(out) < 1:
+        return "no output column clear of the padding", None, None, None
     size = x.get_dtype().itemsize
-    by_tap = _tap_tiles(c, out, kh, kw, size) if kh == 1 or w_stride[2] == kw * c else []
-    tiles = by_tap[:2] + _tiles(c, out, kh, kw, inner, size)
+    tiles = _tap_tiles(c, out, kh, kw, size)[:2] + _tiles(c, out, kh, kw, inner, size)
     if not tiles:
-        return "no tile of its rows fits the scratchpad budget or the loads of a work-item", None
+        return "no tile of its rows fits the scratchpad budget or the loads of a work-item", None, None, None
     if kh > 1 and not tog_takes_masked_rows():
         tiles = [t for t in tiles if t["BLOCK_H"] >= out[1]]
         if not tiles:
-            return "no tile of the whole image, the one the compiler builds a tile graph of", None
-    lanes = int(config.CONFIG_MACHINE.vector_lanes)
-    return None, [dict(t, IN_CHANNELS=c, IN_WIDTH=width, LANES=lanes) for t in tiles]
+            return "no tile of the whole image, the one the compiler builds a tile graph of", None, None, None
+    return None, out, dict(
+        KERNEL_H=kh, KERNEL_W=kw, STRIDE_H=sh, STRIDE_W=sw, PADDING_H=ph, PADDING_W=pw, IN_CHANNELS=c,
+        IN_WIDTH=image[1], LANES=int(config.CONFIG_MACHINE.vector_lanes)), tiles
 
 
 def _tap_tiles(c, out, kh, kw, size):

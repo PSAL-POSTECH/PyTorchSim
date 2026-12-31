@@ -1,6 +1,6 @@
-"""An inference graph's contiguous convolution weights (inductor/weight_layout.py) against the CPU: copied channels
-last at the first call and not at the next, again after a write no version records, no kernel turning them; and the
-weights it leaves alone: one another op reads too, and a training graph's."""
+"""An inference graph's convolution weights (inductor/weight_layout.py) against the CPU: copied in the order their
+kernel reads at the first call and not at the next, again after a write no version records, no kernel turning them; and
+the weights it leaves alone: one another op reads too, and a training graph's."""
 import copy
 import os
 import sys
@@ -68,14 +68,27 @@ def test_copied_once(device):
         module, ref, model = compiled(net, device)
         x = torch.randn(1, 3, 28, 28)
         close("contiguous weights", model, ref, x, device)
-        check("contiguous weights: two of three taken", [len(t) for t in counted.taken], [2])
+        check("contiguous weights: all three taken", [len(t) for t in counted.taken], [3])
         close("contiguous weights, second call", model, ref, x + 1, device)
-        check("contiguous weights: copied at the first call", counted.copied, 2)
+        check("contiguous weights: copied at the first call", counted.copied, 3)
         module[2].weight.data.mul_(-1)
         ref[2].weight.data.mul_(-1)
         close("weights written through .data", model, ref, x, device)
-        check("weights written through .data: one copied again", counted.copied, 3)
+        check("weights written through .data: one copied again", counted.copied, 4)
         check("the module's own weights stay contiguous", module[2].weight.is_contiguous(), True)
+
+
+def test_each_in_its_kernels_order(device):
+    from pytorchsim.frontend.inductor.weight_layout import OUTPUTS_LAST
+    torch.manual_seed(0)
+    conv, channels_last = torch.nn.Conv2d, (3, 0, 2, 1)
+    net = torch.nn.Sequential(conv(16, 64, 3, padding=1, bias=False), torch.nn.ReLU(),
+                              conv(64, 64, 3, padding=1, groups=8, bias=False)).eval()
+    with torch.no_grad(), Counted() as counted:
+        _, ref, model = compiled(net, device)
+        close("a convolution and one in groups", model, ref, torch.randn(1, 16, 14, 14), device)
+    check("a convolution and one in groups: their orders", [list(t.values()) for t in counted.taken],
+          [[OUTPUTS_LAST, channels_last]])
 
 
 def test_left_alone(device):
@@ -99,5 +112,6 @@ def test_training_graph(device):
 if __name__ == "__main__":
     npu = torch.device("npu:0")
     test_copied_once(npu)
+    test_each_in_its_kernels_order(npu)
     test_left_alone(npu)
     test_training_graph(npu)

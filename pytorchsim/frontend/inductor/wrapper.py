@@ -28,9 +28,10 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
         """Unpack the inputs as Inductor does, the weights the graph was compiled for laid out so (weight_layout)."""
         super().write_args(input_names)
         meta = getattr(getattr(V.graph, "module", None), "meta", {})
-        lines = [f"{input_names[i]} = channels_last({input_names[i]})" for i in meta.get(weight_layout.META, ())]
+        lines = [f"{input_names[i]} = laid_out({input_names[i]}, {order})"
+                 for i, order in meta.get(weight_layout.META, {}).items()]
         if lines:
-            lines.insert(0, "from pytorchsim.frontend.inductor.weight_layout import channels_last")
+            lines.insert(0, "from pytorchsim.frontend.inductor.weight_layout import laid_out")
         for line in lines:
             self.prefix.writeline(line)
 

@@ -7,46 +7,32 @@ from pytorchsim.frontend.inductor.templates.common import is_npu, with_spec
 
 def install():
     """Offer each and keep a conv's output channels last."""
-    _offer_channels_last_conv2d()
+    _offer_conv2d()
     _keep_conv_output_channels_last()
     _offer_max_pool2d()
 
 
-def _offer_channels_last_conv2d():
-    """A conv2d on npu takes conv_channels_last's choices where it has a tile, elsewhere Inductor's template's."""
-    from torch._inductor.ir import Buffer, MutableBox
-    from torch._inductor.kernel import conv as conv_kernel
+def _offer_conv2d():
+    """A conv2d on npu is conv_channels_last's template where it has a tile, elsewhere Inductor's lowering, which reads
+    the weights channels last and no other way."""
     from torch._inductor.lowering import aten, lowerings as L
 
     from pytorchsim.frontend.inductor.templates import conv_channels_last
 
-    upstream = conv_kernel.conv2d_template.maybe_append_choice
-    upstream_layout, upstream_convolution = conv_kernel.conv_layout, conv_kernel.convolution
     template = conv_channels_last.conv_channels_last_template
     append = with_spec(template, template.maybe_append_choice)
 
-    def maybe_append_choice(choices, *, input_nodes, layout, **kwargs):
-        if is_npu(layout) and conv_channels_last.append_choices(choices, append, input_nodes=input_nodes,
-                                                              layout=layout, **kwargs):
-            return None
-        return upstream(choices, input_nodes=input_nodes, layout=layout, **kwargs)
+    def lowering(upstream):
+        def convolution(x, weight, bias, *args):
+            if not is_npu(x.get_device()):
+                return upstream(x, weight, bias, *args)
+            out = conv_channels_last.lower(append, x, weight, *args)
+            if out is None:
+                return upstream(x, weight, bias, *args)
+            return out if bias is None else L[aten.add](out, L[aten.view](bias, [out.get_size()[1], 1, 1]))
+        return convolution
 
-    def conv_layout(x, weight, bias, *args, **kwargs):
-        layout = upstream_layout(x, weight, bias, *args, **kwargs)
-        return conv_channels_last.output_layout(x, weight, layout, *args, **kwargs) if is_npu(layout) else layout
-
-    def convolution(*args, **kwargs):
-        out = upstream_convolution(*args, **kwargs)
-        node = out
-        while isinstance(node, MutableBox):
-            node = node.data
-        if isinstance(node, Buffer) and isinstance(node.layout, conv_channels_last.ChannelsLastLayout):
-            return L[aten.permute](out, [0, 3, 1, 2])
-        return out
-
-    conv_kernel.conv2d_template.maybe_append_choice = maybe_append_choice
-    conv_kernel.conv_layout, conv_kernel.convolution = conv_layout, convolution
-    L.update({op: convolution for op in (aten.convolution, aten.convolution.default) if op in L})
+    L.update({op: lowering(L[op]) for op in (aten.convolution, aten.convolution.default) if op in L})
 
 
 def _keep_conv_output_channels_last():

@@ -327,6 +327,15 @@ def test_rows_read_at_an_index_are_read_on_chip():
         assert {a["role"] for a in rows} == {"in", "out"} and all(a["memory"] == "scratchpad" for a in rows), specs
 
 
+def test_a_result_read_by_what_a_dot_computes_its_operand_of_keeps_its_rows():
+    fn = lambda x, w1, w2, w3: (torch.nn.functional.silu(x @ w1) * (x @ w2)) @ w3
+    g = torch.Generator().manual_seed(0)
+    x, w1, w2, w3 = (torch.randn(*n, generator=g, dtype=torch.bfloat16) / 8 for n in (
+        (256, 128), (128, 384), (128, 384), (384, 128)))
+    specs, got = _specs_of(fn, x, w1, w2, w3)
+    torch.testing.assert_close(got, fn(x, w1, w2, w3), rtol=5e-2, atol=5e-1)
+    slots = [a["sizes"] for s in specs for a in s["args"] if a["shape"] == [256 * 384] and a["memory"] == "scratchpad"]
+    assert slots and all(sizes[-1] == 384 for sizes in slots), slots
 
 
 def test_a_transpose_flattened_into_an_mm_prologue_keeps_its_values():

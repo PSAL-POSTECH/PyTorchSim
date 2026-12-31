@@ -213,8 +213,13 @@ class NpuScheduling(TritonScheduling):
 
     def can_fuse(self, node1, node2):
         """Upstream's answer, and no unless one node's merged ranges are axes every other node's ranges take one
-        each: those are the kernel's axes, and a node that divides one would address through // and %."""
-        if not super().can_fuse(node1, node2):
+        each: those are the kernel's axes, and a node that divides one would address through // and %. The axes of a
+        template are its output's, for the loops that follow it. A dot's own operand (compute_dot_operands) goes into
+        that dot alone. What joins a template that reduces its rows is asked of the kernel without the reduction, and
+        must leave room for whole rows."""
+        own = [not n.is_template() and not V.graph.invoke_quant_ops.isdisjoint(n.get_operation_names())
+               for n in (node1, node2)]
+        if own[1] or own[0] and not node2.is_template():
             return False
         nodes = [*node1.get_nodes(), *node2.get_nodes()]
         if not all(type(n) is SchedulerNode and not n.is_template() for n in nodes):
@@ -241,6 +246,11 @@ class NpuScheduling(TritonScheduling):
                 for name in n.get_buffer_names()}
         if (any(dep.name in ends for dep in node2.unmet_dependencies)
                 and not all(self._converts_reduction(n) for n in node2.get_nodes())):
+            return False
+        made = node1.get_buffer_names()
+        own = not V.graph.invoke_quant_ops.isdisjoint(node1.get_operation_names())
+        if not own and memory_space_assignment._only_copies(node1) and any(
+                n.is_template() and not made.isdisjoint(n.used_buffer_names()) for n in node2.get_nodes()):
             return False
         return self.can_fuse(node1, node2)
 

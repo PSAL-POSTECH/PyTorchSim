@@ -6,8 +6,8 @@ lowering.py and triton_kernels/ (the ops it lowers itself), templates/ (mm and c
 def install():
     """Register them with Inductor and the launcher with PTB's Triton driver; process-wide: offer the gemm templates,
     take conv's aten choice off, turn off the reductions with other axes than NpuScheduling plans (mix-order,
-    cooperative, nested) and decompose-K, which has no npu configs, so the mm template takes M, N << K, and pick a
-    template's tile at lowering, not with fusions timed at scheduling."""
+    cooperative, nested) and decompose-K, which has no npu configs, so the mm template takes M, N << K, pick a
+    template's tile at lowering, not with fusions timed at scheduling, and fuse the loop behind a template first."""
     from torch._inductor import config
 
     from pytorchsim.backend import launcher
@@ -26,3 +26,4 @@ def install():
     config.triton.nested_reduction = False
     config.triton.num_decompose_k_splits = 0
     config.benchmark_template_fusion = False
+    config.epilogue_fusion_first = True

@@ -1,7 +1,7 @@
 """Where every value of a compiled graph lives between its kernels: XLA's memory space assignment (MSA) as libtpu runs
-it for v6e, DRAM the default memory and the scratchpad the alternate one, but for its evictions, which nothing makes:
-only inputs no kernel writes are copied (prefetch.py), and a result a kernel takes in DRAM stays there. The plan is the
-memory each kernel's tensors are stated in, and those copies."""
+it for v6e, DRAM the default memory and the scratchpad the alternate one. The plan is the memory each kernel's tensors are
+stated in, and the copies between them (prefetch.py): inputs no kernel writes and results copied out before, in, and
+results that leave the scratchpad before their last use, out."""
 
 import bisect
 import math
@@ -17,10 +17,11 @@ from pytorchsim import config
 logger = config.setup_logger()
 
 DRAM, SPAD, SCRATCHPAD = "dram", "spad", "scratchpad"
-FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE = (
-    "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made")
+FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE, SLICED = (
+    "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made", "a slice from DRAM")
 
 MIB = 1 << 20
+OVERLAY_ROWS = 16
 _PLANS, _SLOTS = weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary()
 
 FREE_OPS = frozenset({"load", "store", "store_reduction", "output", "constant", "get_index", "index_expr",
@@ -28,6 +29,8 @@ FREE_OPS = frozenset({"load", "store", "store_reduction", "output", "constant", 
 TRANSCENDENTAL_OPS = frozenset({
     "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cos", "cosh", "erf", "exp", "exp2", "expm1", "log",
     "log10", "log1p", "log2", "pow", "rsqrt", "sigmoid", "sin", "sinh", "sqrt", "tan", "tanh"})
+
+SPARSE_CORE_OPS = frozenset({"histc"})
 
 
 class Options(NamedTuple):
@@ -75,19 +78,23 @@ class Machine(NamedTuple):
 
 
 class Kernel(NamedTuple):
-    """A kernel of the schedule: its compute seconds, the bytes it reads and writes of each buffer, and those of them it
-    takes in DRAM alone."""
+    """A kernel of the schedule: compute seconds, bytes read and written of each buffer, the buffers it takes in DRAM alone,
+    `slices` {buffer read in part: [(offset, elements, whether the kernel only copies it, in another order)]}, the
+    scratchpad the v6e's kernel of it keeps, 0 for what all do, and the bytes of the largest result it gathers."""
     name: str
     compute: float
     reads: dict
     writes: dict
     dram: frozenset = frozenset()
+    slices: dict = {}
+    scoped: int = 0
+    gathered: int = 0
 
 
 class Value(NamedTuple):
     """A buffer, an input or a constant: its bytes, the scratchpad bytes it takes over all lanes, the length of its
     outermost axis (what a copy is cut along), whether it exists before the first kernel, whether the graph returns
-    it, whether every use reads it as a contraction's second operand, and whether it is a single element."""
+    it, whether every use reads it as a factor of a matrix product, and whether it is a single element."""
     name: str
     bytes: int
     footprint: int
@@ -99,8 +106,8 @@ class Value(NamedTuple):
 
 
 class Allocation:
-    """A stay of a value in `space` over the kernels start..end, at `offset` on chip. kind: "home" (where it was defined),
-    "copy", "slices" or "program" (resident before the first kernel); a copy runs between kernels `after` and `before`.
+    """A stay of a value in `space` over the kernels start..end, at `offset` on chip, by its kind: "home" where defined,
+    "copy", "slices", "evicted" or "program", there before the first kernel. A copy runs between `after` and `before`.
     `pieces` [(first kernel, bytes from offset, bytes)]; `uses` the kernels served; `since`, its last writer."""
 
     def __init__(self, kind, space, start, end, offset=None, after=None, before=None, pieces=()):
@@ -114,14 +121,15 @@ class Allocation:
         return max(self.since, self.start if self.before is None else self.before)
 
 
-class Prefetch(NamedTuple):
-    """A copy of input `name` into the scratchpad beside the kernels: launched before kernel `launched`, done before
-    kernel `used`, of `bytes` bytes from byte `start` of the input on, at the same place of its slot."""
+class Copy(NamedTuple):
+    """A copy of `name` into the scratchpad, or `out` of it, beside the kernels: launched before kernel `launched`, done
+    before kernel `needed`, of `bytes` bytes from byte `start` of the tensor on, at the same place of its slot."""
     name: str
     launched: int
-    used: int
+    needed: int
     start: int
     bytes: int
+    out: bool = False
 
 
 class Plan(NamedTuple):
@@ -139,16 +147,20 @@ class Plan(NamedTuple):
         return next((name for name in stays if any(a.kind == "program" for a in stays[name])), None)
 
     @property
-    def prefetches(self):
-        """The Prefetch of each piece brought in beside the kernels, in the order they are launched."""
-        return sorted((Prefetch(name, t, a.before, start, size) for name, stays in self.placed.allocations.items()
-                       for a in stays if a.kind in ("copy", "slices") for t, start, size in a.pieces),
-                      key=lambda prefetch: prefetch.launched)
+    def copies(self):
+        """The Copy of each piece brought in beside the kernels and of each result taken out, in launch order."""
+        found = []
+        for name, stays in self.placed.allocations.items():
+            found += [Copy(name, t, a.before, start, size) for a in stays if a.kind in ("copy", "slices")
+                      for t, start, size in a.pieces]
+            found += [Copy(name, a.after + 1, a.before, 0, self.placed.sizes[name], True) for a in stays
+                      if a.kind == "evicted"]
+        return sorted(found, key=lambda copy: copy.launched)
 
 
 class Assignment:
-    """MSA's state over `kernels`: time t is kernel t, -1 before the first and len(kernels) the graph's end. Only
-    inputs no kernel writes are copied; a result the graph returns, or a kernel takes in DRAM alone, is there always.
+    """MSA's state over `kernels`: time t is kernel t, -1 before the first and len(kernels) the graph's end. `budget`: the
+    scratchpad less all kernels' own share, or, as in XLA, all of it where a hand-written kernel states its own.
     `allocations` {value: [Allocation]}; `why` {(value, kernel index): why that use reads DRAM}."""
 
     def __init__(self, kernels, values, machine, copy_bytes=None, options=Options()):
@@ -159,15 +171,15 @@ class Assignment:
         for seconds in self.elapsed:
             self.until.append(self.until[-1] + seconds)
         self.slots = [int(seconds * 1e12) for seconds in self.elapsed]
-        self.longest = options.longest * machine.budget / machine.dram
+        self.scoped = [k.scoped or machine.scoped for k in kernels]
+        self.budget = machine.capacity if any(k.scoped for k in kernels) else machine.budget
+        self.longest = options.longest * self.budget / machine.dram
         self.chunks, self.copies = [], []
         self.in_dram, self.allocations, self.why, self.repacks = set(), {}, {}, 0
         self.uses = {v.name: [j for j, k in enumerate(kernels) if v.name in k.reads or v.name in k.writes]
                      for v in values}
         self.writers = {v.name: [j for j, k in enumerate(kernels) if v.name in k.writes] for v in values}
-        for v in values:
-            if not v.is_input and (v.is_output or any(v.name in kernels[t].dram for t in self.uses[v.name])):
-                self.in_dram.update((v.name, t) for t in self.uses[v.name])
+        self.sizes = {v.name: v.footprint for v in values}
 
     def _memory(self, kernel, on_chip=0):
         total = sum(kernel.reads.values()) + sum(kernel.writes.values())
@@ -217,7 +229,7 @@ class Assignment:
 
     def _free(self, a, b):
         """The free regions [low, high) over the kernels a..b, past the kernels' own share."""
-        low = self.machine.scoped
+        low = max(self.scoped[max(a, 0):b + 1], default=self.machine.scoped)
         for lo, hi in sorted((o, o + size) for p, q, o, size in self.chunks if p <= b and q >= a):
             if lo > low:
                 yield low, lo
@@ -380,7 +392,7 @@ class Assignment:
     def _prefetch(self, value, home, use, times):
         """(FITS, the allocation) of a copy of `value` from its DRAM `home` done before `use`: at the first start
         where its pieces fit, else the first where the whole copy does; or (why not, None)."""
-        if not value.is_input or self.writers[value.name]:
+        if value.is_input and self.writers[value.name] or home.kind == "home" and not value.is_input:
             return NOT_MADE, None
         sizes, whole, why = self._slices(value), None, TOO_SHORT
         full_at = -math.inf
@@ -413,11 +425,27 @@ class Assignment:
         """Whether `name` is in DRAM at t: the graph's ends, a kernel that moves DRAM, a copy found inefficient."""
         return t in (-1, self.end) or name in self.kernels[t].dram or (name, t) in self.in_dram
 
+    def _slice_from_dram(self, value, held, use):
+        """Whether all `use` reads of a result `held` on chip are slices that stand alone, which XLA takes from DRAM
+        where the value can be copied out and the slice in before the first kernel that reads it: its sync slice
+        replacement. One fused with what computes on it is read where the value is."""
+        slices = self.kernels[use].slices.get(value.name, ()) if use < self.end else ()
+
+        def has_time(offset, elements):
+            first = next(t for t in self.uses[value.name] if t < self.end and any(
+                part[:2] == (offset, elements) for part in self.kernels[t].slices.get(value.name, ())))
+            size = self._seconds(value.bytes) + self._seconds(self.kernels[use].reads[value.name])
+            return self._in_time([(held.since, first, size, math.inf)])
+
+        return bool(slices) and all(alone and has_time(offset, n) for offset, n, alone in slices)
+
     def _stay(self, value, valid, last, use, times):
         """FITS when the value stays on chip from `last`, its definition or a use there, to `use`; else why not."""
         held = valid[-1] if valid else None
         if held and held.space != SPAD:
             return NOT_ON_CHIP
+        if held and not value.is_input and self._slice_from_dram(value, held, use):
+            return SLICED
         if self.longest <= self.interval(last, use):
             return TOO_LONG
         start = held.end + 1 if held else last
@@ -433,45 +461,58 @@ class Assignment:
         return FITS
 
     def _serve(self, value, valid, last, use, times):
-        """(why, the allocation) that serves `use`, `valid` the allocations holding the value since kernel `last`."""
+        """(whys, the allocation) that serves `use`, `valid` the allocations holding the value since kernel `last`:
+        (FITS,), or what each try on chip failed for, the last one deciding."""
+        whys = ()
         dram = self._needs_dram(value.name, use)
         if not dram and not self._needs_dram(value.name, last):
             why = self._stay(value, valid, last, use, times)
             if why == FITS:
-                return why, valid[-1]
+                return (FITS,), valid[-1]
+            whys += (why,)
         home = next((a for a in reversed(valid) if a.space == DRAM), None)
         if home is None:
-            home = Allocation("home", DRAM, valid[-1].since if valid else last, use)
+            home = self._evict(value, valid[-1], use) if valid else Allocation("home", DRAM, last, use)
             valid.append(home)
-        why = HOME
-        if not dram:
+        if dram or home.kind == "evicted" and value.name in self.kernels[use].slices:
+            whys += (HOME,)
+        else:
             why, copy = self._prefetch(value, home, use, times)
             if copy:
                 valid.append(copy)
-                return why, copy
+                return (FITS,), copy
+            whys += (why,)
         home.end = max(home.end, use)
-        return why, home
+        return whys, home
+
+    def _evict(self, value, held, use):
+        """The DRAM allocation from which `use` reads a result `held` on chip until then: its copy starts after the
+        result's last writer and is done by the last kernel that finds it on chip, waited for where that is too soon."""
+        after, before = held.since, held.end + 1
+        if self._in_time([(after, before, self._seconds(value.bytes), math.inf)]):
+            self._add_copy(after, before, self._seconds(value.bytes))
+        return Allocation("evicted", DRAM, after, use, after=after, before=before)
 
     def _allocate(self, value):
-        """(the last failure or FITS, the allocations, {use: why it reads DRAM}) over the value's uses in time order."""
+        """(whether a try found no room, the allocations, {use: why it reads DRAM}) over the uses in time order."""
         definitions = self._definitions(value)
         last = definitions[0][0]
         times = [t for t in self.uses[value.name] if t > last]
         times += [self.end] if definitions[-1][1] == self.end else []
         valid = [Allocation("home", DRAM, -1, -1)] if value.is_input else []
-        out, status, why = list(valid), FITS, {}
+        out, full, why = list(valid), False, {}
         for use in times:
-            got, served = self._serve(value, valid, last, use, times)
+            whys, served = self._serve(value, valid, last, use, times)
             served.uses.append(use)
             out += [a for a in valid if a not in out]
-            if got != FITS:
-                why[use] = got
-                status = status if got == HOME else got
+            full |= FULL in whys
+            if whys[-1] != FITS:
+                why[use] = whys[-1]
             if use < self.end and value.name in self.kernels[use].writes:
                 served.since = use
                 valid = [served]
             last = use
-        return status, out, why
+        return full, out, why
 
     def _inefficient(self, value, allocations):
         """The uses of copies that move more than they save: used bytes under half of those copied."""
@@ -512,15 +553,18 @@ class Assignment:
         return True
 
     def _program_prefetch(self):
-        """The one input resident before the first kernel: the largest weight that fits over the whole graph, freed
-        after its last use and copied again before the end when the candidates exceed the budget and it is held for a
-        small part of the time."""
+        """The one input resident before the first kernel: the largest weight that fits over the whole graph, freed and
+        copied again before the end when the candidates exceed the budget and it is held for a small part of the time.
+        None in a graph that gathers a kernel's own scratchpad or more, a loop in the v6e's program."""
+        if any(kernel.gathered >= self.machine.scoped for kernel in self.kernels):
+            return
+
         def written(v):
             return sum(sum(self.kernels[t].writes.values()) for t in self.uses[v.name])
 
-        weights = [v for v in self.values if v.is_weight and v.footprint <= self.machine.budget
+        weights = [v for v in self.values if v.is_weight and v.footprint <= self.budget
                    and not any(v.name in self.kernels[t].dram for t in self.uses[v.name])]
-        demand = sum(v.footprint for v in self.values if not v.is_scalar and v.footprint <= self.machine.budget)
+        demand = sum(v.footprint for v in self.values if not v.is_scalar and v.footprint <= self.budget)
         for v in sorted(weights, key=lambda v: (-v.bytes, -written(v), self.uses[v.name][-1])):
             offset = self._fit(v.footprint, 0, self.end)
             if offset is None:
@@ -528,7 +572,7 @@ class Assignment:
             first, last = self.uses[v.name][0], self.uses[v.name][-1]
             again = self._closest(v, last, self.end - 1, self.end)
             held = max(self.interval(again, self.end), v.bytes / self.machine.dram) + self.interval(-1, last)
-            early = (demand > self.machine.budget and last < again
+            early = (demand > self.budget and last < again
                      and held < self.options.free_early * self.interval(-1, self.end))
             a = Allocation("program", SPAD, 0, last if early else self.end, offset, None, first, [(0, 0, v.footprint)])
             a.uses = list(self.uses[v.name])
@@ -546,12 +590,12 @@ class Assignment:
             if value.name in self.allocations:
                 continue
             allocations, repacked = None, False
-            fits = not value.is_scalar and value.footprint <= self.machine.budget
+            fits = not value.is_scalar and value.footprint <= self.budget
             while fits:
                 before = list(self.chunks), list(self.copies)
-                status, allocations, why = self._allocate(value)
+                full, allocations, why = self._allocate(value)
                 bad = self._inefficient(value, allocations) - self.in_dram
-                repack = status == FULL and not repacked and self.repacks < self.options.repacks
+                repack = full and not repacked and self.repacks < self.options.repacks
                 if not repack and not bad:
                     break
                 (self.chunks, self.copies), allocations = before, None
@@ -572,19 +616,17 @@ class Assignment:
 
 
 def assign(kernels, values, machine, copy_bytes=None):
-    """The Plan of `kernels` in schedule order. A kernel has a tensor in one memory, and no copy moves a result
-    between them: a result is on chip for every kernel that touches it or for none, an input for those that find it."""
+    """The Plan of `kernels` in schedule order. A kernel has a tensor in one memory: it reads on chip what an allocation
+    there serves it, and leaves on chip what it defines in one or writes in place there."""
     placed = Assignment(kernels, values, machine, copy_bytes).run()
     reads, writes = {}, {}
     for value in values:
-        name = value.name
-        found = {t for a in placed.allocations.get(name, ()) if a.space == SPAD for t in a.uses}
-        if not value.is_input and not (found and found >= set(placed.uses[name][1:])):
-            continue
-        for t in found:
-            reads.setdefault(t, set()).add(name)
-        for t in placed.writers[name] if not value.is_input else ():
-            writes.setdefault(t, set()).add(name)
+        stays = [a for a in placed.allocations.get(value.name, ()) if a.space == SPAD]
+        for t in {t for a in stays for t in a.uses}:
+            reads.setdefault(t, set()).add(value.name)
+        for t in placed.writers[value.name] if not value.is_input else ():
+            if any(t == a.start or t in a.uses for a in stays):
+                writes.setdefault(t, set()).add(value.name)
     return Plan(placed, reads, writes, {k.name: j for j, k in enumerate(kernels)})
 
 
@@ -610,14 +652,18 @@ def memories(args):
 
 
 def in_one_memory(node):
-    """Whether the kernel of scheduler node `node` has every tensor it reads or writes in one memory, or no plan is
-    made."""
+    """Whether the kernel of scheduler node `node` has every tensor it reads or writes in one memory, and there each it
+    writes laid out as those of the same size it reads, whose place it could take; or no plan is made."""
     plan = _get_plan()
     j = plan and plan.index.get(node.get_name())
     if j is None:
         return True
     kernel, reads, writes = plan.placed.kernels[j], plan.reads.get(j, set()), plan.writes.get(j, set())
-    return not reads and not writes or kernel.reads.keys() <= reads and kernel.writes.keys() <= writes
+    if not reads and not writes:
+        return True
+    alike = all(slot_layout(r) == slot_layout(w) for w, size in kernel.writes.items() for r, n in kernel.reads.items()
+                if n == size)
+    return kernel.reads.keys() <= reads and kernel.writes.keys() <= writes and alike
 
 
 def read_in_scratchpad(node):
@@ -626,30 +672,151 @@ def read_in_scratchpad(node):
     return plan.reads.get(plan.index.get(node.get_name()), set()) if plan else set()
 
 
+def template_tiles(node, casts=False):
+    """(bytes an element, rows, columns, whether a view of a slot where whole) of the tiles the mm kernel of scheduler node
+    `node` holds beside its sum, sides named m, n, k or 1: its inputs', or the reads' fused into one, with `casts` also the
+    input they are cast to; and those of what is fused behind it or stored, if in DRAM or repeated along the rows."""
+    from torch._inductor.virtualized import V
+
+    plan, real = _get_plan(), V.graph.scheduler and V.graph.scheduler.mutation_real_name
+    j = plan and plan.index.get(node.get_name())
+    if j is None:
+        return None
+    kernel, held = plan.placed.kernels[j], plan.reads.get(j, set()) | plan.writes.get(j, set())
+    nodes, tiles, accessed = node.get_nodes(), [], kernel.reads.keys() | kernel.writes.keys()
+    at = next(i for i, sub in enumerate(nodes) if sub.is_template())
+    size = lambda name: V.graph.get_dtype(name).itemsize
+    for name, sides, made in _template_inputs(nodes, at):
+        if made:
+            reads = {real.get(read, read) for read, _ in _kernel_walks(node, made)} & accessed
+            tiles += [(size(read), *sides, False) for read in sorted(reads)]
+            if casts and any(size(read) != size(name) for read in reads):
+                tiles.append((size(name), *sides, False))
+        else:
+            tiles.append((size(name), *sides, sides != "mn" and real.get(name, name) in held))
+    behind = set()
+    for name, walk in _kernel_walks(node, nodes[at + 1:]):
+        *rows, column = [step != 0 for n, step in walk.axes or () if n != 1] or [True]
+        if (name := real.get(name, name)) in accessed and (name not in held or not column):
+            behind.add((name, "m" if any(rows or [column]) else "1", "n" if column else "1"))
+    out = real.get(nodes[at].node.get_name(), nodes[at].node.get_name())
+    if out in accessed and out not in held:
+        behind.add((out, "m", "n"))
+    return tiles + [(size(name), rows, columns, False) for name, rows, columns in sorted(behind)]
+
+
+def _template_inputs(nodes, at):
+    """(name, the sides it runs along, the nodes that make it in the kernel) of each input of the mm template
+    `nodes`[`at`]."""
+    *bias, a, b = (x.get_name() for x in nodes[at].node.inputs)
+    inputs, group = {a: "mk", b: "kn", **{x: "mn" for x in bias}}, []
+    for sub in nodes[:at]:
+        group.append(sub)
+        if names := [name for name in inputs if name in sub.get_buffer_names()]:
+            yield from ((name, inputs.pop(name), group) for name in names)
+            group = []
+    for name, sides in inputs.items():
+        yield name, sides, []
+
+
+def template_sides(node):
+    """({"mk" for A, "kn" for B, "mn" for the output: (loads, ops)}, [(buffer, in the scratchpad) written]) of the mm
+    kernel of scheduler node `node`, as it is fused and placed: a load is (buffer, in the scratchpad, whether it has the
+    rows, the columns, and its rows next to each other), an op (its name, elements). None before a plan."""
+    from torch._inductor.virtualized import V
+
+    plan, real = _get_plan(), V.graph.scheduler and V.graph.scheduler.mutation_real_name
+    j = plan and plan.index.get(node.get_name())
+    if j is None:
+        return None
+    kernel, held, nodes = plan.placed.kernels[j], plan.reads.get(j, set()) | plan.writes.get(j, set()), node.get_nodes()
+    at = next(i for i, sub in enumerate(nodes) if sub.is_template())
+    walks = dict(_walks(nodes[at]))
+
+    def loads_of(subs, accessed, template_reads=()):
+        found = {}
+        for name, walk in [*_kernel_walks(node, subs), *((n, walks[n]) for n in template_reads)]:
+            if (name := real.get(name, name)) in accessed:
+                *rows, column = [step for n, step in walk.axes or () if n != 1] or [1]
+                found[name] = (name, name in held, any(rows), column != 0, 1 in rows)
+        return list(found.values())
+
+    ops = lambda subs: [(op, elements * n) for body, elements, _ in _loops(subs) for op, n in body.op_counts.items()]
+    sides = {}
+    for name, axes, made in _template_inputs(nodes, at):
+        loads, of = loads_of(made, kernel.reads, () if made else (name,)), ops(made)
+        before = sides.get(axes, ([], []))
+        sides[axes] = before[0] + loads, before[1] + of
+    behind, of = sides.get("mn", ([], []))
+    sides["mn"] = behind + loads_of(nodes[at + 1:], kernel.reads), of + ops(nodes[at + 1:])
+    return sides, [(name, name in held) for name in sorted(kernel.writes)]
+
+
 def slot_layout(name):
     """The compiler's ScratchpadLayout of the slot of buffer `name`; None for one it lays out in no way, a tensor that
     is not dense."""
-    return _layout_of(*slot_shape(name))
+    return _layout_of(*slot_shape(name), _walked((name,)))
 
 
 def slot_shape(name):
-    """The (sizes, strides) the slot of buffer `name` is laid out by: the tensor's; or, for one the kernels make and
-    walk across its last dimensions, those with as many of the last merged as the walks run along, so that every
-    walk's rows are the slot's where one shape allows it (_breaks_rows)."""
+    """The (sizes, strides) the slot of buffer `name` is laid out by: the tensor's, its rows with the padding Inductor
+    gives them; or, for one the kernels make, that of a slot it is computed from element by element (_computed_from), as
+    XLA assigns layouts, else the first of its _slot_shapes, both where every walk sees it, the latter with no axis that
+    _turns, unless one _picks its rows; else the first of its _merged shapes that every walk sees."""
     from torch._inductor.virtualized import V
 
     scheduler, layout = V.graph.scheduler, V.graph.get_buffer(name).get_layout()
     slots = _SLOTS.setdefault(scheduler, {})
     if name not in slots:
         hint, real = V.graph.sizevars.optimization_hint, scheduler.mutation_real_name
-        slots[name] = [int(hint(n)) for n in layout.size], [int(hint(st)) for st in layout.stride]
+        slots[name] = _with_padding([int(hint(n)) for n in layout.size], [int(hint(st)) for st in layout.stride])
         if name not in V.graph.graph_inputs:
-            walks = [walk for node in scheduler.nodes for sub in node.get_nodes() for b, walk in _walks(sub)
-                     if real.get(b, b) == name]
-            seen = [shape for shape in _merged(*slots[name]) if all(sees_slot(walk, _layout_of(*shape)) for walk in walks)]
-            slots[name] = next((shape for shape in seen if not any(
-                _breaks_rows(walk.axes, _layout_of(*shape)) for walk in walks)), seen[0] if seen else slots[name])
+            walks = [walk for node in scheduler.nodes for b, walk in _kernel_walks(node) if real.get(b, b) == name]
+            facts = _walked((name,))
+            seen = lambda shape, turns: all(sees_slot(walk, at) and (turns or not _turns(walk, at))
+                                            for at in [_layout_of(*shape, facts)] for walk in walks)
+            made = lambda *_: map(slot_shape, _computed_from(name))
+            tried = [] if any(map(_picks, walks)) else [(made, True), (_slot_shapes, False)]
+            slots[name] = next((shape for shapes, turns in (*tried, (_merged, True)) for shape in shapes(*slots[name])
+                                if seen(shape, turns)), slots[name])
     return slots[name]
+
+
+def _computed_from(name):
+    """The buffers of its size the kernels make that a loop which writes buffer `name` reads along the very axes it writes
+    it by."""
+    from torch._inductor.virtualized import V
+
+    scheduler = V.graph.scheduler
+    real = lambda walk: (scheduler.mutation_real_name.get(walk[0], walk[0]), walk[1])
+    for node in (sub for group in scheduler.nodes for sub in group.get_nodes() if not sub.is_template()):
+        if name not in {scheduler.mutation_real_name.get(dep.name, dep.name) for dep in node.read_writes.writes}:
+            continue
+        walks = [real(walk) for walk in _walks(node)]
+        written = [walk.axes for buffer, walk in walks if buffer == name and walk.axes and not walk.offset]
+        yield from (buffer for buffer, walk in walks if buffer != name and buffer not in V.graph.graph_inputs
+                    and walk.axes in written and not walk.offset
+                    and V.graph.get_buffer(buffer).get_numel() == V.graph.get_buffer(name).get_numel())
+
+
+def _with_padding(sizes, strides):
+    """The (sizes, strides) of a tensor whose last dimension in memory runs to where the next one steps."""
+    dims = sorted((st, d) for d, (n, st) in enumerate(zip(sizes, strides)) if n != 1)
+    if len(dims) > 1 and dims[0][0] == 1 and dims[1][0] > sizes[dims[0][1]]:
+        sizes = [dims[1][0] if d == dims[0][1] else n for d, n in enumerate(sizes)]
+    return sizes, strides
+
+
+def _slot_shapes(sizes, strides):
+    """The _merged shapes of a dense tensor with a dimension beside a last one of whole lane rounds, the longest first,
+    as XLA lays the query [1, 28, 1024, 128]: a lane holds a head's tokens one after another."""
+    from pytorchsim.backend import compiler_bridge
+
+    last = min(((st, n) for n, st in zip(sizes, strides) if n != 1), default=(1, 1))
+    if last[1] % compiler_bridge.target().vector_lanes:
+        return []
+    beside = lambda shape: [n for _, n in sorted((st, n) for n, st in zip(*shape) if n != 1)[1:2]]
+    return sorted(filter(beside, _merged(sizes, strides)), key=beside, reverse=True)
 
 
 def _merged(sizes, strides):
@@ -662,19 +829,12 @@ def _merged(sizes, strides):
         yield [n for _, n in dims], [st for st, _ in dims]
 
 
-def _breaks_rows(axes, at):
-    """Whether a walk of `axes` has other rows than a slot laid out as `at`: it runs on past the last dimension into the
-    next row, or walks shorter rows of its own inside one."""
-    across = [(size, step) for size, step in axes if size != 1 and step % at.columns]
-    return math.prod(size for size, _ in across) > at.columns or any(step != 1 for _, step in across)
-
-
-def _layout_of(sizes, strides):
+def _layout_of(sizes, strides, readers=()):
     from pytorchsim.backend import compiler_bridge
 
     try:
         return compiler_bridge.compiler_contract("scratchpad").scratchpad_layout(
-            sizes, strides, compiler_bridge.target().vector_lanes)
+            sizes, strides, compiler_bridge.target().vector_lanes, readers)
     except ValueError:
         return None
 
@@ -682,53 +842,87 @@ def _layout_of(sizes, strides):
 def sees_slot(walk, at, whole=False):
     """Whether the compiler takes the tile of `walk` from the slot laid out as `at`: a view of it, or, unless only a
     `whole` one will do, a load whose lanes it converts."""
-    if at is None or walk.axes is None or walk.steady % at.columns:
+    if at is None or walk.axes is None or walk.steady % (at.columns * at.step):
         return False
+    if at.step != 1:
+        walk = _in_slot_order(walk, at)
+        return walk is not None and is_view(walk.axes, walk.offset, at)
     return is_view(walk.axes, walk.offset, at) or not whole and _is_converted(walk, at)
+
+
+def _in_slot_order(walk, at):
+    """The part of `walk` its masks leave, by the numbers the slot `at` orders the tensor's elements by; None where it
+    starts before the tensor or an axis leaves the dimension it starts in other than at its end."""
+    axes = [part for size, step in _live_axes(walk) for part in _at_dimensions(size, step, at)]
+    offset = walk.offset + (walk.live[0] if walk.live else 0)
+    if offset < 0 or any(step < 0 or at.element(step * (size - 1)) != at.element(step) * (size - 1)
+                              for size, step in axes if size > 0):
+        return None
+    return Walk([(size, at.element(step)) for size, step in axes], at.element(offset))
+
+
+def _at_dimensions(size, step, at):
+    """An axis of `size` steps of `step` elements cut where it leaves a dimension of the slot `at`, if it goes through
+    whole ones of a power of two steps: a tensor walked flat, its rows and then its lanes."""
+    for run in (at.step, at.step * at.columns):
+        if 0 < step < run < size * step and size * step % run == 0 and math.log2(run / step).is_integer():
+            return [(run // step, step), *_at_dimensions(size * step // run, run, at)]
+    return [(size, step)]
 
 
 def is_view(axes, offset, at):
     """Whether a kernel that walks `axes` [(size, elements a step)] of a tensor from element `offset` sees its slot,
     laid out as `at`, as it is: the last dimension walked from lane 0, one element a lane, by axes that step powers of
-    two or whole lane rounds, and past its end only where it is a power of two long."""
-    # With a partial last round a multi-row slot restarts at lane zero on each row. PTB cannot
-    # prove lane alignment for a column loop or address a full block padded past the row.
-    if at.rows > 1 and at.columns > at.lanes and at.columns % at.lanes:
-        return False
-    # A group of columns repeated by an inner broadcast becomes a divided index when the axes
-    # are merged. Its tile keeps the repeat axis and no longer has unit stride on the lane axis.
-    steps = [step for size, step in axes if size != 1]
-    if any(1 < step < at.columns and inner == 0 for step, inner in zip(steps, steps[1:])):
-        return False
+    two one after another or whole lane rounds, and past its end only where it is a power of two long."""
     walked = sorted((step, size) for size, step in axes if size != 1 and step != 0)
     across, reach = [(step, size) for step, size in walked if step % at.columns], 1
     if any(step < 0 or step > at.columns for step, _ in across) or not across and at.columns != 1 or offset < 0:
         return False
     for step, size in across:
-        if step != reach or step % at.lanes and step & (step - 1):
+        if step < reach or (reach == 1 or step % at.lanes) and (step != reach or step & (step - 1)):
             return False
-        reach *= size
+        reach = step * size
     past = reach > at.columns
     return offset % at.columns % at.lanes == 0 and not (past and (offset % at.columns or at.columns & (at.columns - 1)))
 
 
+def _live_axes(walk):
+    """The axes [(size, elements a step)] of `walk`, the one over the elements as long as its masks leave it."""
+    return [(min(size, walk.live[1] - walk.live[0]) if walk.live and step == 1 else size, step)
+            for size, step in walk.axes]
+
+
+def _picks(walk):
+    """Whether an axis of `walk` picks a row of the tensor a step by an index."""
+    return bool(walk.steady) and any(step == walk.steady and n > 1 for n, step in walk.axes or ())
+
+
+def _turns(walk, at, above=0):
+    """Whether an axis of `walk`, the part its masks leave, that steps more than `above` elements runs past the end of a
+    row of the slot laid out as `at`."""
+    if at.step != 1:
+        walk = _in_slot_order(walk, at)
+    return any(step % at.columns and step > above and step * size > at.columns for size, step in _live_axes(walk))
+
+
 def _is_converted(walk, at):
     """Whether a load is of a tile that starts off lane 0, a view of the slot but for that, which the compiler carries
-    across the lanes: its axis over the lanes no longer than they are and, masked, inside one row of the slot; each lane
-    round it reads starts at lane 0 of the slot or of the tile."""
+    across the lanes in parts, each of one lane round of the slot and one of the tile: its axis over the lanes, masked,
+    inside one row of the slot, and each part from lane 0 of either on or in the same lanes of both."""
     lanes = max((size for size, step in walk.axes if step == 1), default=0)
-    if walk.live is None or not 1 < lanes <= at.lanes or not is_view(walk.axes, 0, at) or at.rows != 1 and any(
-            step % at.columns for size, step in walk.axes if size != 1 and step != 1):
+    axes = walk.live and _live_axes(walk)
+    if not axes or lanes <= 1 or not is_view(axes, 0, at) or at.rows != 1 and any(
+            step % at.columns and step % at.lanes for size, step in walk.axes if size != 1 and step != 1):
         return False
     low, high = walk.live
     row, column = divmod(walk.offset + low, at.columns)
     if row < 0 or column + high - low > at.columns:
         return False
     while low < high:
-        lane = column % at.lanes
-        if lane and low:
+        lane, into = column % at.lanes, low % at.lanes
+        if lane and into not in (0, lane):
             return False
-        width = min(at.lanes - lane, high - low)
+        width = min(at.lanes - lane, at.lanes - into, high - low)
         low, column = low + width, column + width
     return True
 
@@ -739,14 +933,14 @@ def cross_program_prefetch():
     return plan and plan.cross_program_prefetch
 
 
-def prefetches_due():
-    """(the Prefetches of the graph being generated, the index of the kernel being generated); ((), None) for no kernel
+def copies_to_launch():
+    """(the Copies of the graph being generated, the index of the kernel being generated); ((), None) for no kernel
     of the plan."""
     from torch._inductor.virtualized import V
 
     plan = _get_plan()
     at = plan and plan.index.get(V.graph.scheduler.current_node.get_name())
-    return (plan.prefetches, at) if at is not None else ((), None)
+    return (plan.copies, at) if at is not None else ((), None)
 
 
 def _get_plan():
@@ -778,110 +972,240 @@ def _plan(scheduler):
         unwritten.difference_update(writes)
         nodes.append(node)
         kernels.append(Kernel(node.get_name(), _compute_seconds(node, machine), reads, writes,
-                              frozenset(_takes_in_dram(node, reads.keys() | writes.keys()))))
+                              frozenset(_takes_in_dram(node, reads.keys() | writes.keys())), _slices(node, reads),
+                              _kernel_attribute(node, "scoped_bytes", 0), _gathered(node)))
     values = _values(nodes, kernels)
-    plan = assign(kernels, values, machine, _copy_bytes(nodes, values))
+    schedule = [k for node, kernel in zip(nodes, kernels) for k in (*_weight_copies(node), kernel)]
+    plan = assign(schedule, values, machine, _copy_bytes(nodes, values))
     _log(plan)
     return plan
 
 
 def _machine(target):
-    """The Machine `target` states. A matrix unit takes, a cycle, tpu_mxu_registers rows times the format's
-    tpu_mxu_macs_per_pe, of registers x lanes elements each, into as many results: a multiply and an add each."""
+    """The Machine `target` states, less the 16 chunks, a register of every lane each, libtpu's OverlayReservedVmemBytes
+    keeps for v6e. A matrix unit takes, a cycle, tpu_mxu_registers rows times the format's tpu_mxu_macs_per_pe, of
+    registers x lanes elements each, into as many results: a multiply and an add each."""
     lanes, clock, mxu = target.vector_lanes, target.core_freq_mhz * 1e6, target.cp
     registers = mxu.get("tpu_mxu_registers", 0)
     macs = (registers * lanes) ** 2 * registers * mxu.get("tpu_mxu_macs_per_pe", {}).get("bf16", 0)
     vector = lanes * target.vlen_bits // 32
-    return Machine(target.spad_size * lanes, target.spad_scoped * lanes, config.machine_dram_bandwidth(),
+    capacity = (target.spad_size - OVERLAY_ROWS * target.vlen_bits // 8) * lanes
+    return Machine(capacity, target.spad_scoped * lanes, config.machine_dram_bandwidth(),
                    max(2 * macs * mxu.get("tpu_mxu_units", 1), vector) * clock, vector * clock, clock)
 
 
-def _prologue_widths(subs):
-    """For each prologue, the length of the contiguous axis the template reads from its result."""
-    prologue, template, _ = subs[0].get_prologue_template_epilogue(subs)
-    inner = {name: size for name, walk in _walks(template) for size, step in walk.axes if step == 1 and size > 1}
-    return {sub: max((inner.get(name, 1) for name in sub.get_buffer_names()), default=1) for sub in prologue}
-
-
-def _wrapped(template):
-    """The inputs of an mm template whose tile may pass the tensor's end, where the template's index wraps to its first
-    row again (`% M` of the left one, `% N` of the right): a tile's side is a power of two of at least eight. The two
-    operands are the last inputs: an addmm's bias comes first."""
-    from torch._inductor.virtualized import V
-
-    hint = V.graph.sizevars.optimization_hint
-    left, right = template.node.inputs[-2:]
-    a, b, c = ([int(hint(n)) for n in x.get_layout().size] for x in (left, right, template.node))
-    if len(a) not in (2, 3) or len(b) != len(a) or a[-1] != b[-2] or c[-2:] != [a[-2], b[-1]]:
-        return set()
-    return {x.get_name() for x, n in ((left, a[-2]), (right, b[-1])) if n < 8 or n & (n - 1)}
-
-
-def _linear_over(axes, width):
-    """Whether the inner `width` positions of a prologue walk take one constant step. A template
-    flattens them to one index. A change of stride inside it turns the load into a gather."""
-    span, next_step = 1, None
-    for size, step in reversed(axes):
-        if span >= width:
-            break
-        if size == 1:
-            continue
-        if next_step is not None and step != next_step:
-            return False
-        span *= size
-        next_step = size * step
-    return span % width == 0
-
-
 def _takes_in_dram(node, names):
-    """Those of the buffers `names` that `node` takes in DRAM alone: all, where it is no generated npu kernel, whose
-    tiles are not known here, its device has several cores, or it is a convolution's or a pool's template, which masks
-    its tiles at an image's borders; a tensor no slot holds (not dense, bool); one it accesses in a way the compiler
-    does not take from its slot (sees_slot), an input by a load it converts too: one is prefetched for the kernels that
-    see it as it is; by an index that wraps (_wrapped); or by a template's tile, longer than the lanes, of rows that are
-    parts of the slot's: a view has a row's lane rounds one after another or its rows, not both."""
+    """Those of the buffers `names` that `node` takes in DRAM alone: all, where it is on no npu or one of several cores,
+    or holds a convolution's or a pool's template, whose tile starts before the tensor at an image's border; a
+    hand-written kernel's but those it says it takes from their slots (_taken_from_slots); a tensor no slot holds (not
+    dense); the result of an op the v6e runs off the TensorCore, which it leaves in HBM (_from_sparse_core); one it
+    accesses in a way the compiler does not take from its slot (sees_slot), an input by a load it converts too: one is
+    prefetched for the kernels that see it as it is; one an axis of a template's tile goes through by runs past the end
+    of a row, whose lanes hold several rows; and one it stores rows of by an index, for which the kernel holds a
+    copy of it, that is as large as a kernel's own scratchpad."""
     import torch
     from torch._inductor.runtime.hints import DeviceProperties
     from torch._inductor.virtualized import V
 
+    from pytorchsim.backend import compiler_bridge
+
     device, real = node.get_device(), V.graph.scheduler.mutation_real_name
-    if (device is None or device.type != "npu" or node.is_extern()
-            or DeviceProperties.create(device).multi_processor_count > 1 or _walks_an_image(node)):
+    if (device is None or device.type != "npu" or DeviceProperties.create(device).multi_processor_count > 1
+            or any(sub.is_template() and len(sub.node.get_layout().size) == 4 for sub in node.get_nodes())):
         return set(names)
+    if node.is_extern():
+        return set(names) - _taken_from_slots(node.node)
     out = set()
     for name in names:
         buffer = V.graph.try_get_buffer(name)
-        if getattr(buffer, "layout", None) is None or buffer.dtype == torch.bool or slot_layout(name) is None:
+        if getattr(buffer, "layout", None) is None or slot_layout(name) is None:
             out.add(name)
-    subs = node.get_nodes()
-    widths = _prologue_widths(subs) if node.is_template() and len(subs) > 1 else {}
-    template = next((sub for sub in subs if sub.is_template()), None)
-    wrapped = _wrapped(template) if template is not None else set()
-    row = int(V.graph.sizevars.optimization_hint(template.node.get_layout().size[-1])) if template is not None else 0
-    for sub in subs:
-        for name, walk in _walks(sub):
-            wraps = (name if sub is template else sub.get_name()) in wrapped
-            name = real.get(name, name)
-            if name not in names or name in out:
-                continue
-            at, run = slot_layout(name), widths.get(sub, row)
-            if sub is template:
-                run = max((size for size, step in walk.axes if step == 1), default=1)
-            if (wraps or at.lanes < run < at.columns or not sees_slot(walk, at, whole=name in V.graph.graph_inputs)
-                    or (sub in widths and not _linear_over(walk.axes, widths[sub]))):
-                out.add(name)
+    for sub in node.get_nodes():
+        if _from_sparse_core(sub):
+            out |= names & {real.get(name, name) for name in sub.get_buffer_names()}
+    scoped = _machine(compiler_bridge.target()).scoped
+    stored = {real.get(dep.name, dep.name) for dep in node.read_writes.writes}
+    tiled = any(sub.is_template() for sub in node.get_nodes())
+    for name, walk in _kernel_walks(node):
+        name = real.get(name, name)
+        if name not in names or name in out:
+            continue
+        size = int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))) * V.graph.get_dtype(name).itemsize
+        whole = name in V.graph.graph_inputs
+        at = slot_layout(name)
+        if (not sees_slot(walk, at, whole=whole) or tiled and _turns(walk, at, above=1)
+                or name in stored and _picks(walk) and size >= scoped):
+            out.add(name)
     return out
 
 
-def _walks_an_image(node):
-    """Whether `node` holds a template of a tensor with height and width: a convolution's or a pool's."""
-    return any(sub.is_template() and len(sub.node.get_layout().size) == 4 for sub in node.get_nodes())
+def _kernel_walks(node, nodes=None):
+    """(buffer, Walk) of each access of a kernel, or of its `nodes`: their _walks, the loops of one fused into a template
+    by the axes the template's tile runs along, and by the parts of them a loop there is of: its output's behind it, and
+    before it those of the input made there; by none where an axis of the tile leaves a run (_leaves_a_run). The loops
+    of one fused with a reduction by the rows and the columns it is computed in there."""
+    from torch._inductor.virtualized import V
+
+    from pytorchsim.backend import compiler_bridge
+
+    hint, members = V.graph.sizevars.optimization_hint, list(node.get_nodes())
+    at = next((i for i, sub in enumerate(members) if sub.is_template()), None)
+    reduced = next((sub.group[1] for sub in members if sub.is_reduction()), ())
+
+    def tile_of(sub):
+        if at is None:
+            return [n for size in reduced if (n := int(hint(size))) != 1]
+        x = next((x for later in members[members.index(sub):at] for x in members[at].node.inputs
+                  if x.get_name() in later.get_buffer_names()), members[at].node)
+        return [n for size in x.get_layout().size if (n := int(hint(size))) != 1]
+
+    for sub in members if nodes is None else nodes:
+        tile = tile_of(sub)
+        for name, walk in _walks(sub):
+            loops = [(n, step) for n, step in walk.axes or () if n != 1]
+            if len(tile) > 1 and not sub.is_template():
+                axes = _along(tile, loops)
+                if _leaves_a_run(tile, axes, compiler_bridge.target().vector_lanes):
+                    walk = Walk(None)
+                elif axes != loops:
+                    walk = walk._replace(axes=axes, live=walk.live and (0, axes[-1][0]))
+            yield name, walk
 
 
-def _walks(node):
-    """(buffer, Walk) of each access of one scheduler node: a template's inputs and output by their layouts, a loop's by
-    its indices; a Walk of no axes for one no such steps say (an index that is no sum of the loops' positions, an
-    indirect one but a row chosen once for the whole kernel)."""
+def _along(tile, loops):
+    """`loops` [(size, elements a step)], outermost first, with each that runs over several of the axes `tile`, sizes of
+    the same elements, cut where one ends; as they are where they do not run along them."""
+    axes, left = [], list(tile)
+    if math.prod(n for n, _ in loops) != math.prod(tile):
+        return loops
+    for n, step in reversed(loops):
+        while n > 1:
+            size = min(n, left[-1])
+            if n % size or left[-1] % size:
+                return loops
+            axes.insert(0, (size, step))
+            n, step, left[-1] = n // size, step * size, left[-1] // size
+            if left[-1] == 1:
+                left.pop()
+    return axes
+
+
+def _leaves_a_run(tile, axes, lanes):
+    """Whether an axis of `tile`, which `axes` run along (_along), goes on elsewhere behind a run of elements longer than
+    a lane round: its lane tiles then lie at no one distance in the slot."""
+    inner = list(reversed(axes))
+    for size in reversed(tile):
+        part = []
+        while inner and math.prod(n for n, _ in part) < size:
+            part.append(inner.pop(0))
+        run = 1
+        for n, step in part:
+            if step != run and part[0][1] == 1:
+                if run > lanes:
+                    return True
+                break
+            run *= n
+    return False
+
+
+def _only_copies(node):
+    """Whether the kernel of scheduler node `node` moves elements and computes nothing."""
+    from torch._inductor.loop_body import LoopBody
+
+    return all(not sub.is_template() and not sub.is_reduction() and isinstance(getattr(sub, "_body", None), LoopBody)
+               and not any(op not in FREE_OPS and op != "to_dtype" for op in sub._body.op_counts)
+               for sub in node.get_nodes())
+
+
+def _slices(node, names):
+    """Kernel.slices of `node` for those of the buffers `names` it reads parts of alone, by its _kernel_walks."""
+    from torch._inductor.virtualized import V
+
+    hint, real = V.graph.sizevars.optimization_hint, V.graph.scheduler.mutation_real_name
+    out, whole, copies = {}, set(), _only_copies(node)
+    for name, walk in _kernel_walks(node):
+        name = real.get(name, name)
+        if name not in names:
+            continue
+        steps = [(step, n) for n, step in walk.axes or () if n != 1 and step != 0]
+        elements = math.prod(n for _, n in steps)
+        if walk.axes is None or walk.steady or elements >= int(hint(V.graph.get_numel(name))):
+            whole.add(name)
+        else:
+            out.setdefault(name, []).append((walk.offset, elements, copies and steps != sorted(steps, reverse=True)))
+    return {name: parts for name, parts in out.items() if name not in whole}
+
+
+def _kernel_attribute(node, attribute, default):
+    """What the Triton function of a hand-written kernel's `node` states as `attribute`; `default` for any other node."""
+    from torch._inductor import ir
+
+    if not isinstance(node.node, ir.UserDefinedTritonKernel):
+        return default
+    return getattr(node.node.get_kernel_and_metadata()[0], attribute, default)
+
+
+def _weight_copies(node):
+    """The copies the v6e's program has before `node` and ours does not run, a Kernel each for the plan's times: of the
+    arguments its Triton function's `copied_args` names, which XLA lays out anew in DRAM."""
+    from torch._inductor.virtualized import V
+
+    out = []
+    for param in _kernel_attribute(node, "copied_args", ()):
+        name = node.node.kwargs[param].get_name()
+        size = int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))) * V.graph.get_dtype(name).itemsize
+        out.append(Kernel(f"copy of {name}", 0.0, {"": size}, {"": size}))
+    return out
+
+
+def _taken_from_slots(kernel):
+    """The buffers the hand-written `kernel` takes from their slots, by its _argument_walks. Its tile is some rows of the
+    tensor, its last two dimensions, so one laid out with rows shorter than whole lane rounds run together, or with
+    another dimension than those two over the lanes, is none of them."""
+    def holds_rows(walk, at):
+        axes = [(n, step) for n, step in walk.axes if n != 1]
+        row = min(axes, key=lambda axis: axis[1], default=(1, 1))
+        rows = [step for n, step in axes if (n, step) != row][-1:]
+        return at.columns <= row[0] or row[0] % at.lanes == 0 if at.step == 1 else rows in ([], [at.step])
+
+    return {name for name, walk in _argument_walks(kernel) if walk.offset == 0
+            and sees_slot(walk, slot_layout(name), whole=True) and holds_rows(walk, slot_layout(name))}
+
+
+def _argument_walks(kernel):
+    """(buffer, Walk) of each argument the hand-written `kernel` may take from its slot, those its Triton function's
+    `scratchpad_args` names: walked by its own sizes, as a template's are."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    if not isinstance(kernel, ir.UserDefinedTritonKernel):
+        return
+    hint, real = V.graph.sizevars.optimization_hint, V.graph.scheduler.mutation_real_name
+    for param in getattr(kernel.get_kernel_and_metadata()[0], "scratchpad_args", ()):
+        if kernel.kwargs.get(param) is None:
+            continue
+        layout, name = kernel.kwargs[param].get_layout(), kernel.kwargs[param].get_name()
+        yield real.get(name, name), Walk([(int(hint(n)), int(hint(st))) for n, st in zip(layout.size, layout.stride)],
+                                         int(hint(layout.offset)))
+
+
+def _from_sparse_core(node):
+    """Whether one scheduler node computes an aten op of SPARSE_CORE_OPS, those seen to run on the v6e's SparseCores
+    (histc: libtpu makes its scatter scatter_offload_async, operands and result in HBM), by the op each of its FX nodes
+    was decomposed from."""
+    import torch
+
+    origins = node.node.get_origins() if node.node is not None else ()
+    ops = (origin.meta.get("original_aten") for origin in origins)
+    return any(isinstance(op, torch._ops.OpOverload) and op._opname in SPARSE_CORE_OPS for op in ops)
+
+
+def _walks(node, merged=False):
+    """(buffer, Walk) of each access of one scheduler node: a template's inputs and output by their layouts, a
+    hand-written kernel's by its _argument_walks, a loop's by its indices; a Walk of no axes for one no such steps say
+    (an index that is no sum of the loops' positions, an indirect one but for a row chosen once for the whole kernel, or
+    whole rows its loops pick). `merged`: over the loops with those that run on in every access made one, as a
+    kernel's axes are."""
     from torch._inductor.loop_body import LoopBody, MemoryUsageType
     from torch._inductor.virtualized import V
 
@@ -894,8 +1218,12 @@ def _walks(node):
         return
     body = getattr(node, "_body", None)
     if not isinstance(body, LoopBody):
-        yield from ((dep.name, Walk(None)) for dep in (*node.read_writes.reads, *node.read_writes.writes))
+        real, stated = V.graph.scheduler.mutation_real_name, list(_argument_walks(node.node))
+        deps = {real.get(dep.name, dep.name) for dep in (*node.read_writes.reads, *node.read_writes.writes)}
+        yield from stated
+        yield from ((name, Walk(None)) for name in sorted(deps - {name for name, _ in stated}))
         return
+    body = body.merge_loops() if merged else body
     sizes = {v: int(hint(n)) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns)}
     for kind, entries in body.memory_usage.items():
         for entry in (e for e in entries if e.buffer_name is not None):
@@ -908,9 +1236,12 @@ def _steps(body, index, sizes, bounds):
     and None for a store."""
     from torch.utils._sympy.functions import Identity
 
-    index = sympy.expand(sympy.sympify(index).replace(Identity, lambda x: x))
+    index, loops = _strip_mine(sympy.sympify(index).replace(Identity, lambda x: x), sizes)
+    if bounds and not bounds.keys() <= loops.keys():
+        return Walk(None)
+    index = sympy.expand(index)
     axes, rest, live, steady = [], index, None, 0
-    for v, n in sizes.items():
+    for v, n in loops.items():
         step = index.coeff(v)
         if not step.is_Integer:
             return Walk(None)
@@ -921,12 +1252,62 @@ def _steps(body, index, sizes, bounds):
             live = max(low, 0), min(high, n)
     for symbol in sorted(rest.free_symbols, key=str):
         step = rest.coeff(symbol)
-        if not step.is_Integer or not _is_steady(body, symbol, sizes):
+        if not step.is_Integer:
             return Walk(None)
+        if not is_steady(body, symbol, sizes):
+            picking = _picking_axes(body, symbol, sizes, axes, int(step))
+            if not picking:
+                return Walk(None)
+            axes = [(n, int(step) if d in picking else by) for d, (n, by) in enumerate(axes)]
         steady = math.gcd(steady, int(step))
         rest -= step * symbol
     rest = sympy.expand(rest)
     return Walk(axes, int(rest), steady, live) if rest.is_Integer else Walk(None)
+
+
+def _picking_axes(body, symbol, sizes, axes, step):
+    """The places in `axes`, those of the loops `sizes`, of the loops whose positions pick the indirect index `symbol`,
+    which picks whole rows of `step` elements, the axes of lesser steps walk; none where it does not."""
+    made = next((n for n in body.root_block.graph.nodes if n.op == "call_module" and n.target == f"set_{symbol}"), None)
+    todo, seen, chosen = list(made.all_input_nodes) if made is not None else [], set(), set()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.op == "call_module" and n.target != "get_index":
+            return set()
+        if n.op == "call_module":
+            chosen |= body.indexing_exprs[n.args[0]].free_symbols
+        todo += n.all_input_nodes
+    at = {d for d, v in enumerate(sizes) if v in chosen}
+    if len(axes) != len(sizes) or not chosen <= sizes.keys() or any(axes[d][1] != 0 for d in at):
+        return set()
+    row = sorted((st, n) for d, (n, st) in enumerate(axes) if d not in at and n != 1 and st < step)
+    whole = step > 1 and all(st == math.prod(n for _, n in row[:d]) for d, (st, _) in enumerate(row))
+    return at if whole and math.prod(n for _, n in row) == step else set()
+
+
+def _strip_mine(index, sizes):
+    """`index` over the loops `sizes` with each it takes a quotient or a remainder of cut into those that count them, as
+    Inductor's kernels cut it: 16 by 2 for a loop of 32 whose position is halved. (index, their sizes)."""
+    from torch._inductor.ir import ModularIndexing
+    from torch.utils._sympy.functions import FloorDiv
+
+    loops = {}
+    for v, n in sizes.items():
+        spans = {t: (t.args[1], t.args[1] * t.args[2] if isinstance(t, ModularIndexing) else sympy.oo)
+                 for t in index.atoms(FloorDiv, ModularIndexing) if t.args[0] == v}
+        cuts = sorted({1, n, *(end for span in spans.values() for end in span if end < n)})
+        if len(cuts) < 3 or any(high % low for low, high in zip(cuts, cuts[1:])):
+            loops[v] = n
+            continue
+        parts = {low: sympy.Symbol(f"{v}_{low}", integer=True) for low in cuts[:-1]}
+        loops.update((parts[low], int(high // low)) for low, high in zip(cuts, cuts[1:]))
+        index = index.xreplace({t: sum(part * (step // low) for step, part in parts.items() if low <= step < end)
+                                for t, (low, end) in spans.items()})
+        index = index.xreplace({v: sum(part * step for step, part in parts.items())})
+    return index, loops
 
 
 def _mask_bounds(body, index_name):
@@ -954,7 +1335,7 @@ def _mask_bounds(body, index_name):
     return bounds
 
 
-def _is_steady(body, symbol, sizes):
+def is_steady(body, symbol, sizes):
     """Whether the indirect index `symbol` of a loop body is one value for all its iterations: nothing it is computed
     from is indexed by a loop variable."""
     graph = body.root_block.graph
@@ -975,74 +1356,139 @@ def _is_steady(body, symbol, sizes):
     return True
 
 
-def over_lanes(plans, lengths, lanes):
-    """Those of the block `plans` [{axis: block}] of the kernel axes `lengths` that walk the last dimension of every
-    tensor the kernel being generated has in the scratchpad from lane 0 at each step, by whole lane rounds or to its
-    end, and not on into the next row, which starts at lane 0 again; then the last with the axes that walk none halved
-    on to one. When none does, each with its axes along one brought to such a block, the others halved, outermost
-    first, to keep its size."""
-    steps = _lane_steps(lengths)
-
-    def past(plan, p):
-        return any(min(plan[p], lengths[p]) * step > columns for step, columns in steps[p])
-
-    def short(plan, p):
-        return any(plan[p] * step % lanes and plan[p] * step < min(lengths[p] * step, columns)
-                   for step, columns in steps[p])
-
-    fit = [plan for plan in plans if not any(past(plan, p) or short(plan, p) for p in steps)]
-    if fit:
-        for p in lengths:
-            while p not in steps and fit[-1][p] > 1:
-                fit.append({**fit[-1], p: fit[-1][p] // 2})
-        return fit
-    out = []
-    for plan in plans:
-        size, moved = math.prod(plan.values()), dict(plan)
-        for p in steps:
-            while past(moved, p) and moved[p] > 1:
-                moved[p] //= 2
-            while short(moved, p):
-                moved[p] *= 2
-        for p in moved:
-            while p not in steps and moved[p] > 1 and math.prod(moved.values()) > size:
-                moved[p] //= 2
-        if moved not in out:
-            out.append(moved)
-    return out
-
-
-def _lane_steps(lengths):
-    """{axis: {(the elements a step of it moves along the last dimension of a tensor the kernel being generated has in
-    the scratchpad, that dimension's length)}} of the kernel axes `lengths` that walk one; a node whose loops are not
-    those axes, or those a reduction leaves, says none."""
-    from torch._inductor.utils import prefix_is_reduction
+def loops_over_lanes(node, plan, lengths, lanes):
+    """Whether blocks `plan` {axis: block} of the kernel axes `lengths` walk the dimension over the lanes of every tensor
+    `node` has in the scratchpad from lane 0 at each step: whole, or by whole lane rounds."""
     from torch._inductor.virtualized import V
 
-    plan, node, real = _get_plan(), V.graph.scheduler.current_node, V.graph.scheduler.mutation_real_name
-    j = plan and plan.index.get(node.get_name())
+    assigned = _get_plan()
+    j = assigned and assigned.index.get(node.get_name())
     if j is None:
-        return {}
-    held = plan.reads.get(j, set()) | plan.writes.get(j, set())
-    axes, out = [p for p, n in lengths.items() if n != 1], {}
-    kept = [p for p in axes if not prefix_is_reduction(p)]
+        return True
+    held, real = assigned.reads.get(j, set()) | assigned.writes.get(j, set()), V.graph.scheduler.mutation_real_name
+    axes = [p for p, n in lengths.items() if n != 1]
     for sub in node.get_nodes():
-        for name, walk in _walks(sub):
+        for name, walk in (*_walks(sub), *_walks(sub, merged=True)):
             name = real.get(name, name)
             loops = [(n, step) for n, step in walk.axes or () if n != 1]
-            over = next((ps for ps in (axes, kept) if [n for n, _ in loops] == [lengths[p] for p in ps]), None)
-            if name not in held or over is None:
+            if name not in held or [n for n, _ in loops] != [lengths[p] for p in axes]:
                 continue
-            for p, (_, step) in zip(over, loops):
-                columns = slot_layout(name).columns
-                if step % columns:
-                    out.setdefault(p, set()).add((step, columns))
-    return out
+            at = slot_layout(name)
+            if any(at.element(start) % at.columns % lanes for p, (n, step) in zip(axes, loops)
+                   for start in range(0, n * abs(step), plan[p] * abs(step) or 1)):
+                return False
+    return True
+
+
+def readers(names):
+    """How each kernel of the graph that reads the buffers `names`, one tensor, walks it: [{"loops": [[size, elements a
+    step]], "reduced": the same of those it folds}], longest step first, a loop as long as the load's masks leave
+    it; one that is no such step (a reshape's, of two dimensions that do not lie in a row) is left out. A
+    hand-written kernel's walk is not known: it is {"loops": [], "reduced": [], "lanes": step}, the step of the
+    dimension it takes over the lanes, also where the tensor comes to it through elementwise ops of other
+    kernels."""
+    from torch._inductor.virtualized import V
+
+    scheduler = V.graph.scheduler
+    return [] if scheduler is None or scheduler.current_node is None else _walked(names)
+
+
+def _walked(names):
+    """The `readers` of the buffers `names`, also before a kernel is generated."""
+    from torch._inductor.virtualized import V
+
+    scheduler, out = V.graph.scheduler, []
+    real = scheduler.mutation_real_name
+    names = {real.get(name, name) for name in names}
+    for node in scheduler.nodes:
+        for sub in node.get_nodes():
+            out += [walked for name, walked in _loop_steps(sub) if real.get(name, name) in names]
+    return out + [{"loops": [], "reduced": [], "lanes": step} for step in sorted(_lane_steps(names, scheduler.nodes))]
+
+
+def _lane_steps(names, nodes):
+    """The steps, in the buffers `names`, of the dimension a hand-written kernel of `nodes` takes over the lanes: the
+    last of the tensor it is handed, as XLA lays a custom call's operands. A buffer read whole for each element of
+    one computed from it has the step its loop has there; a slice, a mask, a fold or a store at an index ends the
+    way."""
+    from torch._inductor import ir
+    from torch._inductor.loop_body import LoopBody, MemoryUsageType
+    from torch._inductor.virtualized import V
+    from torch.utils._sympy.functions import Identity
+
+    hint, real = V.graph.sizevars.optimization_hint, V.graph.scheduler.mutation_real_name
+    subs, seen = [sub for node in nodes for sub in node.get_nodes()], {}
+
+    def steps(body, entry):
+        """{loop variable: elements a step} of an access, None unless each loop takes such a step, whole."""
+        index = sympy.expand(sympy.sympify(body.indexing_exprs[entry.index_name]).replace(Identity, lambda x: x))
+        variables, bounds = body.vars[0], _mask_bounds(body, entry.index_name)
+        found = {v: index.coeff(v) for v in variables}
+        if bounds or index.subs({v: 0 for v in variables}) != 0 or any(
+                not step.is_Integer or v in (index - step * v).free_symbols for v, step in found.items()):
+            return None
+        return {v: int(step) for v, step in found.items()}
+
+    def asked(names):
+        if names in seen:
+            return seen[names]
+        out = seen[names] = set()
+        for sub in subs:
+            if isinstance(sub.node, ir.UserDefinedTritonKernel):
+                written = {dep.name for dep in sub.node.arg_accesses.read_writes.writes}
+                for param, arg in sub.node.kernel_args.items():
+                    if isinstance(arg, ir.IRNode) and param not in written and real.get(
+                            arg.get_name(), arg.get_name()) in names:
+                        last = list(zip(arg.get_layout().size, arg.get_layout().stride))[-1:]
+                        out |= {int(hint(step)) for n, step in last if int(hint(n)) > 1}
+            body = getattr(sub, "_body", None)
+            if not isinstance(body, LoopBody) or any(int(hint(n)) != 1 for n in body.sizes[1]):
+                continue
+            size = math.prod(int(hint(n)) for n in body.sizes[0])
+            for load in body.memory_usage[MemoryUsageType.LOAD]:
+                if real.get(load.buffer_name, load.buffer_name) not in names or int(
+                        hint(V.graph.get_numel(load.buffer_name))) != size or (read := steps(body, load)) is None:
+                    continue
+                for store in body.memory_usage[MemoryUsageType.STORE]:
+                    if (stored := steps(body, store)) is None:
+                        continue
+                    lanes = asked(frozenset({real.get(store.buffer_name, store.buffer_name)}))
+                    out |= {read[v] for v, step in stored.items() if step in lanes}
+        return out
+
+    return asked(frozenset(names))
+
+
+def _loop_steps(node):
+    """(buffer, readers' entry) of each load of a scheduler node: by its loop body's indices, or a template's layouts."""
+    from torch._inductor.loop_body import LoopBody, MemoryUsageType
+    from torch._inductor.virtualized import V
+    from torch.utils._sympy.functions import Identity
+
+    hint = V.graph.sizevars.optimization_hint
+    ordered = lambda steps: sorted(([n, step] for n, step in steps if n != 1 and step), key=lambda x: -abs(x[1]))
+    if node.is_template():
+        for x in node.node.inputs:
+            layout = x.get_layout()
+            steps = [(int(hint(n)), int(hint(step))) for n, step in zip(layout.size, layout.stride)]
+            yield x.get_name(), {"loops": ordered(steps), "reduced": []}
+        return
+    body = getattr(node, "_body", None)
+    for entry in body.memory_usage[MemoryUsageType.LOAD] if isinstance(body, LoopBody) else ():
+        index = sympy.expand(sympy.sympify(body.indexing_exprs[entry.index_name]).replace(Identity, lambda x: x))
+        bounds, loops, reduced = _mask_bounds(body, entry.index_name), [], []
+        for steps, variables, sizes in zip((loops, reduced), body.vars, body.sizes):
+            for v, n in zip(variables, sizes):
+                step, n = index.coeff(v), int(hint(n))
+                if step.is_Integer and v not in (index - step * v).free_symbols:
+                    low, high = bounds.get(v, (0, n))
+                    steps.append((min(high, n) - max(low, 0), int(step)))
+        yield entry.buffer_name, {"loops": ordered(loops), "reduced": ordered(reduced)}
 
 
 def _accesses(node, reads):
     """{buffer: bytes} `node` reads (or writes), upstream's count: a fused node's accesses together, at most the buffer and
-    none of one that stays inside it; a template reads its inputs whole. A mutated buffer goes by its own name; a
+    none of one it reads of its own; a template reads its inputs whole. A mutated buffer goes by its own name; a
     dependence that only orders is no access."""
     from torch._inductor.dependencies import WeakDep
     from torch._inductor.virtualized import V
@@ -1051,27 +1497,29 @@ def _accesses(node, reads):
     parts = Counter()
     for sub in node.get_nodes():
         parts.update(sub.get_read_write_buffer_accesses(**kinds))
-    whole = node.get_read_write_buffer_accesses(**kinds)
+    whole, made = node.get_read_write_buffer_accesses(**kinds), node.get_buffer_names() if reads else ()
     for sub in node.get_nodes() if reads else ():
         for x in sub.node.inputs if sub.is_template() else ():
+            if x.get_name() in made:
+                continue
             size = V.graph.sizevars.optimization_hint(V.graph.get_numel(x.get_name()), fallback=0)
             whole[x.get_name()] = parts[x.get_name()] = int(size) * x.get_dtype().itemsize
     out = {}
     for dep in node.read_writes.reads if reads else node.read_writes.writes:
-        if not isinstance(dep, WeakDep) and (dep.name in whole or not whole):
+        if not isinstance(dep, WeakDep) and dep.name not in made and (dep.name in whole or not whole):
             name = V.graph.scheduler.mutation_real_name.get(dep.name, dep.name)
             out[name] = max(out.get(name, 0), min(whole.get(dep.name, 0), parts[dep.name]))
     return out
 
 
-def _loops(node):
-    """(loop body, elements it runs over, elements it leaves) of each loop nest fused into `node`."""
+def _loops(nodes):
+    """(loop body, elements it runs over, elements it leaves) of each loop nest of the scheduler nodes `nodes`."""
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import SchedulerNode
     from torch._inductor.utils import sympy_product
     from torch._inductor.virtualized import V
 
-    for sub in node.get_nodes():
+    for sub in nodes:
         if isinstance(sub, SchedulerNode) and isinstance(sub._body, LoopBody):
             kept, reduced = (V.graph.sizevars.optimization_hint(sympy_product(r), fallback=1) for r in sub.get_ranges())
             yield sub._body, int(kept * reduced), int(kept)
@@ -1084,7 +1532,7 @@ def _compute_seconds(node, machine):
     from torch._inductor.fx_utils import count_flops_fx
 
     flops, transcendentals = 0, 0
-    for body, elements, kept in _loops(node):
+    for body, elements, kept in _loops(node.get_nodes()):
         transcendentals += elements * sum(n for op, n in body.op_counts.items() if op in TRANSCENDENTAL_OPS)
         flops += elements * sum(n for op, n in body.op_counts.items() if op not in FREE_OPS | TRANSCENDENTAL_OPS)
         flops += (elements - kept) * body.op_counts["store_reduction"]
@@ -1115,24 +1563,46 @@ def _values(nodes, kernels):
         axes = [(int(hint(stride)), int(hint(size))) for stride, size in zip(layout.stride, layout.size)]
         written = any(name in k.writes for k in kernels)
         is_input = name in V.graph.graph_inputs or not written
-        held = slot_layout(name) is not None
+        at = slot_layout(name)
         values.append(Value(
             name, span * itemsize,
             scratchpad.argument_lane_bytes(target, *slot_shape(name), itemsize) * target.vector_lanes
-            if held else span * itemsize,
-            max((axis for axis in axes if axis[1] > 1), default=(1, 1))[1], is_input, name in returned,
+            if at else span * itemsize,
+            1 if at and at.step != 1 else max((axis for axis in axes if axis[1] > 1), default=(1, 1))[1], is_input, name in returned,
             name in V.graph.graph_inputs and name not in returned and not written and _is_weight(name, nodes),
             int(hint(sympy_product(layout.size))) <= 1))
     return values
 
 
 def _is_weight(name, nodes):
-    """Whether every reader of `name` is a contraction template that takes it as its second operand,
-    the last of its inputs (addmm's bias comes first)."""
+    """Whether every reader of `name` is a contraction template of more than one row that takes it as a factor (addmm's
+    bias comes first), as XLA's LooksLikeAnActivation leaves it: the v6e has a product of one row as a reduction."""
+    from torch._inductor.virtualized import V
+
     readers = [sub for node in nodes for sub in node.get_nodes() if any(d.name == name for d in sub.read_writes.reads)]
     return bool(readers) and all(
-        sub.is_template() and name == sub.node.inputs[-1].get_name()
-        and name not in [x.get_name() for x in sub.node.inputs[:-1]] for sub in readers)
+        sub.is_template() and name in [x.get_name() for x in sub.node.inputs[-2:]]
+        and name not in [x.get_name() for x in sub.node.inputs[:-2]]
+        and V.graph.sizevars.optimization_hint(sub.node.get_layout().size[-2]) > 1 for sub in readers)
+
+
+def _gathered(node):
+    """The bytes of the largest result a loop of `node` loads by an index that differs over its iterations."""
+    from torch._inductor.loop_body import LoopBody, MemoryUsageType
+    from torch._inductor.virtualized import V
+
+    out = 0
+    for sub in node.get_nodes():
+        body = getattr(sub, "_body", None)
+        if not isinstance(body, LoopBody):
+            continue
+        loops = {v: n for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns)}
+        found = {symbol for entry in body.memory_usage[MemoryUsageType.LOAD]
+                 for symbol in body.indexing_exprs[entry.index_name].free_symbols & set(body.indirect_vars)}
+        if any(not is_steady(body, symbol, loops) for symbol in found):
+            layout = sub.node.get_layout()
+            out = max(out, int(V.graph.sizevars.optimization_hint(layout.storage_size())) * layout.dtype.itemsize)
+    return out
 
 
 def _copy_bytes(nodes, values):
@@ -1147,7 +1617,7 @@ def _copy_bytes(nodes, values):
     for node in nodes:
         for sub in node.get_nodes():
             sizes += [between[name] for name in _accesses(sub, reads=True) if name in between]
-        for body, elements, _ in _loops(node):
+        for body, elements, _ in _loops(node.get_nodes()):
             DataTypePropagation.propagate_loopbody(body)
             made = {n: n.meta[OptimizationContext.key].dtype for n in body.get_nodes()
                     if OptimizationContext.key in n.meta}

@@ -16,6 +16,9 @@ from pytorchsim.frontend.decomposition.matmul import summed_products
 from pytorchsim.frontend.inductor.triton_kernels import fits_scratchpad
 from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 
+SPLASH_SCOPED_BYTES = (64 << 20) - (32 << 10)
+
+
 
 class FusedSDPA(NpuLowering):
     name = "sdpa_fused"
@@ -222,6 +225,10 @@ def _prefill_kernel(q_ptr, k_ptr, v_ptr, o_ptr, m_ptr, HQ: tl.constexpr, G: tl.c
             tl.store(op, out, mask=_within(rm, QROWS)[:, None] & _within(rv, VW)[None, :])
         else:
             tl.store(op, out)
+
+
+_prefill_kernel.scoped_bytes = SPLASH_SCOPED_BYTES
+_prefill_kernel.scratchpad_args = ("q_ptr", "k_ptr", "v_ptr", "o_ptr", "qx_ptr", "kx_ptr", "qy_ptr")
 
 
 @triton.jit

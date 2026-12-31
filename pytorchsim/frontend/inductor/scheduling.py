@@ -113,6 +113,18 @@ def block_plans(lengths, lane, lanes, minor=None):
     return plans
 
 
+def whole_plans(lengths, lane, lanes):
+    """`block_plans` of the reduced axes within what the pointwise ones, a block each, leave of a lane of `lane` elements;
+    none where they leave nothing or an axis's length is unknown."""
+    reduced = {p: n for p, n in lengths.items() if prefix_is_reduction(p)}
+    if not reduced or not all(isinstance(n, int) for n in lengths.values()):
+        return []
+    whole = {p: next_power_of_2(n) for p, n in lengths.items() if p not in reduced}
+    size = math.prod(whole.values())
+    room = min(lane // ceildiv(size, lanes), TRITON_MAX_TENSOR_NUMEL // size)
+    return [{**whole, **plan} for plan in block_plans(reduced, room, 1)]
+
+
 def one_each(axes, ranges, reduction_numel):
     """Whether a node's `ranges` take the kernel `axes` one each, so its index needs no division of an axis."""
     groups = [*axes[0], *axes[1]]
@@ -200,11 +212,15 @@ class NpuScheduling(TritonScheduling):
         kernels = []
         pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
         minor = minor_axis(kernel_features.reduction_nodes(), lengths, machine.vector_lanes)
-        plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes, minor)
+        lane = max(machine.spad_budget // held, 1)
+        plans = block_plans(pieces, lane, machine.vector_lanes, minor)
         window = reduction_window.blocks(kernel_features, pieces) if kernel_features.is_reduction() else None
         if window:
             plans = [window] + [p for p in plans if p != window]
-        for block in memory_space_assignment.over_lanes(plans, pieces, machine.vector_lanes):
+        plans = next((taken for some in (plans, whole_plans(pieces, lane, machine.vector_lanes)) if (
+            taken := [p for p in some if memory_space_assignment.loops_over_lanes(
+                V.graph.scheduler.current_node, p, pieces, machine.vector_lanes)])), plans[:1])
+        for block in plans:
             kwargs = {**kernel_kwargs, "npu_split": npu_split}
             if kernel_features.is_reduction():
                 persistent = kwargs.setdefault("override_persistent_reduction", all(

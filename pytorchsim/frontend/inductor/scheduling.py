@@ -3,7 +3,9 @@ of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader 
 NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
 import functools
+import itertools
 import math
+import operator
 
 import sympy
 import torch
@@ -208,6 +210,15 @@ def one_each(axes, ranges, reduction_numel):
     return all(len(p) <= 1 for p in placed)
 
 
+def divides_axis(layout, ranges):
+    """Whether a loop of `ranges` that writes a tensor of `layout` ends inside one of its axes, which a kernel that
+    walks those axes would address through // and %; one over several axes at once does not."""
+    def ends(sizes):
+        return set(itertools.accumulate((n for n in reversed(sizes) if n != 1), operator.mul))
+    axes = sorted(zip(layout.stride, layout.size), key=lambda a: int(a[0]), reverse=True)
+    return not ends([n for sizes in ranges for n in sizes]) <= ends([n for _, n in axes])
+
+
 class NpuScheduling(TritonScheduling):
     """Upstream's scheduling, generating NpuKernels; no foreach kernel, whose programs are every tensor's blocks
     side by side and not a core's work each."""
@@ -235,7 +246,12 @@ class NpuScheduling(TritonScheduling):
         if not all(type(n) is SchedulerNode for n in nodes):
             return True
         if template is not None:
-            sizes = [n for n in nodes[template].node.get_layout().size if n != 1]
+            render = nodes[template].node
+            taken = {x.get_name(): x.get_layout() for x in render.inputs}
+            if any(n.node.get_name() in taken and divides_axis(taken[n.node.get_name()], n._body.merge_loops().sizes)
+                   for n in nodes[:template]):
+                return False
+            sizes = [n for n in render.get_layout().size if n != 1]
             return all(one_each((sizes, []), n._body.merge_loops().sizes, 1) for n in nodes[template + 1:]
                        if not n.is_reduction())
         _, (_, reduction_numel) = max(nodes, key=lambda n: int(n.is_reduction())).group

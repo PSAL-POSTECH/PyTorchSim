@@ -40,7 +40,7 @@ CASES = [
     ("7x7 stride 2, 3 channels", True, (1, 3, 32, 32), [conv(3, 64, 7, stride=2, padding=3, bias=False)]),
     ("7x7, six border columns", True, (2, 3, 16, 16), [conv(3, 64, 7, padding=3, bias=False)]),
     ("5x3, padding by side", True, (2, 24, 9, 20), [conv(24, 40, (5, 3), padding=(2, 1))]),
-    ("1x1 stride 2", True, (1, 64, 14, 14), [conv(64, 256, 1, stride=2, bias=False)]),
+    ("1x1 stride 2, a matmul of the pixels it reads", False, (1, 64, 14, 14), [conv(64, 256, 1, stride=2, bias=False)]),
     ("3x3, 256 to 256", True, (1, 256, 7, 7), [conv(256, 256, 3, padding=1, bias=False)]),
     ("1x3, one row and one border column", True, (1, 16, 1, 10),
      [conv(16, 16, (1, 3), stride=2, padding=(0, 1))]),

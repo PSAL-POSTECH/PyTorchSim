@@ -7,8 +7,9 @@ from torch._inductor import ir
 from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate, autotune_select_algorithm
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.memory_space_assignment import IN_DRAM
 from pytorchsim.frontend.inductor.templates.common import (
-    TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, offered)
+    TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, of_one_channel, offered)
 from pytorchsim.frontend.inductor.templates.conv_channels_last import INDEX_VECTORS, MAX_LOADS, is_channels_last
 
 logger = config.setup_logger()
@@ -87,7 +88,10 @@ def lower(append, x, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=
         append(choices, input_nodes=[x], layout=layout, num_stages=1, num_warps=1,
                **{k: v for k, v in pool.items() if k != "OUT"}, **tile)
     out, _ = autotune_select_algorithm("max_pool2d", choices, [x], layout)
-    return L[aten.permute](out, [0, 3, 1, 2]) if tiles[0]["CHANNELS_LAST"] else out
+    if not tiles[0]["CHANNELS_LAST"]:
+        return out
+    out.get_defining_op().annotations[IN_DRAM] = of_one_channel((x, x.get_size()[1]), (out, x.get_size()[1]))
+    return L[aten.permute](out, [0, 3, 1, 2])
 
 
 def _pool(x, kernel_size, stride, padding, dilation, ceil_mode):

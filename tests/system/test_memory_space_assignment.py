@@ -186,6 +186,34 @@ def test_rows_a_tile_passes_state_the_scratchpad():
         assert uses == {("out", "scratchpad"), ("in", "scratchpad")}, (rows, specs)
 
 
+def test_a_convolution_and_a_pool_state_the_scratchpad():
+    def fn(x, a, b, c):
+        y = torch.relu(torch.conv2d(torch.relu(torch.conv2d(x, a)), b, padding=1))
+        return torch.conv2d(torch.max_pool2d(y, 2), c)
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(1, 64, 14, 14, generator=g).to(memory_format=torch.channels_last)
+    a, b, c = (torch.randn(shape, generator=g) / 32 for shape in [(128, 64, 1, 1), (128, 128, 3, 3), (64, 128, 1, 1)])
+    got, specs = _compile(fn, *(t.bfloat16() for t in (x, a, b, c)))
+    torch.testing.assert_close(got.float(), fn(*(t.bfloat16().float() for t in (x, a, b, c))), rtol=5e-2, atol=5e-2)
+    images = [a for s in specs for a in s["args"] if a["sizes"] in ([1, 128, 14, 14], [1, 7, 7, 128])]
+    assert [(a["role"], a["memory"]) for a in images] == [("out", "scratchpad"), ("in", "scratchpad")] * 3, specs
+
+
+def test_what_a_contiguous_convolution_writes_in_another_order_is_in_dram():
+    def fn(x, a, b):
+        y = torch.relu(torch.conv2d(x, a))
+        return torch.conv2d(y, b, padding=1) + y
+
+    g = torch.Generator().manual_seed(0)
+    x, a, b = (torch.randn(shape, generator=g) / 16 for shape in [(1, 64, 16, 16), (32, 64, 1, 1), (32, 32, 3, 3)])
+    with inductor_config.patch(layout_optimization=False):
+        got, specs = _compile(fn, *(t.bfloat16() for t in (x, a, b)))
+    torch.testing.assert_close(got.float(), fn(*(t.bfloat16().float() for t in (x, a, b))), rtol=5e-2, atol=5e-2)
+    turned = {(a["role"], a["memory"]) for s in specs for a in s["args"] if a["strides"] == [8192, 1, 512, 32]}
+    assert turned == {("out", "dram"), ("in", "dram")}, specs
+
+
 def test_halves_of_rows_swapped_as_a_rotary_embedding_does():
     def fn(x, w, cos, sin):
         q = (x @ w).view(1, -1, 8, 128).transpose(1, 2)

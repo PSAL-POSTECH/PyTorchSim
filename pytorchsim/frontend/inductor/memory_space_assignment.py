@@ -20,6 +20,8 @@ DRAM, SPAD, SCRATCHPAD = "dram", "spad", "scratchpad"
 FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE = (
     "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made")
 
+IN_DRAM = "npu_in_dram"
+
 MIB = 1 << 20
 _PLANS, _SLOTS = weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary()
 
@@ -821,42 +823,53 @@ def _linear_over(axes, width):
 
 def _takes_in_dram(node, names):
     """Those of the buffers `names` that `node` takes in DRAM alone: all where its tiles are not known here (no kernel
-    npu generates, several cores, a convolution's or a pool's template); else one no slot holds, one accessed as no slot
-    is read (sees_slot), an input a load converts, or a template's tile longer than the lanes of split rows."""
+    npu generates, several cores, a template of images that notes none); else those noted (IN_DRAM), one no slot holds,
+    one read as no slot is (sees_slot, _in_axes_of), an input a load converts, or a long tile of split rows."""
     import torch
     from torch._inductor.runtime.hints import DeviceProperties
     from torch._inductor.virtualized import V
 
-    device, real = node.get_device(), V.graph.scheduler.mutation_real_name
+    device, real, subs = node.get_device(), V.graph.scheduler.mutation_real_name, node.get_nodes()
+    template = next((sub for sub in subs if sub.is_template()), None)
+    sizes = [int(V.graph.sizevars.optimization_hint(n)) for n in template.node.get_layout().size] if template else [0]
+    image = len(sizes) == 4
     if (device is None or device.type != "npu" or node.is_extern()
-            or DeviceProperties.create(device).multi_processor_count > 1 or _walks_an_image(node)):
+            or DeviceProperties.create(device).multi_processor_count > 1
+            or image and IN_DRAM not in template.node.annotations):
         return set(names)
-    out = set()
+    out = {real.get(name, name) for name in template.node.annotations[IN_DRAM]} & set(names) if image else set()
     for name in names:
         buffer = V.graph.try_get_buffer(name)
         if getattr(buffer, "layout", None) is None or buffer.dtype == torch.bool or slot_layout(name) is None:
             out.add(name)
-    subs = node.get_nodes()
     widths = _prologue_widths(subs) if node.is_template() and len(subs) > 1 else {}
-    template = next((sub for sub in subs if sub.is_template()), None)
-    row = int(V.graph.sizevars.optimization_hint(template.node.get_layout().size[-1])) if template is not None else 0
     for sub in subs:
         for name, walk in _walks(sub):
             name = real.get(name, name)
             if name not in names or name in out:
                 continue
-            at, run = slot_layout(name), widths.get(sub, row)
+            at, run = slot_layout(name), widths.get(sub, sizes[-1])
             if sub is template:
                 run = max((size for size, step in walk.axes if step == 1), default=1)
             if (at.lanes < run < at.columns or not sees_slot(walk, at, whole=name in V.graph.graph_inputs)
+                    or image and sub is not template and not _in_axes_of(sizes, walk.axes)
                     or (sub in widths and not _linear_over(walk.axes, widths[sub]))):
                 out.add(name)
     return out
 
 
-def _walks_an_image(node):
-    """Whether `node` holds a template of a tensor with height and width: a convolution's or a pool's."""
-    return any(sub.is_template() and len(sub.node.get_layout().size) == 4 for sub in node.get_nodes())
+def _in_axes_of(sizes, axes):
+    """Whether an epilogue that walks a tensor by `axes` [(size, elements a step)] walks dimensions of its template's
+    output of `sizes`, or all as one: Inductor writes any other axis as a quotient or a remainder of the output's."""
+    runs, inner = [], 1
+    for size, step in reversed([(size, step) for size, step in axes if size != 1]):
+        if runs and step and step == math.prod(runs[-1][1:]):
+            runs[-1][1] *= size
+        else:
+            runs.append([inner, size, step])
+        inner *= size
+    dimensions = {(math.prod(sizes[d + 1:]), size) for d, size in enumerate(sizes)}
+    return all((at, size) in dimensions | {(1, math.prod(sizes))} for at, size, step in runs if step)
 
 
 def _walks(node):
@@ -1109,10 +1122,10 @@ def _values(nodes, kernels):
 
 def _is_weight(name, nodes):
     """Whether every reader of `name` is a contraction template that takes it as its second operand,
-    the last of its inputs (addmm's bias comes first)."""
+    the last of its inputs (addmm's bias comes first); a pool's only input is none."""
     readers = [sub for node in nodes for sub in node.get_nodes() if any(d.name == name for d in sub.read_writes.reads)]
     return bool(readers) and all(
-        sub.is_template() and name == sub.node.inputs[-1].get_name()
+        sub.is_template() and len(sub.node.inputs) > 1 and name == sub.node.inputs[-1].get_name()
         and name not in [x.get_name() for x in sub.node.inputs[:-1]] for sub in readers)
 
 

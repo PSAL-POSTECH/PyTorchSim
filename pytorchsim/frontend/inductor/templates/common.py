@@ -36,6 +36,12 @@ def tog_takes_masked_rows():
     return not config.pytorchsim_timing_mode or bool(getattr(contract, "TOG_MASKED_ROWS", False))
 
 
+def of_one_channel(*images):
+    """The names of those of a template's `images` [(node, its channels)] of one channel: a slot's lanes hold an image's
+    channels, or its columns where it has but one, which no tile of such a template takes."""
+    return tuple(node.get_name() for node, channels in images if channels == 1)
+
+
 def with_spec(template, append):
     """`append`, a template's maybe_append_choice, with the options a choice is compiled and timed with before its final
     kernel exists, for an output on npu; the final kernel's own replace them."""

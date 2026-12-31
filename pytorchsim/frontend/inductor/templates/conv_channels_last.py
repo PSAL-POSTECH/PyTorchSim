@@ -1,6 +1,6 @@
 """The npu's channels-last conv2d template. Where no tap of a pixel is padding, a kernel row's taps are one run of
 KERNEL_W * C values in memory, read by one load a kernel row; the border columns, whose runs the padding cuts, are
-a small tile of their own. The weights are [KERNEL_H, KERNEL_W, C, O] in memory, as a dot reads them."""
+a small tile a side. The weights are [KERNEL_H, KERNEL_W, C, O] in memory, as a dot reads them."""
 
 import torch
 from torch._inductor import ir
@@ -8,8 +8,9 @@ from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate, aut
 from torch._inductor.utils import pad_listlike
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.memory_space_assignment import IN_DRAM
 from pytorchsim.frontend.inductor.templates.common import (
-    TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, offered, tog_takes_masked_rows)
+    TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, of_one_channel, offered, tog_takes_masked_rows)
 from pytorchsim.frontend.inductor.weight_layout import OUTPUTS_LAST
 
 logger = config.setup_logger()
@@ -31,6 +32,7 @@ SOURCE = r"""
 {%- else -%}{{joined(names)}}.permute({{order|join(", ")}}).reshape({{down}} * {{rows}}, {{across}} * SLOT){%- endif -%}
 {%- endmacro -%}
 {%- set run = KERNEL_W * IN_CHANNELS -%}
+{%- set sides = [(0, INNER_FROM, LEFT_BLOCK), (INNER_TO, BORDER - INNER_FROM, RIGHT_BLOCK)]|selectattr(1)|list -%}
 {%- set by_rows = "BlockedLayout([1, 1, 1], [1, 1, %d], [1, 1, 1], [1, 0, 2])" % LANES -%}
 from triton.experimental.gluon.language import BlockedLayout
 from triton.language.extra.pytorchsim import layout_constraint
@@ -104,7 +106,7 @@ from triton.language.extra.pytorchsim import layout_constraint
     mask_c = (oc < OUT_C)[None, None, :]
     idx_c = oc[None, None, :]
     {{epilogue_inputs("idx_c")}}
-    for part in tl.static_range({{2 if BORDER else 1}}):
+    for part in tl.static_range({{1 + sides|length}}):
         if part == 0:
             idx_h = oh[:, None, None]
             idx_w = ow[None, :, None]
@@ -128,28 +130,27 @@ from triton.language.extra.pytorchsim import layout_constraint
 {% endfor %}
             acc = layout_constraint(acc.reshape(BLOCK_H, BLOCK_W, BLOCK_N),
                                     {{by_rows}})
-{% if BORDER %}
-        else:
-            side = tl.arange(0, BORDER_BLOCK)
-            side = tl.where(side < INNER_FROM, side, side - INNER_FROM + INNER_TO)
+{% for first, count, block in sides %}
+{% set at_q = 0 if first < INNER_FROM else INNER_FROM %}
+        elif part == {{loop.index}}:
             idx_h = oh[None, :, None]
-            idx_w = side[:, None, None]
-            mask = (idx_h < OUT_H) & (idx_w < OUT_W) & mask_c
-            acc = tl.zeros((BORDER_BLOCK * BLOCK_H, BLOCK_N), dtype=tl.float32)
+            idx_w = (tl.arange(0, {{block}}) + {{first}})[:, None, None]
+            mask = (idx_h < OUT_H) & (idx_w < {{first + count}}) & mask_c
+            acc = tl.zeros(({{block}} * BLOCK_H, BLOCK_N), dtype=tl.float32)
             none = tl.zeros((BLOCK_H, SLOT), dtype=x_0.dtype)
 {% for i in range(0, KERNEL_H, ROWS) %}
 {% set rows = ROWS if i + ROWS <= KERNEL_H else LAST_ROWS %}
 {% set names = [] %}
-{% for q in range(BORDER_BLOCK) %}
+{% for q in range(block) %}
 {% for r in range(i, i + rows) %}
-{% set _ = names.append("b_%d_%d" % (r, q) if q < BORDER and r < KERNEL_H else "none") %}
+{% set _ = names.append("b_%d_%d" % (r, at_q + q) if q < count and r < KERNEL_H else "none") %}
 {% endfor %}
 {% endfor %}
-            acc = tl.dot({{tiled(names, BORDER_BLOCK, rows, "BLOCK_H")}}, w_{{i}}, acc, allow_tf32=ALLOW_TF32)
+            acc = tl.dot({{tiled(names, block, rows, "BLOCK_H")}}, w_{{i}}, acc, allow_tf32=ALLOW_TF32)
 {% endfor %}
-            acc = layout_constraint(acc.reshape(BORDER_BLOCK, BLOCK_H, BLOCK_N),
+            acc = layout_constraint(acc.reshape({{block}}, BLOCK_H, BLOCK_N),
                                     {{by_rows}})
-{% endif %}
+{% endfor %}
         {{store_output(("idx_n", "idx_h", "idx_w", "idx_c"), "acc", "mask", indent_width=8,
                        val_shape=("acc.shape[0]", "acc.shape[1]", "BLOCK_N"))}}
 """
@@ -166,7 +167,8 @@ conv_channels_last_template = TritonTemplate(name="convolution2d_channels_last",
 
 def lower(append, x, weight, stride, padding, dilation, transposed, output_padding, groups):
     """The [N, C, H, W] values of a convolution's lowering, whose arguments these are but the bias, as this template's
-    node, its choices added by `append`; None, logged, for one left to Inductor's lowering."""
+    node, its choices added by `append`; None, logged, for one left to Inductor's lowering. The form that reads runs of
+    pixels takes them in DRAM: a pixel is a row of a scratchpad slot."""
     from torch._inductor.lowering import aten, lowerings as L
     why, out, conv, tiles = plan(x, weight, stride, padding, dilation, transposed, groups)
     if why is not None:
@@ -181,6 +183,8 @@ def lower(append, x, weight, stride, padding, dilation, transposed, output_paddi
         append(choices, input_nodes=[x, weight], layout=layout, num_stages=1, num_warps=1,
                ALLOW_TF32=torch.backends.cudnn.allow_tf32, **conv, **tile)
     node, _ = autotune_select_algorithm("conv2d", choices, [x, weight], layout)
+    in_dram = of_one_channel((x, x.get_size()[1]), (weight, out[3]), (node, out[3]))
+    node.get_defining_op().annotations[IN_DRAM] = in_dram if tiles[0]["TAPS"] else (*in_dram, x.get_name())
     return L[aten.permute](node, [0, 3, 1, 2])
 
 
@@ -207,7 +211,7 @@ def plan(x, weight, stride, padding, dilation, transposed, groups):
     if inner[0] >= inner[1] or min(out) < 1:
         return "no output column clear of the padding", None, None, None
     size = x.get_dtype().itemsize
-    tiles = _tap_tiles(c, out, kh, kw, size)[:2] + _tiles(c, out, kh, kw, inner, size)
+    tiles = _tap_tiles(c, out, kh, kw, size) or _tiles(c, out, kh, kw, inner, size)
     if not tiles:
         return "no tile of its rows fits the scratchpad budget or the loads of a work-item", None, None, None
     if kh > 1 and not tog_takes_masked_rows():
@@ -241,7 +245,7 @@ def _tap_tiles(c, out, kh, kw, size):
                 down, across = _cdiv(oh, bh), _cdiv(oc, bn)
                 priced.append((((across * m * down + down * bn * across) * kh * kw * c, dots), dict(
                     BLOCK_H=bh, BLOCK_W=bw, BLOCK_M=m, BLOCK_N=bn, SLOT=c, ROWS=rows, LAST_ROWS=rows, TAPS=taps,
-                    INNER_FROM=0, INNER_TO=ow, BORDER=0, BORDER_BLOCK=0)))
+                    INNER_FROM=0, INNER_TO=ow, BORDER=0, LEFT_BLOCK=0, RIGHT_BLOCK=0)))
     return [tile for _, tile in sorted(priced, key=lambda p: p[0])]
 
 
@@ -260,10 +264,11 @@ def _tiles(c, out, kh, kw, inner, size):
         return []
     priced = []
     for bh in (1 << i for i in range(next_power_of_2(oh).bit_length())):
-        side = max(next_power_of_2(border), MIN_ROWS // bh) if border else 0
+        left, right = (max(next_power_of_2(n), MIN_ROWS // bh) if n else 0 for n in (inner[0], ow - inner[1]))
         for bn in _channel_blocks(oc, lanes):
             tiles = [(rows * slot, bn, size)] * _cdiv(kh, rows)
-            for m, loads in ((bh * bw, [(bh * bw, slot, size)] * kh), (side * bh, [(bh, slot, size)] * border * kh)):
+            for m, loads in ((bh * bw, [(bh * bw, slot, size)] * kh), (left * bh, [(bh, slot, size)] * inner[0] * kh),
+                             (right * bh, [(bh, slot, size)] * (border - inner[0]) * kh)):
                 tiles += [*loads, *[(m, rows * slot, size)] * (_cdiv(kh, rows) if m != bh * bw or rows > 1 else 0),
                           (m, slot, size), (m, bn, 4), (m, bn, size), *[(m, 1, 4)] * INDEX_VECTORS,
                           *[(m, bn, 4)] * NORM_VECTORS, (m, bn, size)] if m else []
@@ -272,7 +277,7 @@ def _tiles(c, out, kh, kw, inner, size):
             down, across = _cdiv(oh, bh), _cdiv(oc, bn)
             priced.append(((across * kh * run * oh * ow + down * kh * run * oc, down * bh * bw * across * bn), dict(
                 BLOCK_H=bh, BLOCK_W=bw, BLOCK_M=bh * bw, BLOCK_N=bn, SLOT=slot, ROWS=rows, LAST_ROWS=last,
-                TAPS=0, INNER_FROM=inner[0], INNER_TO=inner[1], BORDER=border, BORDER_BLOCK=side)))
+                TAPS=0, INNER_FROM=inner[0], INNER_TO=inner[1], BORDER=border, LEFT_BLOCK=left, RIGHT_BLOCK=right)))
     best = []
     for (_, padded), tile in sorted(priced, key=lambda p: p[0]):
         if not best or padded < best[-1][0]:

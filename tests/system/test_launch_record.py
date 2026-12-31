@@ -1,9 +1,10 @@
-"""Two launches of one kernel in a session (an mm on two weights, as k_proj and v_proj) get a directory each,
-whose launch.json names the call's tensors by their IR buffers, an inline reinterpret_tensor(arg0_1, ...) as
-arg0_1. Breaks when launches share one directory, or when names are read off strings or the caller's frame."""
+"""Two launches of one kernel in a session (an mm on two weights) get a directory each, whose launch.json names the
+call's tensors by their IR buffers; an input copied ahead is a launch of few, large tiles. Breaks when launches share a
+directory, when names are read off strings or the caller's frame, or when a copy's tile is what divides its rows."""
 import json
 import os
 import sys
+from unittest import mock
 
 os.environ["TORCHSIM_TIMING_MODE"] = "1"
 sys.path.insert(0, os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"))
@@ -60,6 +61,26 @@ def test_each_launch_keeps_its_own_record():
     assert all(a["name"] for r in records for a in r["args"] if "data_ptr" in a), records
 
 
+def test_an_input_is_copied_ahead_in_the_largest_blocks_of_rows():
+    """The second product's weight has 1000 rows, more than a tile holds: two tiles of 512, not 125 of 8."""
+    from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+    copies, define = [], PythonWrapperCodegen.define_user_defined_triton_kernel
+
+    def record(wrapper, kernel, configs, kwargs, *rest):
+        copies.append((kwargs["ROWS"], kwargs["ROW_BLOCK"]))
+        return define(wrapper, kernel, configs, kwargs, *rest)
+
+    g = torch.Generator().manual_seed(0)
+    inputs = [torch.randint(-1, 2, s, generator=g).bfloat16() for s in ((64, 2048), (2048, 2048), (1000, 2048))]
+    fn = lambda x, w1, w2: torch.relu(x @ w1).clamp(max=1) @ w2.T
+    torch._dynamo.reset()
+    with mock.patch.object(PythonWrapperCodegen, "define_user_defined_triton_kernel", record), \
+            torch.no_grad(), torch.npu.TOGSimulator():
+        out = torch.compile(fn, dynamic=False)(*(t.to("npu:0") for t in inputs))
+    torch.testing.assert_close(out.cpu(), fn(*(t.float() for t in inputs)).bfloat16(), rtol=0, atol=0)
+    assert (1000, 512) in copies, copies
+
+
 def _records(trace_path):
     out = []
     for d in _launch_dirs(trace_path):
@@ -103,4 +124,5 @@ if __name__ == "__main__":
     test_addrs_file_and_record_name_each_argument()
     test_each_launch_keeps_its_own_record()
     test_an_inline_view_is_named_by_its_buffer()
+    test_an_input_is_copied_ahead_in_the_largest_blocks_of_rows()
     print("PASS")

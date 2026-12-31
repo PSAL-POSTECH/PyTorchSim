@@ -56,6 +56,19 @@ def test_group_convolution(
     print("Max diff > ", torch.max(torch.abs(res.cpu() - y)))
 
 
+def test_causal_conv1d(device, channels=300, length=70, kernel_size=4):
+    """A depthwise 1-D conv between two transposes, cut to its input's length, as a linear attention's."""
+    def causal(x, weight):
+        out = torch.nn.functional.conv1d(x.transpose(1, 2) * 2, weight, padding=kernel_size - 1, groups=channels)
+        return torch.nn.functional.silu(out[:, :, :length]).transpose(1, 2)
+
+    torch.manual_seed(0)
+    x = torch.randn(2, length, channels, dtype=torch.bfloat16)
+    weight = torch.randn(channels, 1, kernel_size, dtype=torch.bfloat16)
+    res = torch.compile(dynamic=False)(causal)(x.to(device), weight.to(device))
+    check_result("Causal Conv1d", res, causal(x.float(), weight.float()), rtol=5e-2, atol=5e-2)
+
+
 if __name__ == "__main__":
     device = torch.device("npu:0")
     with torch.no_grad():
@@ -65,4 +78,5 @@ if __name__ == "__main__":
         test_group_convolution(device, batch_size=1, groups=240, stride=2, padding=1, seed=2, c_per_group=1, out_per_group=1, spatial=40)
 
         #test_group_convolution(device, batch_size=1, groups=240, stride=2, padding=1, seed=2, c_per_group=1, out_per_group=1)
+        test_causal_conv1d(device)
     print("test_group_conv_decomposition: all passed")

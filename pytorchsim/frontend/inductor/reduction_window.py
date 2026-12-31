@@ -1,14 +1,14 @@
-"""The blocks of a kernel ending in a reduce, by the window XLA's TPU compiler gives such a fusion: the fewest cycles
-by EstimateTotalCycles, in chunks of 8 rows by 128 lanes, then powers of two Triton takes. tpu-reversing-notes gives the
-constants; SPAD_BYTES_PER_CYCLE, a read of the scratchpad, is its LWN-14: 2 x 4096 bytes a cycle."""
+"""The blocks of a kernel ending in a reduce, by XLA's window for such a fusion on a TPU: the fewest cycles by
+EstimateTotalCycles, in chunks of 8 rows by 128 lanes, then powers of two. The constants are tpu-reversing-notes';
+SPAD_BYTES_PER_CYCLE is its LWN-14, LANE_REDUCE_CYCLES a chunk folded over the lanes by two units of four cycles."""
 
 import itertools
 import math
 
-from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL
 from torch._inductor.runtime.runtime_utils import ceildiv, next_power_of_2
 from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
+from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
 from pytorchsim.frontend.inductor import memory_space_assignment
@@ -23,6 +23,7 @@ DRAM_BYTES_PER_SECOND = 1.638e12
 DMA_LATENCY_SECONDS = 1200e-9
 SPAD_BYTES_PER_CYCLE = 2 * 4096
 LOOP_CYCLES = 16
+LANE_REDUCE_CYCLES = 2
 CHUNKS_IN_FLIGHT, CHUNKS_IN_FLIGHT_MANY, MANY_PARAMETERS = 1024, 128, 13
 MAX_BOUND_CHUNKS = 1024
 FAST_REDUCTION_KEPT = 128
@@ -47,7 +48,8 @@ class Fusion:
         self.counts = [ceildiv(n, u) for n, u in zip(sizes, self.units)]
         kept = [n for n, r in zip(sizes, reduced) if not r]
         fast = len(kept) == 1 and kept[0] < FAST_REDUCTION_KEPT
-        self.sublane_tiles = rank >= 2 and reduced[-1] and not reduced[-2] and not fast
+        self.lane_reduce = rank >= 2 and reduced[-1] and not fast
+        self.sublane_tiles = self.lane_reduce and not reduced[-2]
 
     def cost(self, window):
         """(estimated cycles, granules of scratchpad at two copies) of `window`, in chunks an axis; where no output is
@@ -79,6 +81,8 @@ class Fusion:
         held += self.reduces * CHUNK * math.prod(1 if r else w for w, r in zip(window, self.reduced))
         padded = sum(max(0, min(w, w * n - c)) * (chunks // w) for w, n, c in zip(window, trips, self.counts))
         compute += self.reduces * padded
+        if self.lane_reduce:
+            compute = max(compute, LANE_REDUCE_CYCLES * chunks // window[-1])
         transfer = int(self.latency + moved * GRANULE_BYTES / self.bytes_per_cycle) if moved else 0
         bound = max(transfer, compute)
         most = CHUNKS_IN_FLIGHT_MANY if len(self.loads) >= MANY_PARAMETERS else CHUNKS_IN_FLIGHT
@@ -137,7 +141,8 @@ class Fusion:
 
 def _read(features, lengths):
     """(the kernel's Fusion, its axes major to minor), or None where it is no loop fusion of XLA's: an axis of unknown
-    length, a node whose ranges are not the kernel's axes, or one that takes a reduce's result back over its axis."""
+    length, a node whose ranges are not the kernel's axes, one that takes a reduce's result back over its axis, or a load
+    of rows an index picks along the axes, which the v6e gathers in a loop of its own."""
     if not all(isinstance(n, int) for n in lengths.values()):
         return None
     nodes = list(features.scheduler_nodes())
@@ -166,12 +171,16 @@ def _read(features, lengths):
                 continue
             if fx.target == "load":
                 index = body.indexing_exprs[fx.args[2].args[0]]
+                if any(not memory_space_assignment.is_steady(body, symbol, at)
+                       for symbol in index.free_symbols & set(body.indirect_vars)):
+                    return None
                 taken = tuple(p for v, p in at.items() if index.has(v))
                 fed[fx] = taken if len(taken) < len(axes) else None
                 if taken and fx.args[1] not in made:
                     loads[fx.args[1], taken] = _pack(fx.args[1]), real.get(fx.args[1], fx.args[1]) in on_chip
-                    orders[fx.args[1], taken] = [p for _, p in sorted(
-                        ((abs(index.expand().coeff(v)), p) for v, p in at.items() if p in taken), key=lambda t: -t[0])]
+                    steps = sorted(((abs(index.expand().coeff(v)), p) for v, p in at.items() if p in taken),
+                                   key=lambda t: -t[0])
+                    orders[fx.args[1], taken] = _minor_on_lanes(steps, fx.args[1], loads[fx.args[1], taken][1])
                 continue
             sources = {fed.get(a) for a in fx.all_input_nodes if a.target not in ("constant", "get_index", "ops")
                        and a.op == "call_method"}
@@ -196,6 +205,14 @@ def _read(features, lengths):
                   {(name, placed(taken)): load for (name, taken), load in loads.items()},
                   [(cost, placed(taken) if taken else None) for cost, taken in ops], outputs,
                   sum(n.is_reduction() for n in nodes), config.CONFIG_MACHINE.core_freq_mhz * 1e6), order
+
+
+def _minor_on_lanes(steps, name, on_chip):
+    """The axes of `steps`, (elements a step moves the load of buffer `name` by, axis) major to minor, as XLA orders them:
+    the one over the lanes last, which a slot's layout says and in DRAM is the least step's."""
+    slot = memory_space_assignment.slot_layout(name) if on_chip else None
+    over = [p for step, p in steps if slot is not None and slot.step <= step < slot.step * slot.columns]
+    return [p for _, p in steps if p not in over[-1:]] + over[-1:]
 
 
 def _axes_of(body, sizes, axes):

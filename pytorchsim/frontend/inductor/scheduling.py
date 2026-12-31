@@ -15,13 +15,15 @@ from torch._inductor.codegen.common import (
     register_device_op_overrides,
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
-from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
-from torch._inductor.loop_body import MemoryUsageType
-from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL, DeviceProperties
+from torch._inductor.codegen.triton import PLAIN_REDUCTION_TYPES, FixedTritonConfig, TritonScheduling
+from torch._inductor.loop_body import LoopBody, MemoryUsageType
+from torch._inductor.runtime import hints
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
+from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
 from pytorchsim.frontend.inductor import memory_space_assignment, reduction_window
@@ -49,21 +51,38 @@ def split(lengths, cores):
     return out
 
 
+def _most_elements(lengths):
+    """The most elements of a block over the axes `lengths`: Triton's own limit for a reduction, as reduction_window's
+    tiles have, and Inductor's lower one for a pointwise kernel."""
+    return TRITON_MAX_TENSOR_NUMEL if any(map(prefix_is_reduction, lengths)) else hints.TRITON_MAX_TENSOR_NUMEL
+
+
 def blocks(lengths, lane, lanes):
     """{prefix: block} of the axes `lengths`, outermost first, as PTB places them: the axes inside the lane axis (the
     outermost of length above one; those outside it 1) filled innermost-out within one lane's `lane` elements, a
-    power of two over each or the largest left, which it loops over; the lane axis over `lanes` with what is left."""
-    prefixes = list(lengths)
+    power of two over each or the largest left, which it loops over; the lane axis over `lanes` with what is left.
+    Where that does not divide the lane axis, the pointwise axes inside are halved instead, outermost first, until it is
+    whole: PTB cuts a whole block to the axis's length, and computes the end of a last block in vain."""
+    prefixes, most = list(lengths), _most_elements(lengths)
     at = next((i for i, p in enumerate(prefixes) if lengths[p] != 1), 0)
-    out, budget = {}, max(min(lane, TRITON_MAX_TENSOR_NUMEL), 1)
+    out, budget = {}, max(min(lane, most), 1)
     for prefix in reversed(prefixes[at + 1:]):
         n = lengths[prefix]
         out[prefix] = min(next_power_of_2(n) if isinstance(n, int) else budget, last_power_of_2(budget))
         budget //= out[prefix]
     inner = math.prod(out.values())
-    room = max(min(lane // inner * lanes, TRITON_MAX_TENSOR_NUMEL // inner), 1)
+    room = max(min(lane // inner * lanes, most // inner), 1)
     n = lengths[prefixes[at]]
     out[prefixes[at]] = min(next_power_of_2(n) if isinstance(n, int) else room, last_power_of_2(room))
+    if isinstance(n, int) and n % out[prefixes[at]]:
+        short, cut = next_power_of_2(n) // out[prefixes[at]], {}
+        for prefix in prefixes[at + 1:]:
+            if not prefix_is_reduction(prefix) and lengths[prefix] == out[prefix]:
+                cut[prefix] = min(short, out[prefix])
+                short //= cut[prefix]
+        if short == 1:
+            out = {p: b // cut.get(p, 1) for p, b in out.items()}
+            out[prefixes[at]] = next_power_of_2(n)
     return {**dict.fromkeys(prefixes[:at], 1), **out}
 
 
@@ -91,7 +110,7 @@ def minor_blocks(lengths, minor, lane, lanes):
     partials are folded once), any other axis one element a lane; every other axis innermost-out within one lane; then
     what is left to `minor`."""
     whole = next_power_of_2(lengths[minor])
-    room = last_power_of_2(max(min(lane * lanes, TRITON_MAX_TENSOR_NUMEL), 1))
+    room = last_power_of_2(max(min(lane * lanes, _most_elements(lengths)), 1))
     out = {minor: min(whole, room if prefix_is_reduction(minor) else lanes)}
     budget = max(min(lane * lanes // max(out[minor], lanes), room // out[minor]), 1)
     for prefix in reversed([p for p in lengths if p != minor]):
@@ -99,6 +118,31 @@ def minor_blocks(lengths, minor, lane, lanes):
         budget //= out[prefix]
     out[minor] = min(whole, out[minor] * last_power_of_2(budget))
     return {p: out[p] for p in lengths}
+
+
+def walked_axes(nodes, names, lengths):
+    """{buffer: the axes of `lengths` its index walks} of each of the buffers `names` that the loops `nodes` access:
+    every axis where an index is taken from another buffer, or the loops are not the kernel's."""
+    axes = [p for p, n in lengths.items() if n != 1]
+    kept = [p for p in axes if not prefix_is_reduction(p)]
+    walked = {name: set() for name in names}
+    for body in (n._body.merge_loops() for n in nodes):
+        loops = [(v, n) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns) if n != 1]
+        own = next((some for some in (axes, kept) if [lengths[p] for p in some] == [n for _, n in loops]), None)
+        steady = {v for vs in body.vars for v in vs}
+        for entry in (e for entries in body.memory_usage.values() for e in entries if e.buffer_name in walked):
+            used = body.indexing_exprs[entry.index_name].free_symbols
+            walked[entry.buffer_name].update(
+                axes if own is None or not used <= steady else (p for p, (v, _) in zip(own, loops) if v in used))
+    return walked
+
+
+def lane_bytes(walked, plan, lane_axis, lanes):
+    """The bytes of a lane that the tiles of the buffers `walked` (walked_axes) take at the blocks `plan`, `lane_axis`
+    over the lanes."""
+    return sum(V.graph.get_dtype(name).itemsize
+               * math.prod(ceildiv(plan[p], lanes) if p == lane_axis else plan[p] for p in axes)
+               for name, axes in walked.items())
 
 
 def block_plans(lengths, lane, lanes, minor=None):
@@ -213,7 +257,10 @@ class NpuScheduling(TritonScheduling):
         pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
         minor = minor_axis(kernel_features.reduction_nodes(), lengths, machine.vector_lanes)
         lane = max(machine.spad_budget // held, 1)
-        plans = block_plans(pieces, lane, machine.vector_lanes, minor)
+        walked = walked_axes(kernel_features.scheduler_nodes(), kernel_features.buf_accesses(), lengths)
+        lane_axis = minor or next((p for p, n in pieces.items() if n != 1), None)
+        plans = [plan for plan in block_plans(pieces, machine.spad_budget, machine.vector_lanes, minor)
+                 if lane_bytes(walked, plan, lane_axis, machine.vector_lanes) <= machine.spad_budget]
         window = reduction_window.blocks(kernel_features, pieces) if kernel_features.is_reduction() else None
         if window:
             plans = [window] + [p for p in plans if p != window]

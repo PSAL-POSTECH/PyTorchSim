@@ -115,6 +115,13 @@ def test_blocks_start_at_lane_0_of_a_slot_with_its_rows_over_the_lanes():
     assert taken == [512], taken
 
 
+def test_the_pointwise_axes_are_a_block_each_where_no_smaller_starts_at_lane_0():
+    """2048 rows of 20, 64 chunks over the lanes by 32 heads: 1024 rows a block, the most a lane of 8192
+    elements holds with the others whole, start at lane 32."""
+    lengths = {"y": 2048, "x": 20, "r0_": 20}
+    assert all(plan["y"] < 2048 for plan in block_plans(lengths, 8192, 128))
+    plans = whole_plans(lengths, 8192, 128)
+    assert plans[0] == {"y": 2048, "x": 32, "r0_": 16}, plans
 
 
 def test_an_input_is_copied_in_only_where_the_time_before_its_use_covers_the_copy():

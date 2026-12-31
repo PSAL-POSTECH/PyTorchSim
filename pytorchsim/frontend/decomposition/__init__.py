@@ -1,11 +1,15 @@
 """npu's entries in Inductor's decomposition table, one module per kind; every other device keeps upstream's
 decomposition, or none (remove_decompositions() would drop it for every device).
 
-    preserved.py   the ops npu preserves through AOTAutograd
-    batch_norm.py  an eval batch norm as a scale and a shift a channel
-    histc.py       histc as aten ops
-    matmul.py      mm, bmm, addmm and baddbmm with a vector on one side as a multiply and a sum, or with a
-                   zero-size axis as zeros
+    preserved.py  the ops npu preserves through AOTAutograd
+    batch_norm.py an eval batch norm as a scale and a shift a channel
+    histc.py      histc as aten ops
+    var_mean.py   a variance and a mean as two sums, the innermost axis first
+    group_norm.py a group norm by its groups' mean and rsqrt written out at every element
+    layer_norm.py a layer norm by the sums of its input and of the squares, in one pass
+    made_once.py  the op that keeps a value in a buffer
+    matmul.py     mm, bmm, addmm and baddbmm with a vector on one side as a multiply and a sum, or with a
+                  zero-size axis as zeros
 """
 
 import functools
@@ -14,14 +18,17 @@ import torch
 from torch._inductor.decomposition import decompositions, fast_random_decomps
 from torch.utils._pytree import tree_leaves
 
-from pytorchsim.frontend.decomposition import batch_norm, histc, matmul, preserved
+from pytorchsim.frontend.decomposition import (
+    batch_norm, group_norm, histc, layer_norm, made_once, matmul, preserved, var_mean)
 
-NPU_DECOMPOSITIONS = {**batch_norm.DECOMPOSITIONS, **histc.DECOMPOSITIONS, **matmul.DECOMPOSITIONS}
+NPU_DECOMPOSITIONS = {**batch_norm.DECOMPOSITIONS, **histc.DECOMPOSITIONS, **matmul.DECOMPOSITIONS,
+                      **group_norm.DECOMPOSITIONS, **layer_norm.DECOMPOSITIONS, **var_mean.DECOMPOSITIONS}
 
 
 def install():
     """Wrap the table's entry of every op npu decomposes or preserves, then drop the table Inductor cached
     without them."""
+    made_once.install()
     for op in dict.fromkeys((*preserved.PRESERVED_OPS, *NPU_DECOMPOSITIONS)):
         upstream_decomposition = decompositions.get(op)
         if getattr(upstream_decomposition, "_dispatches_on_device", False) or (

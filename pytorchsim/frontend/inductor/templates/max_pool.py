@@ -139,8 +139,8 @@ def plan(x, pool):
 
 
 def _tiles(c, oh, ow, taps, size):
-    """The tiles of whole output rows that fit, none worse than another in both the output it pads and its programs,
-    least padded first."""
+    """The tiles of whole output rows that fit, least output computed first (the compiler cuts a block to the output's
+    rows), then fewest programs."""
     lanes = int(config.CONFIG_MACHINE.vector_lanes)
     bw, top = next_power_of_2(ow), next_power_of_2(c)
     by_width = top < lanes // 2 and bw > top
@@ -152,13 +152,9 @@ def _tiles(c, oh, ow, taps, size):
             if m * bc > TRITON_MAX_TENSOR_NUMEL or not fits_scratchpad(tiles):
                 continue
             programs = -(-oh // bh) * -(-c // bc)
-            priced.append(((programs * m * bc, programs), dict(
+            priced.append(((programs * min(bh, oh) * min(bc, c), programs), dict(
                 BLOCK_H=bh, BLOCK_W=bw, BLOCK_C=bc, LANES=[1, lanes, 1] if by_width else [1, 1, lanes])))
-    best = []
-    for (_, programs), tile in sorted(priced, key=lambda p: p[0]):
-        if not best or programs < best[-1][0]:
-            best.append((programs, tile))
-    return [tile for _, tile in best]
+    return [tile for _, tile in sorted(priced, key=lambda p: p[0])]
 
 
 def _ints(values):

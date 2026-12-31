@@ -1,6 +1,6 @@
 """The kernels Inductor generates on an npu of 4 cores (a file in TOGSim's configs), read as source: a grid of at most
 4 programs, the program id decoded first, power-of-two blocks within a lane's scratchpad, a mask where one is over its
-piece; and an mm template's epilogue."""
+piece; and an mm template's epilogue, a pool's tiles."""
 import ast
 import os
 import re
@@ -50,6 +50,17 @@ def _matches(fn, *args):
     with inductor_config.patch(force_disable_caches=True):
         got = torch.compile(fn)(*[a.to("npu:0") for a in args])
     torch.testing.assert_close(got.cpu(), fn(*args))
+
+
+def _constant(source, name):
+    """The integer a kernel's source gives the constant `name`."""
+    return int(re.search(rf"^\s*{name}\b[^=\n]*= *(\d+)", source, re.M).group(1))
+
+
+def _images(n, channels, side):
+    """`n` bf16 images of `channels` x `side` x `side` on npu, channels last."""
+    return torch.randn(n, channels, side, side, dtype=torch.bfloat16, device="npu:0").to(
+        memory_format=torch.channels_last)
 
 
 def _check(source, programs, blocks, masks):
@@ -112,7 +123,13 @@ def test_an_mm_epilogue_loads_a_channel_vector_once_a_column():
     assert "broadcast_to" not in vector and source.count("acc.to(tl.bfloat16)") == 1, source
 
 
+def test_a_max_pool_is_one_program_of_the_rows_it_has():
+    source = _source(lambda x: torch.nn.functional.max_pool2d(x, 3, 2, 1), _images(1, 64, 112))
+    assert _constant(source, "BLOCK_H") == 64, source
+
+
 if __name__ == "__main__":
     test_generated_kernel_axes()
     test_an_mm_epilogue_loads_a_channel_vector_once_a_column()
+    test_a_max_pool_is_one_program_of_the_rows_it_has()
     print("PASS")

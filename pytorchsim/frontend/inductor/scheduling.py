@@ -65,6 +65,8 @@ RESHAPES = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, to
 
 MATMULS = frozenset((torch.ops.aten.mm.default, torch.ops.aten.mm.dtype, torch.ops.aten.addmm.default))
 
+MOVES = memory_space_assignment.FREE_OPS | {"where", "ge", "gt", "le", "lt", "and_", "logical_and", "bitwise_and"}
+
 
 def split(lengths, cores):
     """{prefix: (programs, piece)} of the pointwise axes `lengths`, outermost first: an axis takes
@@ -411,6 +413,13 @@ def _is_dot_input(node):
             and node.get_name() in users[0].get_template_node_or_throw().get_allowed_prologue_inps())
 
 
+def _follows_template(made):
+    """Whether the Pointwise `made` computes on the whole result of a matmul or a convolution."""
+    hint = lambda sizes: math.prod(int(V.graph.sizevars.optimization_hint(n)) for n in sizes)
+    made_by = (V.graph.name_to_buffer.get(dep.name) for dep in made.get_reads())
+    return any(isinstance(x, ir.TemplateBuffer) and hint(x.get_size()) == hint(made.get_size()) for x in made_by)
+
+
 def _launch(kernel):
     """What a call of `kernel` takes and leaves to the graph."""
     _, call_args, _, arg_types = kernel.args.python_argdefs()
@@ -420,8 +429,7 @@ def _launch(kernel):
 
 def _install_own_buffers():
     """Settle what is a buffer where Inductor does, at lowering (what it leaves inlined is no node can_fuse could
-    refuse): is_own_buffer in StorageBox's rule for a value read again, which expand and a graph node of several users
-    ask, and a reduction's conversion to a narrower dtype, which the reduction's kernel writes."""
+    refuse)."""
     from torch._inductor.lowering import lowerings, user_lowerings
 
     convert = torch.ops.prims.convert_element_type.default
@@ -430,10 +438,15 @@ def _install_own_buffers():
     upstream = ir.StorageBox.should_realize_on_reuse
 
     def should_realize_on_reuse(self, users, *, graph_reuse=True):
-        """is_own_buffer on npu, or upstream's answer; graph_reuse is False where expand asks."""
-        own = (users > 1 and ir.get_device_type(self) == "npu"
-               and NpuScheduling.is_own_buffer(self.data, broadcast=not graph_reuse))
-        return own or upstream(self, users, graph_reuse=graph_reuse)
+        """is_own_buffer on npu, or upstream's answer, but for what matmuls alone read, which each computes
+        (_install_prologues, or a graph of its own); graph_reuse is False where expand asks."""
+        own = users > 1 and ir.get_device_type(self) == "npu" and (
+            NpuScheduling.is_own_buffer(self.data, broadcast=not graph_reuse)
+            or V.current_node.graph is V.graph.module.graph
+            and NpuScheduling.is_own_buffer(self.data, broadcast=True) and _follows_template(self.data))
+        if own or not (graph_reuse and ir.get_device_type(self) == "npu" and isinstance(self.data, ir.Pointwise)):
+            return own or upstream(self, users, graph_reuse=graph_reuse)
+        return not _readers(V.current_node) <= MATMULS and upstream(self, users)
 
     def convert_reduction(x, dtype):
         """Upstream's lowering, realized, for a reduction's result in a narrower dtype; else None, upstream's."""
@@ -581,6 +594,25 @@ def _is_transposed(x):
     return False
 
 
+def _install_prologues():
+    """Compute what a matmul reads inside it, as XLA fuses a dot's operands: Inductor would keep out what reads more
+    bytes than it makes or a GPU would compute in fp32. One that several read has a copy in each
+    (compute_dot_operands)."""
+    upstream, fusable = BaseSchedulerNode.can_codegen_in_low_precision, Scheduler.check_prologue_fusion_heuristics_fusable
+
+    def check_prologue_fusion_heuristics_fusable(self, prologue_node, template_node, why):
+        """Yes on npu, else upstream's answer."""
+        return template_node.get_device().type == "npu" or fusable(self, prologue_node, template_node, why)
+
+    def can_codegen_in_low_precision(self):
+        """Yes for such nodes on npu, else upstream's answer."""
+        return all(type(n) is SchedulerNode and not n.is_template() and n.get_device().type == "npu"
+                   and MOVES.issuperset(n._body.op_counts) for n in self.get_nodes()) or upstream(self)
+
+    BaseSchedulerNode.can_codegen_in_low_precision = can_codegen_in_low_precision
+    Scheduler.check_prologue_fusion_heuristics_fusable = check_prologue_fusion_heuristics_fusable
+
+
 def _readers(node):
     """The targets of what reads graph node `node`, through reshapes."""
     return {t for user in node.users for t in (_readers(user) if user.target in RESHAPES else (user.target,))}
@@ -658,6 +690,7 @@ def install():
     _install_own_buffers()
     _install_data_movement()
     _install_concatenations()
+    _install_prologues()
     _install_views()
     _install_loops()
     inductor_config.triton.prefer_nd_tiling = True

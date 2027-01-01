@@ -1,8 +1,10 @@
-"""The epilogue of a template that calls `epilogue_inputs` reads an operand in the axes its index moves along: Inductor
-widens every index and mask to the output tile, which on this machine makes a channel vector a tile of copies, its
-arithmetic done on each. Every other template's epilogue stays as it is."""
+"""A template's epilogue on npu reads an operand in the axes its index moves along: Inductor widens every index and mask
+to the output tile, which on this machine makes a channel vector a tile of copies, its arithmetic done on each. Its own
+convolution templates' stay as they are."""
 
 import sympy
+
+from pytorchsim.frontend.inductor.templates.common import is_npu
 
 
 def install():
@@ -26,7 +28,7 @@ def install():
 
     def get_load_buffer(self, indexing):
         """The template's `epilogue_inputs` for a load under its indices alone, else Inductor's."""
-        if getattr(self, "_npu_loading", False):
+        if self._npu_inputs is not None and getattr(self, "_npu_loading", False):
             used = {str(s) for s in sympy.sympify(indexing.index).free_symbols}
             if used and used <= self._npu_inputs[0]:
                 return self._npu_inputs[1]
@@ -34,7 +36,7 @@ def install():
 
     def load(self, name, index):
         """Inductor's load, its indexing told that it is one."""
-        self._npu_loading = self._npu_inputs is not None
+        self._npu_loading = _takes(self)
         try:
             return upstream_load(self, name, index)
         finally:
@@ -55,7 +57,7 @@ def install():
 
     def store_output(self, *args, **kwargs):
         """Inductor's, the template's sum handed to a fused epilogue as it is, not rounded to the output's dtype."""
-        if self._npu_inputs is None:
+        if not _takes(self):
             return upstream_store(self, *args, **kwargs)
         kept = {k: v for k, v in self.meta.items() if k == "ACC_TYPE"}
         self.meta["ACC_TYPE"] = f"tl.{str(self.output_node.get_dtype()).removeprefix('torch.')}"
@@ -68,6 +70,12 @@ def install():
     TritonTemplateKernel.load, TritonTemplateKernel.indexing = load, indexing
     TritonTemplateKernel.__init__, TritonTemplateKernel.get_load_buffer = __init__, get_load_buffer
     TritonTemplateKernel.epilogue_inputs = epilogue_inputs
+
+
+def _takes(kernel):
+    """Whether the epilogue of the template kernel `kernel` is one of these: npu's, but for Inductor's convolutions."""
+    grid = getattr(kernel.grid_fn, "fn", kernel.grid_fn)
+    return is_npu(kernel.output_node.get_device()) and grid.__module__ != "torch._inductor.kernel.conv"
 
 
 def _bounds(kernel, index):

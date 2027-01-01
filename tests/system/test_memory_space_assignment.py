@@ -63,6 +63,31 @@ def test_a_large_input_comes_in_pieces_and_one_a_kernel_writes_does_not():
     assert sorted(c.start for c in plan.prefetches) == [n * 4 * MIB for n in range(4)], plan
 
 
+def test_of_the_copies_launched_together_the_first_used_goes_first():
+    ks = [Kernel("a", 20e-6, {}, {"t": MIB}), Kernel("b", 2e-6, {"t": MIB, "x": MIB}, {"u": MIB}),
+          Kernel("c", 0, {"u": MIB, "y": 8 * MIB}, {"o": MIB})]
+    vs = [value("x", 1, is_input=True), value("y", 8, is_input=True), value("t", 1), value("u", 1),
+          value("o", 1, is_output=True)]
+    plan = assign(ks, vs, MACHINE)
+    assert list(plan.placed.allocations)[0] == "y", plan
+    assert [(c.name, c.launched, c.used) for c in plan.prefetches] == [("x", 0, 1), ("y", 0, 2)], plan
+
+
+def test_a_kernel_waits_for_the_copy_of_an_input_it_awaits():
+    ks = [Kernel("a", 20e-6, {"x": 8 * MIB, "y": 8 * MIB}, {"o": MIB}, awaited=frozenset("x"))]
+    values = [value("x", 8, is_input=True), value("y", 8, is_input=True), value("o", 1, is_output=True)]
+    plan = assign(ks, values, MACHINE)
+    assert plan.prefetches == [Prefetch("x", 0, 0, 0, 8 * MIB)] and plan.reads == {0: {"x"}}, plan
+
+
+def test_the_scratch_of_a_kernel_takes_room_while_it_runs():
+    for scratch, reads in [({}, {2: {"t"}}), ({"s": 90 * MIB}, {})]:
+        ks = [Kernel("a", 0, {}, {"t": 10 * MIB}), Kernel("b", 0, {}, {}, scratch=scratch),
+              Kernel("c", 0, {"t": 10 * MIB}, {"o": MIB})]
+        plan = assign(ks, [value("t", 10), value("o", 1, is_output=True)], MACHINE)
+        assert plan.reads == reads, plan
+
+
 def test_the_largest_weight_is_resident_and_its_reader_finds_it_on_chip():
     ks = [Kernel("a", 0, {"x": MIB, "w": 8 * MIB}, {"o": MIB})]
     vs = [value("x", 1, is_input=True), value("w", 8, is_input=True, is_weight=True), value("o", 1, is_output=True)]
@@ -172,18 +197,46 @@ def test_a_transpose_flattened_into_an_mm_prologue_uses_dram():
     assert uses == {("out", "dram"), ("in", "dram")}, specs
 
 
-def test_rows_a_tile_passes_use_dram():
+def test_rows_a_tile_passes_state_the_scratchpad():
     def fn(x, w1, w2):
         return torch.relu(x @ w1) @ w2
 
     g = torch.Generator().manual_seed(0)
-    for rows, memory in [(100, "dram"), (64, "scratchpad")]:
+    for rows in (24, 64, 100, 3136):
         x, w1, w2 = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in
                      [(rows, 128), (128, 64), (64, 128)])
         got, specs = _compile(fn, x, w1, w2)
         torch.testing.assert_close(got, fn(x.float(), w1.float(), w2.float()).bfloat16(), rtol=0, atol=0)
         uses = {(a["role"], a["memory"]) for s in specs for a in s["args"] if a["sizes"] == [rows, 64]}
-        assert uses == {("out", memory), ("in", memory)}, (rows, specs)
+        assert uses == {("out", "scratchpad"), ("in", "scratchpad")}, (rows, specs)
+
+
+def test_a_convolution_and_a_pool_state_the_scratchpad():
+    def fn(x, a, b, c):
+        y = torch.relu(torch.conv2d(torch.relu(torch.conv2d(x, a)), b, padding=1))
+        return torch.conv2d(torch.max_pool2d(y, 2), c)
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(1, 64, 14, 14, generator=g).to(memory_format=torch.channels_last)
+    a, b, c = (torch.randn(shape, generator=g) / 32 for shape in [(128, 64, 1, 1), (128, 128, 3, 3), (64, 128, 1, 1)])
+    got, specs = _compile(fn, *(t.bfloat16() for t in (x, a, b, c)))
+    torch.testing.assert_close(got.float(), fn(*(t.bfloat16().float() for t in (x, a, b, c))), rtol=5e-2, atol=5e-2)
+    images = [a for s in specs for a in s["args"] if a["sizes"] in ([1, 128, 14, 14], [1, 7, 7, 128])]
+    assert [(a["role"], a["memory"]) for a in images] == [("out", "scratchpad"), ("in", "scratchpad")] * 3, specs
+
+
+def test_what_a_contiguous_convolution_writes_in_another_order_is_in_dram():
+    def fn(x, a, b):
+        y = torch.relu(torch.conv2d(x, a))
+        return torch.conv2d(y, b, padding=1) + y
+
+    g = torch.Generator().manual_seed(0)
+    x, a, b = (torch.randn(shape, generator=g) / 16 for shape in [(1, 64, 16, 16), (32, 64, 1, 1), (32, 32, 3, 3)])
+    with inductor_config.patch(layout_optimization=False):
+        got, specs = _compile(fn, *(t.bfloat16() for t in (x, a, b)))
+    torch.testing.assert_close(got.float(), fn(*(t.bfloat16().float() for t in (x, a, b))), rtol=5e-2, atol=5e-2)
+    turned = {(a["role"], a["memory"]) for s in specs for a in s["args"] if a["strides"] == [8192, 1, 512, 32]}
+    assert turned == {("out", "dram"), ("in", "dram")}, specs
 
 
 def test_halves_of_rows_swapped_as_a_rotary_embedding_does():

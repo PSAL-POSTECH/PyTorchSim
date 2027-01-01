@@ -2,7 +2,7 @@
 kernel of its own, launched with the one config its plan picks, or aten ops it computes on the device; and the
 scratchpad budget kernels fit."""
 
-from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL
+from triton.language.core import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
 from pytorchsim.backend.compiler_bridge import compiler_contract

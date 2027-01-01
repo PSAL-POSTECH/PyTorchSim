@@ -7,8 +7,9 @@ from torch._inductor import ir
 from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate, autotune_select_algorithm
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.memory_space_assignment import IN_DRAM
 from pytorchsim.frontend.inductor.templates.common import (
-    TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, offered)
+    TRITON_MAX_TENSOR_NUMEL, fits_scratchpad, next_power_of_2, of_one_channel, offered)
 from pytorchsim.frontend.inductor.templates.conv_channels_last import INDEX_VECTORS, MAX_LOADS, is_channels_last
 
 logger = config.setup_logger()
@@ -87,7 +88,10 @@ def lower(append, x, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=
         append(choices, input_nodes=[x], layout=layout, num_stages=1, num_warps=1,
                **{k: v for k, v in pool.items() if k != "OUT"}, **tile)
     out, _ = autotune_select_algorithm("max_pool2d", choices, [x], layout)
-    return L[aten.permute](out, [0, 3, 1, 2]) if tiles[0]["CHANNELS_LAST"] else out
+    if not tiles[0]["CHANNELS_LAST"]:
+        return out
+    out.get_defining_op().annotations[IN_DRAM] = of_one_channel((x, x.get_size()[1]), (out, x.get_size()[1]))
+    return L[aten.permute](out, [0, 3, 1, 2])
 
 
 def _pool(x, kernel_size, stride, padding, dilation, ceil_mode):
@@ -135,8 +139,8 @@ def plan(x, pool):
 
 
 def _tiles(c, oh, ow, taps, size):
-    """The tiles of whole output rows that fit, none worse than another in both the output it pads and its programs,
-    least padded first."""
+    """The tiles of whole output rows that fit, least output computed first (the compiler cuts a block to the output's
+    rows), then fewest programs."""
     lanes = int(config.CONFIG_MACHINE.vector_lanes)
     bw, top = next_power_of_2(ow), next_power_of_2(c)
     by_width = top < lanes // 2 and bw > top
@@ -148,13 +152,9 @@ def _tiles(c, oh, ow, taps, size):
             if m * bc > TRITON_MAX_TENSOR_NUMEL or not fits_scratchpad(tiles):
                 continue
             programs = -(-oh // bh) * -(-c // bc)
-            priced.append(((programs * m * bc, programs), dict(
+            priced.append(((programs * min(bh, oh) * min(bc, c), programs), dict(
                 BLOCK_H=bh, BLOCK_W=bw, BLOCK_C=bc, LANES=[1, lanes, 1] if by_width else [1, 1, lanes])))
-    best = []
-    for (_, programs), tile in sorted(priced, key=lambda p: p[0]):
-        if not best or programs < best[-1][0]:
-            best.append((programs, tile))
-    return [tile for _, tile in best]
+    return [tile for _, tile in sorted(priced, key=lambda p: p[0])]
 
 
 def _ints(values):

@@ -1,6 +1,6 @@
 """The channels-last conv2d template (templates/conv_channels_last.py) against the CPU: kernels, strides and paddings
-that put zero, one or several border columns on either side, batches, bias and a fused epilogue in bf16; and the
-convolutions it leaves to Inductor's template, one of several programs with a fused epilogue among them."""
+that put zero, one or several border columns on either side, batches, bias, both memory formats and a fused epilogue
+in bf16; and the convolutions it leaves to Inductor's, one of several programs with a fused epilogue among them."""
 import copy
 import os
 import sys
@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspa
 from result_check import check_result
 
 
-def run_conv(device, name, taken, x, conv, *after):
+def run_conv(device, name, taken, x, conv, *after, fmt=torch.channels_last):
     """`conv` and the modules `after` it on an input of shape `x`, compiled for npu against float32 on the CPU, and
     whether the template took it (`taken`)."""
     from pytorchsim.frontend.inductor.templates import conv_channels_last
@@ -20,16 +20,15 @@ def run_conv(device, name, taken, x, conv, *after):
     data = torch.randn(x).to(torch.bfloat16)
     with torch.no_grad():
         want = copy.deepcopy(model).to(torch.bfloat16).float()(data.float())
-        routes, append = [], conv_channels_last.append_choices
-        conv_channels_last.append_choices = lambda *a, **k: routes.append(append(*a, **k)) or routes[-1]
+        routes, lower = [], conv_channels_last.lower
+        conv_channels_last.lower = lambda *a, **k: routes.append(lower(*a, **k)) or routes[-1]
         try:
-            model = model.to(torch.bfloat16).to(device, memory_format=torch.channels_last)
-            got = torch.compile(model, dynamic=False)(data.to(device, memory_format=torch.channels_last)).cpu().float()
+            model = model.to(torch.bfloat16).to(device, memory_format=fmt)
+            got = torch.compile(model, dynamic=False)(data.to(device, memory_format=fmt)).cpu().float()
         finally:
-            conv_channels_last.append_choices = append
-    print(f"{name}: the template took it: {routes}")
+            conv_channels_last.lower = lower
     check_result(name, got, want, rtol=2e-2, atol=2e-2)
-    check_result(f"{name} route", torch.tensor([bool(routes) and all(routes)]), torch.tensor([taken]))
+    check_result(f"{name} route", torch.tensor([bool(routes) and routes[-1] is not None]), torch.tensor([taken]))
 
 
 conv = torch.nn.Conv2d
@@ -55,6 +54,8 @@ CASES = [
 def test_conv_channels_last(device, cases=CASES):
     for name, taken, x, modules in cases:
         run_conv(device, name, taken, x, *modules)
+    run_conv(device, "3x3, channels first", True, (1, 64, 14, 14), conv(64, 64, 3, padding=1),
+             fmt=torch.contiguous_format)
 
 
 def test_epilogue_of_inductors_template(device):

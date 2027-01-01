@@ -21,14 +21,14 @@ def _prefetch_kernel(x_ptr, o_ptr, FIRST: tl.constexpr, ROWS: tl.constexpr, COLU
     column = tl.arange(0, COLUMN_BLOCK)[None, :]
     for start in range(0, ROWS, ROW_BLOCK):
         row = start + tl.arange(0, ROW_BLOCK)[:, None]
-        at, live = FIRST + row * STRIDE + column, column < COLUMNS
+        at, live = FIRST + row * STRIDE + column, (row < ROWS) & (column < COLUMNS)
         tl.store(o_ptr + at, tl.load(x_ptr + at, mask=live), mask=live)
 
 
 def launch(wrapper, name, start=0, size=None, **launched):
     """Write the launch that copies graph input `name`, or its `size` bytes from byte `start` on (whole rows, or a part
     of an only row), launched as generate_kernel_call's `launched` says: one program, in the largest blocks of whole
-    rows a lane's scratchpad budget holds, a power of two that divides them."""
+    rows a lane's scratchpad budget holds."""
     buffer = ir.InputsKernel.unwrap_storage_for_input(V.graph.get_buffer(name))
     machine, layout = config.CONFIG_MACHINE, buffer.get_layout()
     at, itemsize = memory_space_assignment.slot_layout(name), layout.dtype.itemsize
@@ -37,7 +37,7 @@ def launch(wrapper, name, start=0, size=None, **launched):
     rows, columns = (1, count) if at.rows == 1 else (count // at.columns, at.columns)
     room = min(machine.spad_budget // itemsize * machine.vector_lanes, TRITON_MAX_TENSOR_NUMEL)
     column_block = next_power_of_2(columns)
-    row_block = min(rows & -rows, last_power_of_2(max(room // column_block, 1)))
+    row_block = min(next_power_of_2(rows), last_power_of_2(max(room // column_block, 1)))
     args = [tensor_arg("in", layout), tensor_arg("out", layout, memory_space_assignment.SCRATCHPAD)]
     spec = options(args, (1, 1, 1), ["z", "y", "x"], True)
     tensors = {"x_ptr": buffer, "o_ptr": buffer}

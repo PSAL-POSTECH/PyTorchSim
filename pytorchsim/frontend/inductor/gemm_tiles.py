@@ -8,8 +8,8 @@ from torch._inductor.runtime.runtime_utils import ceildiv, next_power_of_2
 from pytorchsim import config
 
 
-def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes):
-    """Every (tile_M, tile_N, tile_K) whose A, B and C are blocks Triton accepts and fit the machine's
+def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes, most=TRITON_MAX_TENSOR_NUMEL):
+    """Every (tile_M, tile_N, tile_K) whose A, B and C are blocks of at most `most` elements and fit the machine's
     spad_budget, largest first. Each side is a lane multiple times a power of two (TTGIR's layouts
     need them), the tail masked."""
     lanes = int(config.CONFIG_MACHINE.vector_lanes)
@@ -33,14 +33,14 @@ def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes):
                 used = (tm * tk + tk * tn) * precision_bytes + tm * tn * c_bytes
                 used_per_lane = ((per_lane(tk, tn) + per_lane(tm, tk)) * precision_bytes
                                  + per_lane(tm, tn) * c_bytes)
-                if (max(tm * tk, tk * tn, tm * tn) <= TRITON_MAX_TENSOR_NUMEL
+                if (max(tm * tk, tk * tn, tm * tn) <= most
                         and used < max_spad and used_per_lane < max_spad_per_lane):
                     tiles.append((used, (tm, tn, tk)))
     tiles.sort(key=lambda x: x[0], reverse=True)
     return [t for _, t in tiles]
 
 
-def gemm_tiles(m, n, k, dtype_size, bias=False):
+def gemm_tiles(m, n, k, dtype_size, bias=False, most=TRITON_MAX_TENSOR_NUMEL):
     """This machine's mm tiles for [m, k] @ [k, n] as GemmConfigs: per (tile_M, tile_N) the largest tile_K,
     ordered by gemm_tile_cost. C is held twice when stored at another width than summed at (fp32 halves), once in
     int32 for int8 operands; an addmm's bias is a C-sized tile more."""
@@ -48,7 +48,7 @@ def gemm_tiles(m, n, k, dtype_size, bias=False):
     c_bytes = {1: 4, 2: 4 + 2}.get(size, size) + (size if bias else 0)
     m, n, k = int(m), int(n), int(k)
     best = {}
-    for t in gemm_tile_candidates(m, n, k, c_bytes, size):
+    for t in gemm_tile_candidates(m, n, k, c_bytes, size, most):
         if t[2] > best.get(t[:2], (0, 0, 0))[2]:
             best[t[:2]] = t
     tiles = sorted(best.values(), key=lambda t: gemm_tile_cost(m, n, k, *t))

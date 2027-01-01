@@ -1,8 +1,6 @@
-"""The Triton kernels Inductor generates on an npu of 4 cores, read as source: a fixed grid of at most 4 programs,
-the program id decoded before the first access, no // or % but in that decode, power-of-two blocks, a mask where a
-block is over its piece; blocks of a large broadcast held within a lane's scratchpad, compiled and checked against
-cpu. The 4-core machine file sits in TOGSim's configs, where its DRAM config resolves; Inductor's cached device
-properties are dropped around the swap."""
+"""The kernels Inductor generates on an npu of 4 cores (a file in TOGSim's configs), read as source: a grid of at most
+4 programs, the program id decoded first, power-of-two blocks within a lane's scratchpad, a mask where one is over its
+piece; and an mm template's epilogue, a pool's and a convolution's tiles, the lanes on a copy's long axis."""
 import ast
 import os
 import re
@@ -15,6 +13,7 @@ sys.path.insert(0, os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim
 
 import torch
 import torch._dynamo
+from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
 from torch._inductor.async_compile import AsyncCompile
 from torch._inductor.runtime.hints import DeviceProperties
@@ -52,6 +51,23 @@ def _matches(fn, *args):
     with inductor_config.patch(force_disable_caches=True):
         got = torch.compile(fn)(*[a.to("npu:0") for a in args])
     torch.testing.assert_close(got.cpu(), fn(*args))
+
+
+def _loops(source):
+    """The lengths of a pointwise kernel's axes, outermost first."""
+    said = dict(re.findall(r"^    ([xyz])numel = (\d+)$", source, re.M))
+    return [int(said[p]) for p in "zyx" if p in said]
+
+
+def _constant(source, name):
+    """The integer a kernel's source gives the constant `name`."""
+    return int(re.search(rf"^\s*{name}\b[^=\n]*= *(\d+)", source, re.M).group(1))
+
+
+def _images(n, channels, side):
+    """`n` bf16 images of `channels` x `side` x `side` on npu, channels last."""
+    return torch.randn(n, channels, side, side, dtype=torch.bfloat16, device="npu:0").to(
+        memory_format=torch.channels_last)
 
 
 def _check(source, programs, blocks, masks):
@@ -98,6 +114,10 @@ def test_generated_kernel_axes():
         _check(_source(add, *[a.to(device) for a in wide]), 4, {"YBLOCK": 1, "XBLOCK": 524288},
                ["yoffset = tl.program_id(0) * 1", "xmask = xindex < xnumel"])
         _matches(add, *wide)
+        image = torch.randn(1, 3, 600, 200)
+        last = lambda x: x.contiguous(memory_format=torch.channels_last)
+        assert _loops(_source(last, image.to(device))) == [600 * 200, 3]
+        _matches(last, image)
     finally:
         os.remove(four)
         if said is None:
@@ -107,6 +127,46 @@ def test_generated_kernel_axes():
         DeviceProperties.create.cache_clear()
 
 
+def test_an_mm_epilogue_loads_a_channel_vector_once_a_column():
+    r = lambda *shape: torch.randn(*shape, dtype=torch.bfloat16, device="npu:0")
+    source = _source(lambda x, w, v: (x @ w) * v, r(64, 128), r(128, 256), r(256))
+    vector, = [line for line in source.splitlines() if "tl.load(in_ptr" in line]
+    assert "broadcast_to" not in vector and source.count("acc.to(tl.bfloat16)") == 1, source
+
+
+def test_inductor_caches_a_graph_on_npu():
+    torch._dynamo.reset()
+    counters.clear()
+    torch.compile(lambda x: x * 2)(torch.randn(128, device="npu:0"))
+    assert not counters["inductor"]["fxgraph_cache_bypass"], counters["inductor"]
+
+
+def test_a_max_pool_is_one_program_of_the_rows_it_has():
+    source = _source(lambda x: torch.nn.functional.max_pool2d(x, 3, 2, 1), _images(1, 64, 112))
+    assert _constant(source, "BLOCK_H") == 64, source
+
+
+def _convolution(channels, kernel):
+    """A bf16 convolution on npu of `channels` to as many, whose graph holds its weights in the order it reads."""
+    conv = torch.nn.Conv2d(channels, channels, kernel, padding=kernel // 2, bias=False)
+    return conv.to(torch.bfloat16).to("npu:0").requires_grad_(False).eval()
+
+
+def test_a_convolution_of_wide_channels_is_a_dot_a_tap():
+    source = _source(_convolution(64, 3), _images(1, 64, 56))
+    assert source.count("tl.dot(") == 9, source
+
+
+def test_a_convolution_of_several_images_is_one_tile_of_all_their_pixels():
+    source = _source(_convolution(64, 1), _images(8, 64, 56))
+    assert _constant(source, "BLOCK_M") >= 8 * 56 * 56, source
+
+
 if __name__ == "__main__":
     test_generated_kernel_axes()
+    test_an_mm_epilogue_loads_a_channel_vector_once_a_column()
+    test_inductor_caches_a_graph_on_npu()
+    test_a_max_pool_is_one_program_of_the_rows_it_has()
+    test_a_convolution_of_wide_channels_is_a_dot_a_tap()
+    test_a_convolution_of_several_images_is_one_tile_of_all_their_pixels()
     print("PASS")

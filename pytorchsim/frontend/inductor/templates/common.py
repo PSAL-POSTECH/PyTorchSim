@@ -1,8 +1,8 @@
 """What the npu's own templates share: the device tests, how many tiles one is offered, the scratchpad budget."""
 
 import torch
-from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL  # noqa: F401
 from torch._inductor.runtime.runtime_utils import next_power_of_2  # noqa: F401
+from triton.language.core import TRITON_MAX_TENSOR_NUMEL  # noqa: F401
 
 from pytorchsim import config
 
@@ -34,6 +34,12 @@ def tog_takes_masked_rows():
     from pytorchsim.backend import compiler_bridge
     contract = compiler_bridge.compiler_contract("kernel_object")
     return not config.pytorchsim_timing_mode or bool(getattr(contract, "TOG_MASKED_ROWS", False))
+
+
+def of_one_channel(*images):
+    """The names of those of a template's `images` [(node, its channels)] of one channel: a slot's lanes hold an image's
+    channels, or its columns where it has but one, which no tile of such a template takes."""
+    return tuple(node.get_name() for node, channels in images if channels == 1)
 
 
 def with_spec(template, append):

@@ -25,12 +25,16 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
         return NpuWrapperCodegen()
 
     def write_args(self, input_names):
-        """Unpack the inputs as Inductor does, the weights the graph was compiled for laid out so (weight_layout)."""
+        """Unpack the inputs as Inductor does, those the graph was compiled for laid out or folded (weight_layout)."""
         super().write_args(input_names)
         meta = getattr(getattr(V.graph, "module", None), "meta", {})
-        lines = [f"{input_names[i]} = channels_last({input_names[i]})" for i in meta.get(weight_layout.META, ())]
+        lines = [f"{input_names[i]} = laid_out({input_names[i]}, {order})"
+                 for i, order in meta.get(weight_layout.META, {}).items()]
         if lines:
-            lines.insert(0, "from pytorchsim.frontend.inductor.weight_layout import channels_last")
+            lines.insert(0, "from pytorchsim.frontend.inductor.weight_layout import laid_out")
+        if folded := meta.get(weight_layout.FOLDED):
+            lines.append("from pytorchsim.frontend.inductor.fold import Fold, folded, spread")
+            lines += [f"{input_names[i]} = {copy}({input_names[i]}, {fold})" for i, (copy, fold) in folded.items()]
         for line in lines:
             self.prefix.writeline(line)
 

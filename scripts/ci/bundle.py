@@ -95,9 +95,9 @@ HID, HQ, HKV, E, TOPK, FF = 2048, 32, 4, 128, 8, 768
 EPS, THETA = 1e-6, 1e6
 
 
-def rmsnorm(x, w):
+def rmsnorm(x, w, eps=EPS):
     xf = x.float()
-    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()).to(x.dtype)
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(x.dtype)
 
 
 def rope(x, cos, sin):
@@ -305,6 +305,97 @@ def _dense_qwen_layer(section, name, T, S):
     return _dense_layer(name, T, S) if section == "layer" else _dense_op(name, T, S)
 
 
+#: Llama-3.1-70B's decoder layer as validation/llama31_70b measured it (tpu-perf-archive harness/llama70b_vllm, after
+#: tpu-inference's models/jax/llama3.py): its config, the tokens of a KV cache page, and its matmuls' weights.
+L70_HID, L70_HQ, L70_HKV, L70_FF, L70_PAGE = 8192, 64, 8, 28672, 16
+L70_WEIGHTS = {"q_proj": (L70_HID, L70_HQ * HEAD_DIM), "k_proj": (L70_HID, L70_HKV * HEAD_DIM),
+               "v_proj": (L70_HID, L70_HKV * HEAD_DIM), "o_proj": (L70_HQ * HEAD_DIM, L70_HID),
+               "gate_proj": (L70_HID, L70_FF), "up_proj": (L70_HID, L70_FF), "down_proj": (L70_FF, L70_HID)}
+
+
+def _llama_weights(*names):
+    """The weights of the matmuls `names`, unwritten: no kernel's code depends on them, and the layer's take 1.7 GB."""
+    return [torch.empty(L70_WEIGHTS[n], dtype=torch.bfloat16, device="npu:0") for n in names]
+
+
+def _llama_timescale():
+    """Llama 3.1's inverse frequencies: Llama 3's, those of waves over 8192 tokens 8 times lower."""
+    f = 1.0 / (5e5 ** (torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM))
+    smooth = ((8192 * f / (2 * math.pi) - 1) / 3).clamp(0, 1)
+    return (1 - smooth) * f / 8 + smooth * f
+
+
+def _llama_rope(x, pos, timescale):
+    """x [T, H, 128] rotated to its positions, whose sines and cosines the graph computes."""
+    a = pos.float()[:, None, None] * timescale
+    s, c = a.sin(), a.cos()
+    x1, x2 = x[..., :HEAD_DIM // 2].float(), x[..., HEAD_DIM // 2:].float()
+    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], -1).to(x.dtype)
+
+
+def _llama_attention(q, k, v, cache, lens, table):
+    """Attention over a prompt of T tokens: q [T, 64, 128], k and v [T, 8, 128] brought to the kernel's layout, and its
+    result, [8, T, 8, 128], seen as [T, 8, 8, 128]."""
+    T = q.shape[0]
+    q = q.view(T, L70_HKV, L70_HQ // L70_HKV, HEAD_DIM).permute(1, 0, 2, 3).contiguous()
+    kv = torch.cat([k, v], -1).view(T, 2 * L70_HKV, HEAD_DIM)
+    return rpa_prefill(q, kv, cache, lens, table, HEAD_DIM ** -0.5).permute(1, 0, 2, 3)
+
+
+def _llama_layer(name, T, S):
+    """Llama-3.1-70B's decoder layer as vLLM TPU writes it: a prompt of S tokens from an empty cache, or (decode) a step
+    of T whose first token is live, over S. In prefill_weight_copies q, k and v's weights are [in, heads, 128] and each
+    is copied to another layout ahead of its matmul, as in the measured step; in prefill they are matrices."""
+    def matmul(x, w):
+        return x @ (w if w.dim() == 2 else w.permute(1, 2, 0).contiguous().view(-1, L70_HID).t())
+
+    def decode(q, k, v, cache, lens, table):
+        a = rpa_decode(q[:1], k[:1], v[:1], cache, lens, table, HEAD_DIM ** -0.5, None, None)
+        return torch.slice_scatter(q, a, 0, 0, 1)
+
+    def run(x, pos, cache, lens, table, timescale, ln1, ln2, *rest):
+        W = dict(zip(L70_WEIGHTS, rest))
+        h = rmsnorm(x, ln1, 1e-5)
+        q = _llama_rope(matmul(h, W["q_proj"]).view(T, L70_HQ, HEAD_DIM), pos, timescale)
+        k = _llama_rope(matmul(h, W["k_proj"]).view(T, L70_HKV, HEAD_DIM), pos, timescale)
+        v = matmul(h, W["v_proj"]).view(T, L70_HKV, HEAD_DIM)
+        a = (decode if name == "decode" else _llama_attention)(q, k, v, cache, lens, table)
+        x = a.reshape(T, L70_HQ * HEAD_DIM) @ W["o_proj"] + x
+        h = rmsnorm(x, ln2, 1e-5)
+        return x + (torch.nn.functional.silu(h @ W["gate_proj"]) * (h @ W["up_proj"])) @ W["down_proj"]
+
+    def make(g):
+        live, pages = 1 if name == "decode" else T, S // L70_PAGE
+        pos = torch.zeros(T, dtype=torch.int32)
+        pos[:live] = torch.arange(S - live, S, dtype=torch.int32)
+        x, cache = randn((T, L70_HID), (pages, L70_PAGE, 2 * L70_HKV, HEAD_DIM))(g)
+        norms = [w + 1 for w in randn((L70_HID,), (L70_HID,), scale=0.1)(g)]
+        W = _llama_weights(*L70_WEIGHTS)
+        if name == "prefill_weight_copies":
+            W[:3] = [w.view(L70_HID, -1, HEAD_DIM) for w in W[:3]]
+        return [x, pos, cache, torch.tensor([S], dtype=torch.int32),
+                torch.randperm(pages, generator=g).to(torch.int32), _llama_timescale()] + norms + W
+    return run, make
+
+
+def _llama_op(name, T):
+    """One piece of the layer alone for a prompt of T tokens: attention from q, k and v; o_proj as the layer has it,
+    from the attention kernel's result to the residual; any other projection of a matrix."""
+    if name == "attn_prefill":
+        return (lambda *xs: _llama_attention(*xs).reshape(T, L70_HQ, HEAD_DIM), lambda g: randn(
+            (T, L70_HQ, HEAD_DIM), (T, L70_HKV, HEAD_DIM), (T, L70_HKV, HEAD_DIM),
+            (T // L70_PAGE, L70_PAGE, 2 * L70_HKV, HEAD_DIM))(g) + [
+                torch.tensor([T], dtype=torch.int32), torch.randperm(T // L70_PAGE, generator=g).to(torch.int32)])
+    if name == "o_proj":
+        return (lambda a, x, w: a.permute(1, 0, 2, 3).reshape(T, L70_HQ * HEAD_DIM) @ w + x, lambda g: randn(
+            (L70_HKV, T, L70_HQ // L70_HKV, HEAD_DIM), (T, L70_HID))(g) + _llama_weights(name))
+    return torch.matmul, lambda g: randn((T, L70_WEIGHTS[name][0]))(g) + _llama_weights(name)
+
+
+def _llama(section, name, T, S):
+    return _llama_layer(name, T, S) if section == "layer" else _llama_op(name, T)
+
+
 @functools.cache
 def _resnet50_model():
     """torchvision's ResNet-50 for inference in bf16, its weights drawn."""
@@ -370,6 +461,8 @@ SUITES = [
      lambda d: _qwen_layer(**d)),
     ("qwen3_8b", "tpu_v6e_qwen3_8b_layer_torchxla.csv", ("section", "name", "T", "S"), None,
      lambda d: _dense_qwen_layer(**d)),
+    ("llama31_70b", "tpu_v6e_llama31_70b_layer_jax.csv", ("section", "name", "T", "S"), None,
+     lambda d: _llama(**d)),
     ("resnet50", "tpu_v6e_resnet50_jax.csv", ("images",), None,
      lambda d: _resnet50(**d)),
     ("quant", "tpu_v6e_w8a8_jax.csv", ("program", "M", "K", "N"), None,
@@ -445,7 +538,7 @@ def launch_values(manifest, meta, args):
 
 def record_launches():
     """Put a recorder between PTB's driver and the launcher: each launch that is not an Inductor benchmark is
-    appended to LAUNCHED with its manifest, workdir and launch values, then runs as it would."""
+    appended to LAUNCHED with its manifest, workdir and launch values, then runs as it would and leaves no tensors."""
     run = launcher.run_launch
 
     def record(binary, kernel_object, grid, args, artifacts=None):
@@ -457,7 +550,10 @@ def record_launches():
                              "workdir": launcher._get_workdir(binary, kernel_object, manifest, artifacts),
                              "values": launch_values(manifest, meta, args_by_value),
                              "tuner": RUNNING[-1]})
-        return run(binary, kernel_object, grid, args, artifacts=artifacts)
+        result = run(binary, kernel_object, grid, args, artifacts=artifacts)
+        if getattr(launcher._MEASURED, "cycles", None) is None:
+            contract.remove_launch_dir(LAUNCHED[-1]["workdir"])
+        return result
     launcher.run_launch = record
     from triton.backends.pytorchsim.driver import set_launcher
     set_launcher(record)
@@ -596,8 +692,6 @@ def capture(name, fn, make, out):
             copy_kernel(launch, os.path.join(out, name, d))
             variants.append((launch["values"], d))
         launches.append({"kernel": kernel, "dir": d})
-    for workdir in kept:
-        contract.remove_launch_dir(workdir)
     return launches
 
 

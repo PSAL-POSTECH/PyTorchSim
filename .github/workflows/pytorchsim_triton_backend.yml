@@ -28,8 +28,7 @@ on:
       - 'scripts/ci/ghcr_manifest_code.sh'
       - 'scripts/ci/triton_route_*'
       - '.github/workflows/pytorchsim_triton_backend.yml'
-  pull_request:
-    branches: [ "pytorchsim-triton-backend", "validation/**" ]  # the second: a pull request that stands on another
+  pull_request:  # into any branch, so one that stands on another runs too
     paths: *route_paths
   workflow_dispatch:
     inputs:

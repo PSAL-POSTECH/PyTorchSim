@@ -25,6 +25,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -32,7 +33,7 @@ import joblib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from pytorchsim import contract  # noqa: E402
+from pytorchsim.backend import compiler_bridge  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 PASSING = os.path.join(HERE, "triton_route_passing.txt")
 
@@ -43,16 +44,6 @@ MEMORY_GB = {"tests/models/Llama/test_llama4.py": 24, "tests/models/Mixtral8x7B/
 LOG_LINES = 200
 #: The limit when the container has none of its own: what the runner's job asks for.
 DEFAULT_MEMORY_GB = 64
-
-#: Each step and the IR file it writes last. A kernel stopped in the first step whose file is missing.
-STAGES = [
-    ("01-ttir.mlir",        "1 triton-compile: frontend"),
-    ("07-regularized.mlir", "1 triton-compile: TTGIR -> linalg"),
-    ("08-transformed.mlir", "2 torchsim-compile: transform"),
-    ("10-lowered.mlir",     "2 torchsim-compile: lower (DMA, lanes, spad)"),
-]
-#: The steps after those, finished when the manifest (kernel.json) names their output.
-OUTPUTS = [("elf", "2 torchsim-compile: binary"), ("tog_so", "TOG")]
 
 #: First match wins. Each bucket names the layer that owns the fix.
 BUCKETS = [
@@ -69,6 +60,9 @@ BUCKETS = [
     ("wrong_values",   r"VALUES WRONG|allclose|Test Failed"),
     ("timeout",        r"^__timeout__$"),
 ]
+
+#: What a TOGSim session prints as it closes (pytorchsim/simulator/timing/session.py): last, the program's cycles.
+CYCLES = re.compile(r"^\[TOGSim\] (?:session simulated|program): ([1-9]\d*) cycles", re.M)
 
 #: Lines torch prints alongside an error that are not the error.
 NOISE = re.compile(
@@ -133,14 +127,21 @@ def write_allowlist(tests, path=PASSING):
     return [t for t in old if t not in set(tests)]
 
 
+def previous(path, what):
+    """{test: its `what`} of a previous run's results.json, less the tests without; empty when it cannot be read."""
+    try:
+        with open(path) as f:
+            return {r["test"]: r[what] for r in json.load(f) if r.get(what)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"{path}: {e!r}; going on without it")
+        return {}
+
+
 def longest_first(tests, path):
     """Order by a previous run's results.json: longest first, a test it has not
     seen before those, ties by path. Path order when it cannot be read."""
-    try:
-        with open(path) as f:
-            prev = {r["test"]: float(r["seconds"]) for r in json.load(f)}
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        print(f"--order-from {path}: {e!r}; keeping path order")
+    prev = previous(path, "seconds")
+    if not prev:
         return tests
     known = sum(t in prev for t in tests)
     print(f"--order-from {path}: longest first, {known} of {len(tests)} tests "
@@ -206,52 +207,29 @@ def first_error(output):
     return ""
 
 
-def stopped_in(workdir, timing):
-    """The step the kernel in `workdir` did not finish, or None when it finished all the run asks for.
-    The compiler starts stage.log, so without one the kernel never reached it."""
-    if not os.path.isfile(os.path.join(workdir, "stage.log")):
-        return "0 kernel generated, not accepted"
-    for fname, label in STAGES:
-        if not os.path.isfile(os.path.join(workdir, fname)):
-            return label
-    for kind, label in OUTPUTS[:None if timing else 1]:
-        try:
-            done = contract.artifact(workdir, kind)
-        except contract.KernelObjectMismatch:
-            done = None
-        if done is None:
-            return label
-    return None
+def stopped_at(launched, compiles, timed_out):
+    """(where a failed test stopped, the directory of the compile it stopped in or None). `launched`: the kernels that
+    ran, each compiled whole; `compiles`: the directories the compiler left, which it removes when a compile succeeds.
+    The stage is the one the compiler's own failure record names; a compile that was killed leaves none."""
+    late = "timed out " if timed_out else ""
+    if compiles:
+        last = max(compiles, key=os.path.getmtime)
+        said = compiler_bridge.compiler_contract("failure").read(last) or {}
+        why = said.get("reason") or said.get("kind")
+        return f"{late}in the compiler" + (f": {said['stage']} ({why})" if said else ""), last
+    return late + ("after a kernel was compiled" if launched else "before any kernel was compiled"), None
 
 
-def failed_kernel(workdirs, timing, timed_out):
-    """(stage, workdir) of a failed test: the kernel whose compile did not finish, the last one
-    touched if several did not. No workdir when every kernel finished: the failure came after them.
-    """
-    unfinished = sorted((wd for wd in workdirs if stopped_in(wd, timing)),
-                        key=os.path.getmtime)
-    wd = unfinished[-1] if unfinished else None
-    if timed_out:
-        return (f"timed out in {stopped_in(wd, timing)}" if wd else "timed out"), wd
-    if wd:
-        return stopped_in(wd, timing), wd
-    return ("3 compiled, failed after the compiler" if workdirs
-            else "0 nothing emitted"), None
-
-
-def collect(test, dump_dir, out_root, output, bucket, stage, workdir):
-    """One directory per failing test: the kernel, the last IR, the error."""
+def collect(test, out_root, output, bucket, stage, compiled_in):
+    """One directory per failing test: the error, and all the compile it stopped in left (`compiled_in`)."""
     dest = os.path.join(out_root, _slug(test))
     os.makedirs(dest, exist_ok=True)
     with open(os.path.join(dest, "error.txt"), "w") as f:
         f.write(f"test:   {test}\nbucket: {bucket}\nstage:  {stage}\n\n")
         f.write("\n".join(output.strip().splitlines()[-60:]))
-    if workdir:
-        # The kernel to hand over, and the IR saying where it stopped.
-        for name in ("kernel.py", "stage.log", *(s[0] for s in STAGES)):
-            src = os.path.join(workdir, name)
-            if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(dest, name))
+    if compiled_in:
+        kernel = shutil.copytree(compiled_in, os.path.join(dest, "kernel"))
+        os.chmod(kernel, 0o755)  # the compiler's is its user's alone, and CI uploads this as another
     return dest
 
 
@@ -261,9 +239,12 @@ def run_one(test, timeout, artifacts, scratch):
     dump = os.path.join(scratch, _slug(test))
     shutil.rmtree(dump, ignore_errors=True)
     os.makedirs(dump, exist_ok=True)
-    env = dict(os.environ, TORCHSIM_DUMP_PATH=dump)
+    # The compiler works in a directory of its own under TMPDIR, and leaves it there when it fails.
+    tmp = tempfile.mkdtemp(prefix="sweep-")
+    env = dict(os.environ, TORCHSIM_DUMP_PATH=dump, TMPDIR=tmp, PYTORCHSIM_KEEP_WORKDIR="0")
     # What this sweep checks is values, so it does not pay for cycles (mobilenet_v2 does not
-    # finish inside 1800s with timing on). A caller that wants cycles sets TORCHSIM_TIMING_MODE.
+    # finish inside 1800s with timing on). A caller that wants cycles sets TORCHSIM_TIMING_MODE,
+    # and a test that is there for its cycles sets it itself.
     env.setdefault("TORCHSIM_TIMING_MODE", "0")
 
     t0, timed_out = time.time(), False
@@ -276,23 +257,26 @@ def run_one(test, timeout, artifacts, scratch):
         out, code, timed_out = pre + "\n__timeout__", 124, True
 
     ok = code == 0
-    workdirs = glob.glob(os.path.join(dump, "triton_*"))
-    stage, workdir = (None, None) if ok else failed_kernel(
-        workdirs, int(env["TORCHSIM_TIMING_MODE"]), timed_out)
+    cycles = CYCLES.findall(out)
+    launched = glob.glob(os.path.join(dump, "triton_*"))
+    stage, compiled_in = (None, None) if ok else stopped_at(
+        launched, glob.glob(os.path.join(tmp, "pytorchsim-ptb-*")), timed_out)
     r = {"test": test, "ok": ok, "returncode": code,
          "seconds": round(time.time() - t0, 1),
+         "cycles": int(cycles[-1]) if cycles else None,
          "bucket": None if ok else classify(out, timed_out),
          "stage": stage,
          # No kernel emitted = the route was never used (CPU-only, eager
          # fallback, extern call), so it is not coverage.
-         "exercised": bool(workdirs),
+         "exercised": bool(launched),
          "error": "" if ok else first_error(out)}
     if not ok:
         r["log"] = "\n".join(out.strip().splitlines()[-LOG_LINES:])
     if not ok and artifacts:
         r["artifacts"] = os.path.relpath(
-            collect(test, dump, artifacts, out, r["bucket"], stage, workdir), ROOT)
+            collect(test, artifacts, out, r["bucket"], stage, compiled_in), ROOT)
     shutil.rmtree(dump, ignore_errors=True)
+    shutil.rmtree(tmp, ignore_errors=True)
     return r
 
 
@@ -303,8 +287,15 @@ def _failure(r, allow):
     return f"| `{r['test']}` | {'yes' if r['test'] in allow else 'no'} | {where} | {f'`{error}`' if error else ''} |"
 
 
-def write_markdown(results, path, allow=(), title="Tests"):
-    """The report a human reads, one page: how many passed, each failure with its cause, then every test's time."""
+def _cycles(r, base):
+    """A test's simulated cycles, and over those of the same test in `base`; empty cells for one that is not timed."""
+    cycles, before = r.get("cycles"), base.get(r["test"])
+    return f"{cycles:,} | {f'{cycles / before:.3f}' if before else '-'}" if cycles else " | "
+
+
+def write_markdown(results, path, allow=(), title="Tests", base=None):
+    """The report a human reads, one page: how many passed, each failure with its cause, then every test's time and
+    the cycles of those that are timed, over those of `base` ({test: cycles})."""
     regressed = regressions(results, allow)
     bad = regressed + [r for r in results if not r["ok"] and r not in regressed]
     L = [f"## {title}: {len(results) - len(bad)} of {len(results)} pass", ""]
@@ -314,8 +305,9 @@ def write_markdown(results, path, allow=(), title="Tests"):
         L += ["", "Each failure's output is in the log, its kernel and stage IR in the artifact.", ""]
     good = sorted((r for r in results if r not in bad), key=lambda r: -r["seconds"])
     if good:
-        table = ["| passed | seconds |", "|---|---:|"]
-        table += [f"| `{r['test']}`{'' if r['exercised'] else ' (no kernel emitted)'} | {r['seconds']:.1f} |" for r in good]
+        table = ["| passed | seconds | simulated cycles | ÷ base branch |", "|---|---:|---:|---:|"]
+        table += [f"| `{r['test']}`{'' if r['exercised'] else ' (no kernel emitted)'} | {r['seconds']:.1f} | "
+                  f"{_cycles(r, base or {})} |" for r in good]
         L += table if len(good) <= 20 else ["<details><summary>Passed</summary>", "", *table, "", "</details>"]
     with open(path, "w") as f:
         f.write("\n".join(L) + "\n")
@@ -340,6 +332,8 @@ def main():
                     help="a previous run's --json: start the tests that took "
                          "longest first, so the last one to finish is not one "
                          "that was started last")
+    ap.add_argument("--base", metavar="RESULTS_JSON",
+                    help="the base branch's --json, whose cycles the report sets this run's against")
     ap.add_argument("--json", help="write the full result list here")
     ap.add_argument("--artifacts", metavar="DIR",
                     help="per-failure kernel + stage IR + error, for reporting")
@@ -409,7 +403,8 @@ def main():
         with open(args.json, "w") as f:
             json.dump(results, f, indent=2)
     if args.markdown:
-        write_markdown(results, args.markdown, allow, "Every test" if args.all else "Basic operations")
+        write_markdown(results, args.markdown, allow, "Every test" if args.all else "Basic operations",
+                       previous(args.base, "cycles") if args.base else None)
 
     if args.update_allowlist:
         dropped = write_allowlist([r["test"] for r in real])

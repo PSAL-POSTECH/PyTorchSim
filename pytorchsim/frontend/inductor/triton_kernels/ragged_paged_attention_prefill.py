@@ -174,7 +174,7 @@ def _rpa_broadcast_minor(x, K: tl.constexpr):
 @triton.jit
 def _rpa_accumulate(x, a, new):
     """v3's update of a sum over the KV blocks, in bf16: decay * x + new."""
-    return (_rpa_broadcast_minor(a, x.shape[1]).to(tl.float32) * x.to(tl.float32) + new).to(tl.bfloat16)
+    return _rpa_broadcast_minor(a, x.shape[1]) * x + new.to(tl.bfloat16)
 
 
 @triton.jit
@@ -182,10 +182,10 @@ def _rpa_softmax(s, live, m, l, SCALE: tl.constexpr):
     """v3's step 1 after the scores: (p, max, sum, decay), all in bf16."""
     s = tl.where(live, s * SCALE, -1.0e30)
     m_new = tl.maximum(m, tl.max(s, axis=1, keep_dims=True)).to(tl.bfloat16)
-    p = tl.exp(s - _rpa_broadcast_minor(m_new, s.shape[1]).to(tl.float32))
-    a = tl.exp(m.to(tl.float32) - m_new.to(tl.float32)).to(tl.bfloat16)
+    p = tl.exp(s - _rpa_broadcast_minor(m_new, s.shape[1]).to(tl.float32)).to(tl.bfloat16)
+    a = tl.exp(m - m_new)
     l = _rpa_accumulate(l, a, tl.sum(p, axis=1, keep_dims=True))
-    return p.to(tl.bfloat16), m_new, l, a
+    return p, m_new, l, a
 
 
 @triton.jit

@@ -1014,8 +1014,8 @@ def over_lanes(plans, lengths, lanes):
 
 def _lane_steps(lengths):
     """{axis: {(the elements a step of it moves along the last dimension of a tensor the kernel being generated has in
-    the scratchpad, that dimension's length, or the axis's where a load's masks leave a part of it inside one row)}} of
-    the kernel axes `lengths` that walk one; none of a node of other loops than those, or those a reduction leaves."""
+    the scratchpad, how many it may go on for: a row, all rows of one lane round each, or the axis a load's masks cut to
+    a part of one row)}} of the kernel axes `lengths` that walk one; none of a node of other loops, or those reduced."""
     from torch._inductor.utils import prefix_is_reduction
     from torch._inductor.virtualized import V
 
@@ -1034,10 +1034,11 @@ def _lane_steps(lengths):
             if name not in held or over is None:
                 continue
             at, (low, high) = slot_layout(name), walk.live or (0, math.inf)
+            run = at.rows * at.columns if at.columns == at.lanes else at.columns
             in_row = (walk.offset + low) % at.columns + high - low <= at.columns
             for p, (n, step) in zip(over, loops):
                 if step % at.columns:
-                    out.setdefault(p, set()).add((step, max(n, at.columns) if in_row and step == 1 else at.columns))
+                    out.setdefault(p, set()).add((step, max(n, run) if in_row and step == 1 else run))
     return out
 
 

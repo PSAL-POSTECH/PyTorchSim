@@ -50,11 +50,23 @@ def split(lengths, cores):
 
 
 def blocks(lengths, lane, lanes):
-    """{prefix: block} of the axes `lengths`, outermost first, as PTB places them: the axes inside the lane axis (the
-    outermost of length above one; those outside it 1) filled innermost-out within one lane's `lane` elements, a
-    power of two over each or the largest left, which it loops over; the lane axis over `lanes` with what is left."""
+    """{prefix: block} of the axes `lengths`, outermost first, as PTB places them, the lane axis (_blocks_over) the one
+    of those above one that leaves the fewest blocks to loop over, of equals the one that fills the most lanes."""
     prefixes = list(lengths)
-    at = next((i for i, p in enumerate(prefixes) if lengths[p] != 1), 0)
+    over = [i for i, p in enumerate(prefixes) if lengths[p] != 1] or [0]
+    plans = [_blocks_over(i, lengths, lane, lanes) for i in over]
+    if not all(isinstance(n, int) for n in lengths.values()):
+        return plans[0]
+    trips = [math.prod(ceildiv(n, plan[p]) for p, n in lengths.items()) for plan in plans]
+    filled = [min(lengths[prefixes[i]], lanes) for i in over]
+    return plans[min(range(len(plans)), key=lambda k: (trips[k], -filled[k]))]
+
+
+def _blocks_over(at, lengths, lane, lanes):
+    """`blocks` with axis `at` over the lanes: those outside it 1, those inside it filled innermost-out within one
+    lane's `lane` elements, a power of two over each or the largest left, which it loops over; the lane axis over
+    `lanes` with what is left."""
+    prefixes = list(lengths)
     out, budget = {}, max(min(lane, TRITON_MAX_TENSOR_NUMEL), 1)
     for prefix in reversed(prefixes[at + 1:]):
         n = lengths[prefix]

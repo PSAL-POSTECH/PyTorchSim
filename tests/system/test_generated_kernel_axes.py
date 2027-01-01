@@ -20,6 +20,7 @@ from torch._inductor.async_compile import AsyncCompile
 from torch._inductor.runtime.hints import DeviceProperties
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.scheduling import blocks
 
 
 class Generated(Exception):
@@ -91,8 +92,8 @@ def test_generated_kernel_axes():
                ["xoffset = tl.program_id(0) * 2", "r0_mask = r0_index < r0_numel"])
         add = lambda a, b: torch.relu(a + b)
         big = torch.randn(16, 300, 1000), torch.randn(300, 1)
-        _check(_source(add, *[a.to(device) for a in big]), 4, {"ZBLOCK": 4, "YBLOCK": 32, "XBLOCK": 1024},
-               ["zoffset = tl.program_id(0) * 4", "ymask = yindex < ynumel"])
+        _check(_source(add, *[a.to(device) for a in big]), 4, {"ZBLOCK": 1, "YBLOCK": 512, "XBLOCK": 1024},
+               ["zstart = tl.program_id(0) * 4", "ymask = yindex < ynumel"])
         _matches(add, *big)
         wide = torch.randn(4, 300000), torch.randn(4, 1)
         _check(_source(add, *[a.to(device) for a in wide]), 4, {"YBLOCK": 1, "XBLOCK": 524288},
@@ -107,6 +108,14 @@ def test_generated_kernel_axes():
         DeviceProperties.create.cache_clear()
 
 
+def test_the_lane_axis_leaves_the_fewest_blocks_then_the_fewest_idle_lanes():
+    for lengths, want in [((8, 4096, 1024), (1, 1024, 1024)), ((8, 512, 1024), (1, 512, 1024)),
+                          ((8, 256, 1024), (8, 64, 1024)), ((1, 64, 1024), (1, 64, 1024)), ((1, 1, 7), (1, 1, 8))]:
+        got = blocks(dict(zip("zyx", lengths)), 1 << 16, 128)
+        assert got == dict(zip("zyx", want)), (lengths, got)
+
+
 if __name__ == "__main__":
     test_generated_kernel_axes()
+    test_the_lane_axis_leaves_the_fewest_blocks_then_the_fewest_idle_lanes()
     print("PASS")

@@ -1,6 +1,7 @@
 """A depthwise conv (one channel a group; 1-D as 2-D over a height of 1) as one Triton kernel on the vector
-unit: a program is BC channels of one output row, the taps a loop in it, each tap one load of the input row it
-reads, so the kernel reads the same whatever the kernel size. Its npu_fallback is the taps as aten ops."""
+unit, channels last, over the lanes, its input padded before it, as XLA has one: a program is BC channels of one
+output row, its taps one after another, each one load of the input row it reads. Its npu_fallback is the taps as aten
+ops."""
 
 import torch
 import triton
@@ -38,27 +39,28 @@ class DepthwiseConv2d(NpuLowering):
         wo = _out_size(x.shape[3], w.shape[3], stride[1], padding[1], dilation[1])
         if wo <= 0 or _out_size(x.shape[2], w.shape[2], stride[0], padding[0], dilation[0]) <= 0:
             return Decline("an empty output")
-        bw = next_power_of_2(wo)
+        bw, taps = next_power_of_2(wo), w.shape[2] * w.shape[3]
         bc = int(config.CONFIG_MACHINE.vector_lanes)
-        while bc < next_power_of_2(x.shape[1]) and fits_scratchpad(_tiles(2 * bc, bw, x.element_size())):
+        while bc < next_power_of_2(x.shape[1]) and fits_scratchpad(_tiles(2 * bc, bw, taps, x.element_size())):
             bc *= 2
-        while bc > 1 and not fits_scratchpad(_tiles(bc, bw, x.element_size())):
+        while bc > 1 and not fits_scratchpad(_tiles(bc, bw, taps, x.element_size())):
             bc //= 2
-        if not fits_scratchpad(_tiles(bc, bw, x.element_size())):
+        if not fits_scratchpad(_tiles(bc, bw, taps, x.element_size())):
             return Decline(f"an output row of {wo} overruns the scratchpad budget")
         return {"BC": bc, "BW": bw}
 
     def impl(self, plan, x, w, bias, stride, padding, dilation, transposed, groups, one_d):
-        n, c, h, wd = x.shape
-        kh, kw = w.shape[2], w.shape[3]
-        ho = _out_size(h, kh, stride[0], padding[0], dilation[0])
-        wo = _out_size(wd, kw, stride[1], padding[1], dilation[1])
-        out = x.new_empty(n, c, ho, wo)
-        b = bias if bias is not None else w.new_zeros(c)
+        (ph, pw), (kh, kw) = padding, w.shape[2:]
+        x = x.permute(0, 2, 3, 1)
+        if ph or pw:
+            x = aten.constant_pad_nd.default(x, [0, 0, pw, pw, ph, ph])
+        n, h, wd, c = x.shape
+        ho, wo = _out_size(h, kh, stride[0], 0, dilation[0]), _out_size(wd, kw, stride[1], 0, dilation[1])
+        out = x.new_empty(n, ho, wo, c)
         wrap_triton(_depthwise_kernel)[(n * triton.cdiv(c, plan["BC"]), ho, 1)](
-            x.contiguous(), w.contiguous(), b, out, c, h, wd, ho, wo, kh, kw, stride[0], stride[1],
-            padding[0], padding[1], dilation[0], dilation[1], BC=plan["BC"], BW=plan["BW"])
-        return out
+            x.contiguous(), w.contiguous(), bias, out, c, h, wd, ho, wo, kh, kw, stride[0], stride[1],
+            dilation[0], dilation[1], BC=plan["BC"], BW=plan["BW"])
+        return out.permute(0, 3, 1, 2)
 
     def npu_fallback(self, x, w, bias, stride, padding, dilation, transposed, groups, one_d):
         return depthwise_taps(x, w, bias, stride, padding, dilation)
@@ -99,18 +101,17 @@ def _out_size(size, k, s, p, d):
     return (size + 2 * p - d * (k - 1) - 1) // s + 1
 
 
-def _tiles(bc, bw, esize):
-    """[rows, cols, bytes] of one program: an input row, the fp32 sum, the output row, a tap's weights."""
-    return [(bc, bw, esize), (bc, bw, 4), (bc, bw, esize), (bc, 1, esize)]
+def _tiles(bc, bw, taps, esize):
+    """[rows, cols, bytes] of one program: an input row and the weights of each tap, the fp32 sum, the output row."""
+    return [(bw, bc, esize), (1, bc, esize)] * taps + [(bw, bc, 4), (bw, bc, esize)]
 
 
 @triton.jit
-def _depthwise_kernel(x_ptr, w_ptr, b_ptr, o_ptr, C, H: tl.constexpr, W: tl.constexpr, HO: tl.constexpr,
-                      WO: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr, SH: tl.constexpr,
-                      SW: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr,
-                      DW: tl.constexpr, BC: tl.constexpr, BW: tl.constexpr):
-    """Output row oh of BC channels of image n: for each tap (i, j), the input row it reads, shifted by
-    j * DW, times the channels' weight of that tap, summed in fp32; a row or column past the input is 0."""
+def _depthwise_kernel(x_ptr, w_ptr, b_ptr, o_ptr, C: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
+                      HO: tl.constexpr, WO: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr, SH: tl.constexpr,
+                      SW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr, BC: tl.constexpr, BW: tl.constexpr):
+    """Output row oh of BC channels of image n: for each tap (i, j), the row of the padded input it reads, shifted by
+    j * DW, times the channels' weight of that tap, summed in fp32."""
     pid = tl.program_id(0)
     oh = tl.program_id(1)
     cblocks = tl.cdiv(C, BC)
@@ -118,16 +119,17 @@ def _depthwise_kernel(x_ptr, w_ptr, b_ptr, o_ptr, C, H: tl.constexpr, W: tl.cons
     cc = (pid % cblocks) * BC + tl.arange(0, BC)
     ow = tl.arange(0, BW)
     live_c = cc < C
-    live_w = ow < WO
-    acc = tl.zeros((BC, BW), dtype=tl.float32)
-    for i in range(KH):
-        ih = oh * SH + i * DH - PH
-        for j in range(KW):
-            iw = ow * SW + j * DW - PW
-            ok = live_c[:, None] & (live_w & (iw >= 0) & (iw < W))[None, :] & (ih >= 0) & (ih < H)
-            xv = tl.load(x_ptr + (n * C + cc[:, None]) * (H * W) + ih * W + iw[None, :], mask=ok, other=0.0)
+    live = (ow < WO)[:, None] & live_c[None, :]
+    acc = tl.zeros((BW, BC), dtype=tl.float32)
+    for i in tl.static_range(KH):
+        for j in tl.static_range(KW):
+            row = (n * H + oh * SH + i * DH) * W + j * DW + ow * SW
+            xv = tl.load(x_ptr + row[:, None] * C + cc[None, :], mask=live, other=0.0)
             wv = tl.load(w_ptr + cc * (KH * KW) + i * KW + j, mask=live_c, other=0.0)
-            acc += xv.to(tl.float32) * wv.to(tl.float32)[:, None]
-    acc += tl.load(b_ptr + cc, mask=live_c, other=0.0).to(tl.float32)[:, None]
-    tl.store(o_ptr + (n * C + cc[:, None]) * (HO * WO) + oh * WO + ow[None, :],
-             acc.to(o_ptr.dtype.element_ty), mask=live_c[:, None] & live_w[None, :])
+            acc += xv.to(tl.float32) * wv.to(tl.float32)[None, :]
+    if b_ptr is not None:
+        acc += tl.load(b_ptr + cc, mask=live_c, other=0.0).to(tl.float32)[None, :]
+    tl.store(o_ptr + ((n * HO + oh) * WO + ow)[:, None] * C + cc[None, :], acc.to(o_ptr.dtype.element_ty), mask=live)
+
+
+_depthwise_kernel.scratchpad_args = ("x_ptr", "o_ptr")

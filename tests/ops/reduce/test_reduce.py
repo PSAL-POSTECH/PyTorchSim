@@ -53,6 +53,31 @@ def test_reduce_gather_bias(device, NW=4, H=3, Q=32, K=32, T=64):
     out = fn(score.cpu(), idx.cpu(), table.cpu())
     check_result("ReduceGatherBias", res, out)
 
+def test_reduce_joined(device):
+    """A reduction of what a cat joins is one of each part, also through a view and beside another reader. A softmax's
+    maximum is none: it is a row_max, as XLA has a reduce-window."""
+    def fn(a, b):
+        joined = torch.cat([a + 1, b * 2], 1)
+        shifted = joined.unsqueeze(1)
+        return joined.amax(1), shifted.sum((0, 2), keepdim=True), joined.amin((1, 2)), torch.softmax(joined, 1)
+    torch.manual_seed(0)
+    a, b = torch.randn(2, 3, 256), torch.randn(2, 13, 256)
+    before = torch._dynamo.utils.counters["inductor"]["npu_reduced_parts"]
+    out = torch.compile(dynamic=False)(fn)(a.to(device), b.to(device))
+    for name, x, expected in zip(("max", "sum", "min", "softmax"), out, fn(a, b)):
+        check_result(f"ReduceJoined {name}", x, expected)
+    assert torch._dynamo.utils.counters["inductor"]["npu_reduced_parts"] - before == 3
+
+def test_sum_of_broadcast_by_viewed(device):
+    """A sum of a product whose viewed factor has fewer dimensions than the product."""
+    def fn(v, w):
+        return (v.expand(2, 16, 8, 4) * w.view(8, 4, 16).permute(2, 0, 1)).sum(-3)
+    torch.manual_seed(0)
+    v, w = torch.randn(8, 4), torch.randn(32, 16)
+    torch._dynamo.reset()
+    out = torch.compile(dynamic=False)(fn)(v.to(device), w.to(device))
+    check_result("SumOfBroadcastByViewed", out, fn(v, w))
+
 if __name__ == "__main__":
     import argparse
 
@@ -69,3 +94,5 @@ if __name__ == "__main__":
     test_reduce_sum2(device, shape)
     test_sum(device)
     test_reduce_gather_bias(device)
+    test_reduce_joined(device)
+    test_sum_of_broadcast_by_viewed(device)

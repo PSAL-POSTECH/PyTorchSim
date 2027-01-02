@@ -17,11 +17,11 @@ def install():
         self._npu_inputs = None
         self._register_extra_template_env_fns(self.epilogue_inputs)
 
-    def epilogue_inputs(self, *names):
+    def epilogue_inputs(self, *names, indent=1, rounded=False):
         """Where an epilogue's loads that move along template indices `names` alone are written, once for every copy
-        of the epilogue after it."""
+        of the epilogue after it, `indent` levels in; `rounded`: whether the sum is rounded to the output's dtype."""
         from torch._inductor.utils import IndentedBuffer
-        self._npu_inputs = set(names), IndentedBuffer(initial_indent=1)
+        self._npu_inputs, self._npu_rounded = (set(names), IndentedBuffer(initial_indent=indent)), rounded
         return self._register_hook("<EPILOGUE_INPUTS>", lambda: self._npu_inputs[1].getvalue().strip())
 
     def get_load_buffer(self, indexing):
@@ -54,8 +54,9 @@ def install():
     upstream_store = TritonTemplateKernel.store_output
 
     def store_output(self, *args, **kwargs):
-        """Inductor's, the template's sum handed to a fused epilogue as it is, not rounded to the output's dtype."""
-        if self._npu_inputs is None:
+        """Inductor's, the template's sum handed to a fused epilogue as it is, not rounded to the output's dtype, unless the
+        template says so."""
+        if self._npu_inputs is None or self._npu_rounded:
             return upstream_store(self, *args, **kwargs)
         kept = {k: v for k, v in self.meta.items() if k == "ACC_TYPE"}
         self.meta["ACC_TYPE"] = f"tl.{str(self.output_node.get_dtype()).removeprefix('torch.')}"

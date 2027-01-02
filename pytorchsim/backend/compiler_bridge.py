@@ -1,6 +1,7 @@
 """The compiler's modules, imported from the checkout TORCHSIM_COMPILE_DIR names, and the machine
 TORCHSIM_TARGET names, read with its contract; what a compile leaves is read through contract.py."""
 
+import functools
 import importlib
 import os
 
@@ -39,6 +40,7 @@ def toolchain():
     return compiler_module("pipeline.toolchain")
 
 
+@functools.cache
 def compiler_module(name):
     """The compiler's module `name` (dotted, under its package), from the checkout
     TORCHSIM_COMPILE_DIR names."""

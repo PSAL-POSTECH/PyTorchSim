@@ -10,7 +10,12 @@
 
 import os
 
+import torch
+from torch._functorch.compile_utils import fx_graph_cse
 from torch._inductor.custom_graph_pass import CustomGraphModulePass, CustomGraphPass, get_hash_for_files
+from torch._subclasses.fake_tensor import unset_fake_temporarily
+
+LIFTED = (torch.ops.aten.lift_fresh.default, torch.ops.aten.lift_fresh_copy.default)
 
 
 def install():
@@ -62,7 +67,48 @@ class GraphPasses(CustomGraphPass):
 
 
 class GraphModulePasses(GraphPasses, CustomGraphModulePass):
-    """GraphPasses in a slot that hands over the GraphModule, as a device's custom pass does."""
+    """GraphPasses in a slot that hands over the GraphModule, as a device's custom pass does; first the values the graph
+    computes twice are made one, as XLA does and AOTAutograd does for training alone, then `opens` puts the ops of a call
+    in its place: what those compute twice is what XLA's fusion computes in each of its readers, after that."""
+
+    def __init__(self, package_file, passes, opens, cleanup=False):
+        super().__init__(package_file, passes, cleanup)
+        self.opens = opens
 
     def __call__(self, gm):
+        _share_constants(gm)
+        gm.graph = fx_graph_cse(gm.graph)
+        self.opens(gm.graph)
         super().__call__(gm.graph)
+
+
+def _share_constants(gm):
+    """Read the tensors of the same values that tracing lifted out of the program, one each time it met them, as one,
+    and a row of the integers from 0 as the places they are, as XLA's simplifier does."""
+    seen = {}
+    for node in gm.graph.find_nodes(op="get_attr"):
+        x = getattr(gm, node.target, None)
+        if type(x) is torch.Tensor and all(user.target in LIFTED for user in node.users):
+            with unset_fake_temporarily():
+                held = x.detach().cpu().contiguous()
+                key = x.dtype, x.shape, held.view(-1).view(torch.uint8).numpy().tobytes()
+                counts = x.dim() == 1 and x.numel() > 1 and not (x.is_floating_point() or x.dtype == torch.bool) and (
+                    torch.equal(held, torch.arange(x.numel(), dtype=x.dtype)))
+            if counts:
+                _count(gm.graph, node, x)
+                continue
+            if seen.setdefault(key, node) is not node:
+                node.replace_all_uses_with(seen[key])
+                gm.graph.erase_node(node)
+
+
+def _count(graph, node, x):
+    """Replace what reads `node`, the integers `x` from 0, by an iota."""
+    for user in list(node.users):
+        with graph.inserting_before(user):
+            places = graph.call_function(torch.ops.prims.iota.default, (x.numel(),), dict(
+                start=0, step=1, dtype=x.dtype, device=x.device, requires_grad=False))
+        places.meta = dict(user.meta)
+        user.replace_all_uses_with(places)
+        graph.erase_node(user)
+    graph.erase_node(node)

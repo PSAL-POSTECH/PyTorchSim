@@ -134,6 +134,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       "set_.source_Storage_storage_offset",
       wrapper_set_source_Storage_storage_offsetset_);
   m.impl("view", wrapper_view);
+  m.impl("view_as_real", at::native::view_as_real);
 }
 // LITERALINCLUDE END: TORCH_LIBRARY_IMPL DEFAULT
 

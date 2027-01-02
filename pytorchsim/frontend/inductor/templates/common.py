@@ -18,8 +18,9 @@ def is_npu(obj):
 
 def offered():
     """How many tiles a template is offered: the top k in timing mode when the strategy autotunes, else one."""
-    from pytorchsim.frontend.inductor.templates import mm
-    return mm.offered()
+    if config.pytorchsim_timing_mode and config.codegen_mapping_strategy == "autotune":
+        return config.codegen_autotune_template_topk
+    return 1
 
 
 def fits_scratchpad(tiles):

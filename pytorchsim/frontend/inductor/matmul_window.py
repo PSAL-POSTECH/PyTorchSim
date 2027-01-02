@@ -5,6 +5,7 @@ import math
 from typing import NamedTuple
 
 import torch
+from torch._inductor.runtime.runtime_utils import ceildiv
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
@@ -139,6 +140,11 @@ class Side(NamedTuple):
     loads: tuple = (Load(2, False),)
     alu: float = 0
 
+    @property
+    def on_chip(self):
+        """Whether it is one tensor of the scratchpad, read as it lies there."""
+        return len(self.loads) == 1 and self.loads[0].on_chip and self.loads[0].whole and not self.loads[0].turned
+
 class Matmul(NamedTuple):
     """`batch` products [m, k] @ [k, n]; shared: the operand "a" or "b" they all have, as XLA keeps the heads of a
     projection or the parts of its rows, beside: whether a row of each part lies beside those of the others, else the rows of
@@ -159,3 +165,36 @@ class Matmul(NamedTuple):
     shared: str = ""
     beside: bool = False
     inner: "Matmul" = None
+
+    @property
+    def flat(self):
+        """This product with its heads as one dimension of columns, or its parts as one of rows."""
+        if not self.shared:
+            return self
+        side = {"a": "n", "b": "m"}[self.shared]
+        return self._replace(**{side: getattr(self, side) * self.batch}, batch=1, shared="", beside=False)
+
+    def flat_window(self, window):
+        """`window` as as many rows and columns of the `flat` product: a chunk past the end of a head or a part is not in it."""
+        m, n, k, matrices = window
+        flat = {"a": (m, min(n, self.n) * matrices, k, 1), "b": (min(m, self.m) * matrices, n, k, 1)}
+        return flat.get(self.shared, window)
+
+class RaggedDot(NamedTuple):
+    """[m, k] whose rows go by `groups` times [groups, k, n], in bf16 and in DRAM: the rule of a ragged dot's window
+    of tpu-reversing-notes (RAG). A window is of one group and all of k, in units of 8 rows and 128 columns."""
+    groups: int
+    m: int
+    k: int
+    n: int
+
+    @property
+    def _scoped_bytes(self):
+        """The scratchpad of a kernel."""
+        return scoped_bytes()
+
+    @property
+    def whole_output(self):
+        """Whether the f32 sums of all the output are held, from zeros, and written once at the end: where they take
+        three quarters of the scratchpad of a kernel at most."""
+        return ceildiv(self.m, 8) * ceildiv(self.n, CHUNK) * 8 * CHUNK * 4 <= self._scoped_bytes * 3 // 4

@@ -32,19 +32,28 @@ def launch(wrapper, name, start=0, size=None, out=False, **launched):
     buffer = ir.InputsKernel.unwrap_storage_for_input(V.graph.get_buffer(name))
     machine, layout = config.CONFIG_MACHINE, buffer.get_layout()
     at, itemsize = memory_space_assignment.slot_layout(name), layout.dtype.itemsize
-    first, count = start // itemsize, at.rows * at.columns
-    count = count - first if size is None else min(size // itemsize, count - first)
-    rows, columns = (1, count) if at.rows == 1 else (count // at.columns, at.columns)
+    row_step = at.inner_step // at.step * at.columns * at.step + at.inner_step % at.step
+    rows = min(at.run_rows, at.step // at.inner_step) if at.inner_step < at.step else at.run_rows
+    columns = at.columns
     room = min(machine.spad_budget // itemsize * machine.vector_lanes, TRITON_MAX_TENSOR_NUMEL)
+    piece = memory_space_assignment.Options().slice_bytes // (columns * itemsize)
+    row_block = min(next_power_of_2(rows), *(last_power_of_2(max(n, 1))
+                                            for n in (room // next_power_of_2(columns), piece)))
+
+    low, high = begun(start), begun(at.rows * at.columns * itemsize if size is None else start + size)
+    first, first_block, blocks = 0, low, high - low
+    if at.rows == 1:
+        first, columns, first_block, blocks = low, high - low, 0, 1
     column_block = next_power_of_2(columns)
     row_block = min(rows & -rows, last_power_of_2(max(room // column_block, 1)))
     args = [tensor_arg("in", layout), tensor_arg("out", layout, memory_space_assignment.SCRATCHPAD)]
     spec = options(args, (1, 1, 1), ["z", "y", "x"], True)
     tensors = {"x_ptr": buffer, "o_ptr": buffer}
-    blocks = {"FIRST": first, "ROWS": rows, "COLUMNS": columns, "STRIDE": at.columns, "ROW_BLOCK": row_block,
-              "COLUMN_BLOCK": column_block}
+    shape = {"FIRST": first, "FIRST_BLOCK": first_block, "BLOCKS": blocks, "RUN_ROWS": at.run_rows,
+             "INNER_STEP": at.inner_step, "ROWS": rows, "ROW_STEP": row_step, "LANE_COLUMNS": at.columns,
+             "COLUMNS": columns, "COLUMN_STEP": at.step, "ROW_BLOCK": row_block, "COLUMN_BLOCK": column_block}
     kernel, triton_meta, inductor_meta, grid = PythonWrapperCodegen.define_user_defined_triton_kernel(
-        wrapper, _prefetch_kernel, [], {**tensors, **blocks, **spec}, None, None, [(1, 1, 1)], None, tuple(spec))
+        wrapper, _prefetch_kernel, [], {**tensors, **shape, **spec}, None, None, [(1, 1, 1)], None, tuple(spec))
     wrapper.generate_kernel_call(
         kernel, [name, name, *grid], arg_types=[layout.dtype, layout.dtype, *map(type, grid)],
         raw_keys=[*tensors, *[""] * len(grid)], raw_args=[*tensors.values(), *grid], triton_meta=triton_meta,

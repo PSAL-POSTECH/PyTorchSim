@@ -5,12 +5,14 @@ attributes; a B tile holding all of K is read once per group. No backward: a gra
 import torch
 import triton
 import triton.language as tl
-from torch._inductor.runtime.runtime_utils import ceildiv
+from torch._inductor.runtime.runtime_utils import ceildiv, next_power_of_2
 from torch.library import wrap_triton
+from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
 from pytorchsim.frontend.inductor.gemm_tiles import gemm_tile_candidates
 from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
+from pytorchsim.frontend.inductor.matmul_window import RAGGED_DOT_BUFFERS, RaggedDot
 
 
 class GroupedMM(NpuLowering):
@@ -31,10 +33,16 @@ class GroupedMM(NpuLowering):
             return Decline("a bias or another out_dtype")
         if a.dtype != b.dtype:
             return Decline(f"A {a.dtype} and B {b.dtype}")
-        tile = _best_tile(b.shape[2], a.shape[1], a.element_size(), ceildiv(a.shape[0], min(b.shape[0], a.shape[0])))
-        if tile is None:
-            return Decline(f"no mm tile of {config.CONFIG_MACHINE.vector_lanes} rows fits the scratchpad")
-        return {"BM": int(config.CONFIG_MACHINE.vector_lanes), "BN": tile[0], "BK": tile[1]}
+        dot = RaggedDot(b.shape[0], *a.shape, b.shape[2])
+        if (window := dot.window()) is None:
+            return Decline("no window of all of K fits the scratchpad")
+        (rows, columns), k = window, a.shape[1]
+        plan = {"BM": next_power_of_2(rows), "WM": rows, "BN": next_power_of_2(columns), "WN": columns,
+                "BK": next_power_of_2(k), "SLOTS": RAGGED_DOT_BUFFERS,
+                "SUMS": ceildiv(a.shape[0], rows) if dot.whole_output else 0}
+        if not _is_held(plan, k, a.element_size()):
+            return Decline(f"a window of {rows} x {columns} x {k} {a.dtype} in {RAGGED_DOT_BUFFERS} slots")
+        return plan
 
     def impl(self, plan, a, b, offs, bias, out_dtype):
         s, k = a.shape
@@ -53,19 +61,15 @@ class GroupedMM(NpuLowering):
 GROUPED_MM = GroupedMM()
 
 
-def _best_tile(n, k, esize, rows):
-    """The (BN, BK) of the machine's best mm tile for BM = lanes: all of K first (each weight read once), then
-    the fewest N tiles where a group of `rows` rows is one row block, else no masked columns first; None for none."""
-    bm = int(config.CONFIG_MACHINE.vector_lanes)
-    acc = 4
-    tiles = gemm_tile_candidates(bm, n, k, acc + esize, esize)
-    if not tiles:
-        return None
-    blocks = lambda t: ceildiv(n, t[1])
-    one = rows <= bm
-    rank = lambda t: (t[2] < k, blocks(t) if one else n % t[1] != 0, n % t[1] != 0 if one else blocks(t))
-    best = min(tiles, key=rank)
-    return best[1], best[2]
+def _is_held(plan, k, esize):
+    """Whether the blocks of `plan` are ones Triton takes and its slots, each with a sum and its output, and its SUMS fit
+    a lane."""
+    lanes = int(config.CONFIG_MACHINE.vector_lanes)
+    features, columns = ceildiv(k, lanes), ceildiv(plan["WN"], lanes)
+    slot = (k * columns + plan["WM"] * features) * esize + plan["WM"] * (columns * (4 + esize) + 1)
+    sums = plan["SUMS"] * plan["WM"] * columns * 4
+    return (plan["BK"] * max(plan["BN"], plan["BM"]) <= TRITON_MAX_TENSOR_NUMEL
+            and plan["SLOTS"] * slot + sums < int(config.CONFIG_MACHINE.spad_budget))
 
 
 @triton.jit

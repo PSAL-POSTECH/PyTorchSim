@@ -2,6 +2,7 @@
 v6e: its order (tpu-reversing-notes evidence/fusion-order.md) and the cycles of its CostModel, read from libtpu 0.0.53.1
 (the hexadecimal numbers are that file's addresses). Pure arithmetic: templates/mm.py describes the kernels."""
 
+import math
 from collections import Counter
 from typing import NamedTuple
 
@@ -36,6 +37,15 @@ class Read(NamedTuple):
     axis: str = None
 
 
+class Loop(NamedTuple):
+    """An elementwise operation, or several in one: what it reads beside the chain's value, {operation: count}, and the
+    elements a word holds of its result. widens: it reads the value of a matmul in f32."""
+    reads: tuple = ()
+    ops: tuple = ()
+    pack: int = 2
+    widens: bool = False
+
+
 class Operand(NamedTuple):
     """What a side of a matmul is computed from in its kernel. fused: by a loop fusion. inner: the Product before it."""
     reads: tuple = ()
@@ -56,6 +66,24 @@ class Product(NamedTuple):
     pack: int
     epilogue: bool
     inside: bool = False
+
+    def unit(self, side):
+        """Elements a chunk has along the dimension of A, B or the result named as in `base`."""
+        a, b, c = self.columns
+        return CHUNK if dict(am=not a, ak=a, bn=not b, bk=b, cm=not c, cn=c)[side] else SUBLANES
+
+    def _reads(self, operand, sides, w, base):
+        total = 0
+        for read in operand.reads:
+            if read.axis is None:
+                total += math.prod(w[s] for s in sides) * (1 if all(w[s] == base[s] for s in sides) else 2)
+            else:
+                side = sides[self._axis(read)]
+                total += ceildiv(w[side] * self.unit(side), 1024) * (1 if w[side] == base[side] else 2)
+        return total
+
+    def _axis(self, read):
+        return int(read.axis == "n")
 
 def _longest(slots):
     """The cycles of `slots` as bundles: of the fullest unit, what takes either ALU spread over the two
@@ -91,6 +119,103 @@ class Chain:
         self.whole = {(at, read) for at, loop in enumerate(self.items) if loop for read in loop.reads if read.axis}
         self.whole |= {("norm", read) for read in norm.reads if read.axis} if norm else set()
         self.normed = False
+
+    def _pack(self, at):
+        """The elements a word holds of the result of item `at`: a matmul's is f32 where the next loop widens it."""
+        if self.items[at]:
+            return self.items[at].pack
+        after = self.items[at + 1] if at + 1 < len(self.items) else None
+        return 1 if after and after.widens else 2
+
+    def _group(self, at):
+        first = last = at
+        while first and not self.cut[first - 1]:
+            first -= 1
+        while last < len(self.cut) and not self.cut[last]:
+            last += 1
+        return first, last
+
+    def _operand(self, first, last, value=None, fused=True, inner=None):
+        """The Operand of the loops `first` to `last`, after a tensor of `value` elements a word; a broadcast still in a
+        kernel of its own is read whole."""
+        reads = [Read(f"value {first}", value)] if value else []
+        ops = Counter()
+        for at in range(first, last + 1):
+            reads += self._reads(at, self.items[at])
+            ops.update(dict(self.items[at].ops))
+        return Operand(tuple(reads), tuple(ops.items()), fused, inner)
+
+    def _up(self, last, wrapped, inside=False):
+        x = Operand((Read("norm" if self.norm else "x"),), (), wrapped)
+        if self.normed:
+            x = Operand(tuple(self._reads("norm", self.norm)), self.norm.ops, True)
+        columns = lanes_last(self.m, self.h), lanes_last(self.i, self.h), lanes_last(self.m, self.i)
+        return Product(self.m, self.h, self.i, columns, x, Operand((Read("up weight"),), (), wrapped),
+                       self._operand(1, last), self._pack(last), last > 0 or wrapped, inside)
+
+    def _cycles(self, first, last, wrapped, met=None):
+        """The cycles of the kernel of items `first` to `last`; met: the last of them that was in the first of the two
+        kernels it is made of. wrapped: every operand of a matmul is in a fusion, as in the queue's last run."""
+        down = self.down
+        if first > down or 0 < first and last < down:
+            reads = [self._pack(first - 1)] + [read.pack for at in range(first, last + 1)
+                                               for read in self._reads(at, self.items[at]) if read.axis is None]
+            return _loop_cycles(self.m, self.n if first > down else self.i, reads, self._pack(last))
+        if last < down:
+            return self._up(last, wrapped).cycles(None if met is None else self._up(met, wrapped))
+        if first == 0:
+            a = self._operand(met + 1, down - 1, None, wrapped or met + 1 < down, self._up(met, wrapped, True))
+        elif first < down:
+            a = self._operand(first, down - 1, self._pack(first - 1))
+        else:
+            a = Operand((Read("value", self._pack(down - 1)),), (), wrapped)
+        bare = (first == down or first == 0 and met == down - 1) and not wrapped
+        columns = lanes_last(self.m, self.i), lanes_last(self.n, self.i), lanes_last(self.m, self.n)
+        kernel = lambda last: Product(self.m, self.i, self.n, columns, a, Operand((Read("down weight"),), (), wrapped),
+                                      self._operand(down + 1, last), self._pack(last), last > down or not bare)
+        return kernel(last).cycles(kernel(met) if first and met is not None else None)
+
+    def _score(self, at, pack):
+        """The queue's score of a tensor written, or read, once (fusion-order.md 2.3 and 3)."""
+        columns = self.h if at == "norm" else self.n if at >= self.down else self.i
+        return self.m * columns * 4 / pack / 32 * GRANULE_COST
+
+    def _choices(self, wrapped):
+        """(priority, what to fuse) of every producer left: a kernel with a matmul by the cycles it saves
+        (fusion-order.md 2.2), any other by the bytes, of a broadcast those it writes."""
+        if self.norm and not self.normed:
+            yield self._score("norm", self.norm.pack) * (1 + self.users), "norm"
+        for at, read in self.whole:
+            yield self._score(at, read.pack), (at, read)
+        for at in range(len(self.cut)):
+            if not self.cut[at]:
+                continue
+            (first, end), (start, last) = self._group(at), self._group(at + 1)
+            if first == 0 or first <= self.down <= end:
+                apart = self._cycles(first, end, wrapped) + self._cycles(start, last, wrapped)
+                yield apart - self._cycles(first, last, wrapped, at), at
+            else:
+                yield 2 * self._score(at, self._pack(at)), at
+
+    def meets(self):
+        """How many loops behind up were in its kernel when the queue put both matmuls in one, None where it does not:
+        the producer of the highest priority joins its reader until none has one of zero or more, first with the
+        operands of the matmuls as they are, then each in a fusion."""
+        for wrapped in (False, True):
+            while choices := list(self._choices(wrapped)):
+                priority, what = max(choices, key=lambda choice: choice[0])
+                if priority < 0:
+                    break
+                if what == "norm":
+                    self.normed = True
+                elif isinstance(what, tuple):
+                    self.whole.discard(what)
+                elif self._group(what)[0] == 0 and self._group(what + 1)[1] >= self.down:
+                    return what
+                else:
+                    self.cut[what] = False
+        return None
+
 
 def takes_product(m, h, i, biased, before, product):
     """Which kernel the queue puts a loop into that reads two matmuls [m, h] @ [h, i], one of them through the loop

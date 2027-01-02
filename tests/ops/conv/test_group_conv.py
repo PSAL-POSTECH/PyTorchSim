@@ -2,6 +2,7 @@ import os
 import sys
 import torch
 import torch._dynamo
+from torch._inductor.async_compile import AsyncCompile
 from pytorchsim.simulator.timing.togsim import TOGSimProcess
 sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"), "tests"))
 from result_check import check_result
@@ -56,6 +57,44 @@ def test_group_convolution(
     print("Max diff > ", torch.max(torch.abs(res.cpu() - y)))
 
 
+def test_causal_conv1d(device, channels=300, length=70, kernel_size=4):
+    """A depthwise 1-D conv between two transposes, cut to its input's length, as a linear attention's."""
+    def causal(x, weight):
+        out = torch.nn.functional.conv1d(x.transpose(1, 2) * 2, weight, padding=kernel_size - 1, groups=channels)
+        return torch.nn.functional.silu(out[:, :, :length]).transpose(1, 2)
+
+    torch.manual_seed(0)
+    x = torch.randn(2, length, channels, dtype=torch.bfloat16)
+    weight = torch.randn(channels, 1, kernel_size, dtype=torch.bfloat16)
+    res = torch.compile(dynamic=False)(causal)(x.to(device), weight.to(device))
+    check_result("Causal Conv1d", res, causal(x.float(), weight.float()), rtol=5e-2, atol=5e-2)
+
+
+def test_folded_causal_conv1d(device, channels=512, length=1024, kernel_size=4):
+    """XLA folds a depthwise 1-D conv over this many places into 8 strips, and computes their pads, the conv and the silu
+    behind it in one kernel, whose result the parts of the channels are cut out of, one of them then cut into heads."""
+    def causal(x, weight):
+        out = torch.nn.functional.conv1d(x.transpose(1, 2) * 2, weight, padding=kernel_size - 1, groups=channels)
+        out = torch.nn.functional.silu(out[:, :, :length]).transpose(1, 2)
+        *parts, last = out.split([channels // 4, channels // 4, channels // 2], -1)
+        return [*(part + i for i, part in enumerate(parts)), last.reshape(length, 8, channels // 16).square().sum(-1)]
+
+    torch.manual_seed(0)
+    x = torch.randn(1, length, channels, dtype=torch.bfloat16)
+    weight = torch.randn(channels, 1, kernel_size, dtype=torch.bfloat16)
+    made, upstream = {}, AsyncCompile.triton
+    AsyncCompile.triton = lambda self, name, source, *rest, **kwargs: (
+        made.update({name: source}), upstream(self, name, source, *rest, **kwargs))[1]
+    try:
+        res = torch.compile(dynamic=False)(causal)(x.to(device), weight.to(device))
+    finally:
+        AsyncCompile.triton = upstream
+    for got, expected in zip(res, causal(x.float(), weight.float())):
+        check_result("Folded causal Conv1d", got, expected, rtol=5e-2, atol=5e-2)
+    kernel, = [str(source) for source in made.values() if "device.exp(" in str(source)]
+    assert "-inf" in kernel, kernel
+
+
 if __name__ == "__main__":
     device = torch.device("npu:0")
     with torch.no_grad():
@@ -65,4 +104,6 @@ if __name__ == "__main__":
         test_group_convolution(device, batch_size=1, groups=240, stride=2, padding=1, seed=2, c_per_group=1, out_per_group=1, spatial=40)
 
         #test_group_convolution(device, batch_size=1, groups=240, stride=2, padding=1, seed=2, c_per_group=1, out_per_group=1)
+        test_causal_conv1d(device)
+        test_folded_causal_conv1d(device)
     print("test_group_conv_decomposition: all passed")

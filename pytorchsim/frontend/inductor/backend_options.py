@@ -62,7 +62,7 @@ def options(args, grid, parallel_axes, grid_rule, scalar_values=None):
 class TemplateMeta(dict):
     """A template kernel's triton_meta, preset by NpuScheduling: jit_lines updates it once the kernel's arguments
     are whole, fused epilogue and prologue included, and PTB's options join it there: the template's own grid
-    over its three axes, which its blocks cover (grid_rule true)."""
+    over its three axes, which its blocks cover (grid_rule true). mutated: the buffers it writes a part of."""
 
     def __init__(self, kernel):
         super().__init__(kernel.triton_meta or {})

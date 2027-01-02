@@ -12,6 +12,8 @@ from pytorchsim import config
 from pytorchsim.frontend.inductor.triton_kernels import fits_scratchpad
 from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
 
+TOPK_ROWS = torch.ops.torchsim.topk_rows.default
+
 
 class TopK(NpuLowering):
     name = "topk"

@@ -1,0 +1,324 @@
+"""How XLA runs a large gather of whole rows on a TPU: in one loop over its rows with the fusions that read it, by libtpu
+0.0.54's PostFusionSubgraphPipeliner (EvaluateFusionSequence @74f3e70, SelectTileSize @74f9b30); a smaller one is a
+kernel of its own window. And the blocks of our kernels that gather."""
+
+import math
+from collections import Counter
+from typing import NamedTuple
+
+import torch
+from torch._inductor.loop_body import LoopBody, MemoryUsageType
+from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
+from torch._inductor.virtualized import V
+from triton._utils import TRITON_MAX_TENSOR_NUMEL
+
+from pytorchsim import config
+from pytorchsim.frontend.inductor import matmul_fusion
+from pytorchsim.frontend.inductor.reduction_window import DEFAULT_SCOPED_BYTES
+from pytorchsim.frontend.postgrad.compute_dot_operands import _source as source
+
+LEAST_GATHERED_BYTES = 32 << 20
+RESERVED_BYTES = 2 << 20
+DEFAULT_ROWS = 128
+LEAST_TRIPS = 4
+BLOCK_BYTES = 512
+SUBLANES = 8
+CHUNK_ELEMENTS = 1024
+MOST_DEFAULT_LENGTH = 2048
+INDEX_BYTES = 4
+
+aten = torch.ops.aten
+PICKS = {aten.index.Tensor, aten._unsafe_index.Tensor}
+SUMS = {aten.sum.dim_IntList}
+CONVERSIONS = {torch.ops.prims.convert_element_type.default}
+STAGED = "npu_staged"
+DOTS = {aten.mm.default: 1, aten.addmm.default: 2}
+
+
+class Gather(NamedTuple):
+    """`length` output rows, each from `picks` gathered rows of `row_bytes`; the bytes of each array no trip takes a part
+    of, `stationary`, the gathered one with them; the bytes an output row takes of each other array, `streams`, and how
+    many arrays of rows the kernel writes."""
+    length: int
+    picks: int
+    row_bytes: int
+    stationary: tuple
+    streams: tuple
+    outputs: int
+
+
+def _loop_bytes():
+    """The loop's share of the scratchpad."""
+    machine = config.CONFIG_MACHINE
+    return (machine.spad_scoped * machine.vector_lanes or DEFAULT_SCOPED_BYTES) - RESERVED_BYTES
+
+
+def _is_held(size):
+    """Whether a stationary array of `size` bytes stays in the scratchpad during a loop."""
+    return size <= _loop_bytes() * 3 // 4
+
+
+def rows_a_trip(gather):
+    """The output rows of a trip, or None where XLA leaves the gather one kernel. A stationary array stays in the
+    scratchpad where it takes at most 3/4 of the loop's share (@74f4ab8), which is less for it."""
+    length, picks, row_bytes, stationary, streams, outputs = gather
+    if length * picks * row_bytes < LEAST_GATHERED_BYTES:
+        return None
+    limit = _loop_bytes()
+    held = sum(n for n in stationary if _is_held(n))
+    reshaped = ceildiv(picks, SUBLANES) * SUBLANES if picks % SUBLANES and picks > 1 else 0
+    a_row = sum(streams) + (picks + reshaped + outputs) * row_bytes
+    align = math.lcm(*(BLOCK_BYTES // math.gcd(BLOCK_BYTES, n) for n in streams))
+    whole = picks % SUBLANES == 0
+    return (_select_tile(length, a_row, limit - held, whole, align, bool(held) or not whole)
+            or held and _select_tile(length, a_row, limit, whole, align, True) or None)
+
+
+def _select_tile(length, a_row, limit, whole, align, no_default):
+    """SelectTileSize: DEFAULT_ROWS where it may be; else the largest power of two of LEAST_TRIPS trips that fits, whole
+    chunks and an even trip count first, then whole chunks, then an even count; else the fewest trips that fit."""
+    least = max(1 if whole else 16, align)
+
+    def fits(rows, even=True):
+        return (rows >= least and rows % align == 0 and length % rows == 0 and length // rows >= LEAST_TRIPS
+                and rows * a_row <= limit and not (even and length // rows % 2))
+
+    if not no_default and (whole or length <= MOST_DEFAULT_LENGTH) and fits(DEFAULT_ROWS):
+        return DEFAULT_ROWS
+    powers = [1 << i for i in reversed(range((length // LEAST_TRIPS).bit_length()))]
+    chunks = [rows for rows in powers if rows % CHUNK_ELEMENTS == 0]
+    trips = [n for n in range(1, length + 1) if length % n == 0]
+    tried = [(rows, True) for rows in chunks] + [(rows, False) for rows in chunks] + [(rows, True) for rows in powers]
+    tried += [(length // n, True) for n in trips if n % 2 == 0]
+    if whole or length <= MOST_DEFAULT_LENGTH:
+        tried += [] if no_default else [(DEFAULT_ROWS, False)]
+    tried += [(length // n, False) for n in trips]
+    return next((rows for rows, even in tried if fits(rows, even)), 0)
+
+
+class Loop(NamedTuple):
+    """XLA's loop over a gather: the `outer` rows of its results, each of `picks` of the table, those `rows` a trip takes
+    (0 for no loop), the reduction `total` of each row's picks, whether the kernel that reads that runs in the loop too
+    (`with_reader`), what each of its fusions computes behind the gather or the reduction, and the last node of each."""
+    outer: int
+    picks: int
+    rows: int = 0
+    total: torch.fx.Node | None = None
+    with_reader: bool = False
+    fusions: tuple = ()
+    ends: tuple = ()
+
+
+def _bytes(node):
+    return node.meta["val"].numel() * node.meta["val"].dtype.itemsize
+
+
+def _is_view(node):
+    return getattr(node.target, "is_view", False)
+
+
+def _is_computed(node):
+    """Whether a loop fusion computes `node`: elementwise, a view, or a dot's own operand (compute_dot_operands), but no
+    copy a loop holds."""
+    return STAGED not in node.meta and (_is_view(node) or node.target is torch.ops.higher_order.invoke_quant
+                                        or torch.Tag.pointwise in getattr(node.target, "tags", ()))
+
+
+def _fusion_of(node, dot=False):
+    """`node` and what is computed of it alone, each step the one reader of the last and of as many elements, as XLA
+    fuses none that repeats a result; with `dot`, a matmul it is added to too, as XLA fuses both."""
+    nodes = [node]
+    while (len(node.users) == 1 and (_is_computed(user := next(iter(node.users))) or dot and user.target in DOTS)
+           and user.meta["val"].numel() == node.meta["val"].numel()):
+        nodes.append(node := user)
+    return nodes
+
+
+def _has_rows(x, node):
+    """Whether `x`, which `node` reads, goes along the first axis of `node`: as all it makes that of does, but what is
+    broadcast over that axis."""
+    small, whole = (n.meta["val"].shape for n in (x, node))
+    if small.numel() >= whole.numel():
+        return True
+    axis = next(d for d, n in enumerate(whole) if n != 1) - len(whole) + len(small)
+    return axis >= 0 and small[axis] != 1
+
+
+def _operands(last, first, total):
+    """What the fusion that makes `last` of `first`, the reduction `total` in it too, reads beside it: (the tensors it
+    goes through by rows, those it reads whole, as a dot's second, the dot or None), each tensor with its readers and
+    what they read of it, a view or itself."""
+    sliced, whole, todo, dot = {}, {}, [(last, True)], None
+    while todo:
+        node, by_rows = todo.pop()
+        second = node.args[DOTS[node.target]] if node.target in DOTS else None
+        dot = node if second is not None else dot
+        for x in node.all_input_nodes:
+            if not isinstance(x.meta.get("val"), torch.Tensor) or x.meta["val"].numel() == 1:
+                continue
+            read, alone, weight, rows = x, len(x.users) == 1, x is second, by_rows and _has_rows(x, node)
+            while x is not first and _is_view(x):
+                rows = rows and _has_rows(x.args[0], x)
+                x = x.args[0]
+                alone = alone and len(x.users) == 1
+            if x is first or x.meta["val"].numel() == 1:
+                continue
+            if x is total or not weight and alone and (_is_computed(x) or dot is None and x.target in DOTS):
+                todo.append((x, rows))
+            else:
+                (sliced if rows and not weight else whole).setdefault(x, []).append((node, read))
+    return sliced, whole, dot
+
+
+def _is_chained(dot, added):
+    """Whether XLA has a matmul that makes the A of `dot`, which `added` is added to, in the kernel of `dot`
+    (matmul_fusion.Chain); of two matmuls the later one."""
+    a, b = (dot.args[DOTS[dot.target] - i] for i in (1, 0))
+    made = source(a)
+    read = [made] if made.target in DOTS else [source(x) for x in made.all_input_nodes]
+    dots = [x for x in read if x.target in DOTS]
+    if not dots:
+        return False
+    up, pack = dots[-1], lambda x: max(4 // x.meta["val"].dtype.itemsize, 1)
+    (m, h), i, n = up.args[DOTS[up.target] - 1].meta["val"].shape, up.meta["val"].shape[1], b.meta["val"].shape[1]
+    if a.meta["val"].numel() != m * i:
+        return False
+    body = getattr(dot.graph.owning_module, made.args[0].target).graph.nodes if (
+        made.target is torch.ops.higher_order.invoke_quant) else []
+    ops = Counter(x.target._schema.name.split("::")[1] for x in body if x.op == "call_function" and _is_computed(x)
+                  and not _is_view(x) and x.target not in {*CONVERSIONS, aten.clone.default})
+    ops["truediv"] = ops.pop("div", 0)
+    others = tuple(matmul_fusion.Read(x.name, pack(x)) for x in dots[:-1])
+    between = [] if made is up else [matmul_fusion.Loop(others, tuple(ops.items()), pack(a))]
+    behind = [matmul_fusion.Loop((matmul_fusion.Read(added.name, pack(added)),), (("add", 1),), pack(dot))]
+    return matmul_fusion.Chain(m, h, i, n, between, behind).meets() is not None
+
+
+def is_row_pick(node):
+    """Whether `node` picks whole rows of a tensor by one index."""
+    if node.op != "call_function" or node.target not in PICKS:
+        return False
+    table, indices = node.args[:2]
+    return (len(indices) == 1 and indices[0].meta["val"].dtype not in (torch.bool, torch.uint8)
+            and table.meta["val"][0].numel() > 1)
+
+
+def loop_of(pick):
+    """The Loop of XLA (PostFusionSubgraphPipeliner) over the gather `pick`, an FX node that is_row_pick, for static
+    shapes: the gather, the fusion that reads it and, behind a reduction of each row's picks, the reduction's one
+    reader, a loop's fusion or a dot's; without that reader where the three have no tile, or it holds two matmuls."""
+    if "gather_loop" not in pick.meta:
+        pick.meta["gather_loop"] = _find_loop(pick)
+    return pick.meta["gather_loop"]
+
+
+def _find_loop(pick):
+    index = pick.args[1][0]
+    if not all(isinstance(n, int) for x in (pick, pick.args[0], index) for n in x.meta["val"].shape):
+        return None
+    rows, gathers = index.meta["val"].numel(), _fusion_of(pick)
+    last = gathers[-1]
+    outer, picks = rows, 1
+    reader = next(iter(last.users)) if len(last.users) == 1 else None
+    total = None
+    if reader is not None and reader.target in SUMS:
+        shape = reader.args[0].meta["val"].shape
+        dims = sorted(d % len(shape) for d in reader.args[1] or range(len(shape)))
+        if dims == list(range(1, len(dims) + 1)) and shape[0] * math.prod(shape[d] for d in dims) == rows:
+            total, outer, picks = reader, shape[0], rows // shape[0]
+
+    def tile(ends):
+        """The rows a trip of the loop whose fusions end in `ends`, each of what the one before makes."""
+        stationary, streams = [_bytes(pick.args[0])], [picks * INDEX_BYTES]
+        for first, end in zip([pick, *ends], ends):
+            through, constant, _ = _operands(end, first, total)
+            stationary += map(_bytes, constant)
+            streams.append(_bytes(end) // outer)
+            for x in through:
+                shape, size = [n for n in x.meta["val"].shape if n != 1], x.meta["val"].dtype.itemsize
+                size = min(size, INDEX_BYTES) if len(shape) == 1 else size
+                streams.append(math.prod(shape) // outer * size)
+        return rows_a_trip(Gather(outer, picks, _bytes(pick) // rows, tuple(stationary), tuple(streams), 0)) or 0
+
+    if total is None:
+        return Loop(outer, 1, tile([last]) if last is not pick else 0, fusions=(tuple(gathers[1:]),), ends=(last,))
+    end = total
+    while len(end.users) == 1 and next(iter(end.users)).target in CONVERSIONS:
+        end = next(iter(end.users))
+    reads = _fusion_of(end, dot=True)
+    last = reads[-1]
+    dot = _operands(last, end, total)[2]
+    both = tile([end, last]) if last is not end and not (dot and _is_chained(dot, end)) else 0
+    return Loop(outer, picks, both or tile([end]), total, both > 0,
+                (tuple(gathers[1:]), tuple(reads[1:]) if both else (total,)), (end, last) if both else (end,))
+
+
+def _picks(node):
+    """The gathers, FX nodes that are is_row_pick, that the kernel of scheduler node `node` computes: it loads by an index
+    it loaded, as the kernel that only makes the index, of the same FX node, does not."""
+    return [*filter(is_row_pick, {o for sub in node.get_nodes() if getattr(
+        getattr(sub, "_body", None), "indirect_vars", ()) for o in sub.node.get_origins()})]
+
+
+def loops(node):
+    """The Loops of the gathers that the kernel of scheduler node `node` computes."""
+    return [loop for loop in map(loop_of, _picks(node)) if loop is not None]
+
+
+def staged_from(name):
+    """What the kernel that makes the buffer `name`, a copy a loop holds, reads; None for another buffer."""
+    made = V.graph.name_to_buffer.get(name)
+    node = made.get_origin_node() if made is not None else None
+    if node is None or STAGED not in node.meta:
+        return None
+    return {dep.name for dep in made.get_read_writes().reads}
+
+
+def _axes_of(body, sizes, axes):
+    """(variable, size, kernel axis) of each loop of `body` longer than one."""
+    real = [(v, s) for v, s in zip([*body.iter_vars, *body.reduce_vars], sizes) if s != 1]
+    return [(v, s, p) for (v, s), p in zip(real, axes)]
+
+
+def _picked(node, axes, lengths):
+    """(buffer, elements a step of the index moves it by, the kernel axes the index differs over) of each access of the
+    loop `node` by an index that does; none where its loops are not the kernel's `axes`."""
+    if not isinstance(getattr(node, "_body", None), LoopBody):
+        return
+    body = node._body.merge_loops()
+    sizes = [int(s) for part in body.sizes for s in part]
+    if [s for s in sizes if s != 1] != [lengths[p] for p in axes]:
+        return
+    at = {v: p for v, _, p in _axes_of(body, sizes, axes)}
+    graph = body.root_block.graph
+    for entry in body.memory_usage[MemoryUsageType.LOAD]:
+        index = body.indexing_exprs[entry.index_name].expand()
+        for symbol in index.free_symbols & set(body.indirect_vars):
+            made = next((n for n in graph.nodes if n.op == "call_module" and n.target == f"set_{symbol}"), None)
+            todo, over = list(made.all_input_nodes) if made is not None else [], set()
+            while todo:
+                n = todo.pop()
+                if n.op == "call_module" and n.target == "get_index":
+                    over |= {at[v] for v in body.indexing_exprs[n.args[0]].free_symbols & at.keys()}
+                todo += n.all_input_nodes
+            if over and index.coeff(symbol).is_Integer:
+                yield entry.buffer_name, int(index.coeff(symbol)), [p for p in axes if p in over]
+
+
+def plans(features, lengths):
+    """The blocks {prefix: block} of a kernel of axes `lengths` that gathers whole rows, XLA's rows a trip
+    first, or as many as a Triton tensor holds, then half as many, for a scratchpad it overflows; [] for another kernel,
+    or an axis of unknown length."""
+    if not all(isinstance(n, int) for n in lengths.values()):
+        return []
+    axes, whole = [p for p, n in lengths.items() if n != 1], {p: next_power_of_2(n) for p, n in lengths.items()}
+    for sub in features.scheduler_nodes():
+        for name, step, picking in _picked(sub, axes, lengths):
+            if step == 1:
+                continue
+            outer = picking[0]
+            tile = next((loop.rows for loop in loops(sub) if loop.rows and loop.outer == lengths[outer]), whole[outer])
+            most = TRITON_MAX_TENSOR_NUMEL * whole[outer] // math.prod(whole.values())
+            tile = last_power_of_2(min(tile, most))
+            return [{**whole, outer: tile >> i} for i in range(3) if tile >> i]
+    return []

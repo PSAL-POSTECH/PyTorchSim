@@ -5,19 +5,22 @@ rotary embedding swaps. Breaks when the plan or its statement drifts."""
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"))
 
+import sympy  # noqa: E402
 import torch  # noqa: E402
-from torch._inductor import config as inductor_config  # noqa: E402
+from torch._inductor import config as inductor_config
 from torch._inductor.virtualized import V  # noqa: E402
-from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb  # noqa: E402
 
-from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_assignment  # noqa: E402
-from pytorchsim.frontend.inductor.memory_space_assignment import (  # noqa: E402
-    Kernel, Machine, Prefetch, Value, Walk, _linear_over, _merged, assign, is_view, sees_slot)
-from pytorchsim_triton_compiler.contract.scratchpad import scratchpad_layout  # noqa: E402
+from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_assignment
+from pytorchsim.frontend.inductor.memory_space_assignment import (
+    Kernel, Machine, Value, Walk, _leaves_a_run, _mask_bounds, _merged, _slot_shapes, assign, is_view, sees_slot)
+from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
+from pytorchsim.frontend.inductor.memory_space_assignment import Prefetch, _linear_over
+from pytorchsim_triton_compiler.contract.scratchpad import scratchpad_layout
 
 MIB = 1 << 20
 MACHINE = Machine(capacity=128 * MIB, scoped=32 * MIB, dram=1e12, flops=1e15, transcendentals=1e12, clock=1e9)
@@ -96,18 +99,48 @@ def test_a_result_walked_across_its_last_dimensions_is_laid_out_by_them_together
     assert [sees_slot(walk, at) for at in shapes] == [False, True], shapes
 
 
-def test_a_multirow_slot_needs_whole_lane_rounds_beyond_one_round():
-    for columns, fits in [(64, True), (128, True), (192, False), (256, True), (8400, False)]:
-        layout = scratchpad_layout((4, columns), (columns, 1), 128)
-        for axes in ([(4, columns), (columns, 1), (16, 0)], [(16, 0), (4, columns), (columns, 1)]):
-            assert is_view(axes, 0, layout) == fits, axes
+def test_a_lane_holds_the_longest_dimension_beside_it_in_a_run():
+    layouts = lambda sizes, strides: [
+        (at.rows, at.columns) for at in (scratchpad_layout(*shape, 128) for shape in _slot_shapes(sizes, strides))]
+    assert layouts([1, 28, 1024, 128], [3670016, 128, 3584, 1])[0] == (1024, 3584), "tokens, then heads"
+    assert layouts([1, 28, 1024, 128], [3670016, 131072, 128, 1])[0] == (28672, 128), "heads, then tokens"
+    assert layouts([1024, 2048], [2048, 1]) == [(1024, 2048)], "the whole tensor as one run has nothing beside it"
+    assert layouts([1024, 16, 80], [1280, 80, 1]) == [], "no head but the first would start in lane 0"
 
+
+def test_an_axis_that_leaves_a_run_inside_its_tile_sees_no_slot():
+    leaves = lambda heads, features: _leaves_a_run(
+        [128, heads * features], [(128, features), (heads, 128 * features), (features, 1)])
+    assert not leaves(8, 256), "each head starts a tile of its own or lies in one from lane 0"
+    assert not leaves(28, 128), "a lane tile a head"
+    assert not _leaves_a_run([128, 2048], [(128, 2048), (8, 256), (256, 1)]), "one run"
+    assert leaves(8, 96), "a head ends inside a tile of 1024, which 96 does not divide"
+    assert not _leaves_a_run([32, 768], [(32, 768), (8, 96), (96, 1)]), "one run of 768"
+    keys = [40960, 128], [(8, 131072), (5, 0), (1024, 128), (128, 1)]
+    assert _leaves_a_run(*keys) and not _leaves_a_run(*keys, template=False), "a reduction has the 5 as a loop of its own"
+
+
+def test_a_part_of_a_padded_concatenation_of_another_is_read_in_its_slot():
+    """A load of [4096, 448] in a kernel of 4128 by 512 ends with the masks of both, and sees rows that lie as lanes."""
+    row, column = sympy.symbols("p0 p1")
+
+    def block(make):
+        graph = torch.fx.Graph()
+        graph.output(make(graph, graph.placeholder("ops")))
+        return SimpleNamespace(graph=graph)
 
 def test_a_repeated_column_group_is_not_a_lane_view():
     slot = scratchpad_layout((128, 1024), (1024, 1), 128)
     assert is_view([(4, 256), (1, 0), (128, 1024), (256, 1)], 0, slot)
     assert not is_view([(4, 256), (2, 0), (128, 1024), (256, 1)], 0, slot)
 
+    body = SimpleNamespace(
+        root_block=masked("masked_subblock1", "index0", 4096), subblocks={
+            "masked_subblock1": masked("masked_subblock2", "index1", 448),
+            "masked_subblock2": block(lambda graph, ops: graph.call_method(
+                "load", (ops, "buf", graph.call_module("get_index", ("index2",)))))},
+        indexing_exprs={"index0": row, "index1": column, "index2": 448 * row + column})
+    bounds = _mask_bounds(body, "buf", "index2")
 
 def test_a_prologue_only_needs_to_be_linear_within_the_template_axis():
     assert _linear_over([(8, 1024), (4, 128), (128, 1)], 512)

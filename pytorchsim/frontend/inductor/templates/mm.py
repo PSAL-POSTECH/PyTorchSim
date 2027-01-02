@@ -19,7 +19,10 @@ from torch._inductor.virtualized import V
 
 from pytorchsim import config
 from pytorchsim.frontend.decomposition.matmul import folded
+from pytorchsim.frontend.inductor import memory_space_assignment
 from pytorchsim.frontend.inductor.gemm_tiles import gemm_tiles
+from pytorchsim.frontend.inductor.matmul_window import Load, Matmul, Side
+from pytorchsim.frontend.postgrad.assign_layouts import ORDERS, VIEWS
 from pytorchsim.frontend.postgrad.compute_dot_operands import DOT_OPERANDS
 from torch._inductor.runtime.runtime_utils import ceildiv
 from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
@@ -38,10 +41,24 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
     """mm and bmm: the offered tiles of this machine, and the spec their choices are timed with."""
 
     bias = False
+    def _get_template_configs_impl(self, kernel_inputs, op_name, **kwargs):
+        """Upstream's, for the tiles of a GEMM whose A is where memory_space_assignment will have it: one another kernel
+        makes, of no more bytes than the scratchpad gives a graph, is on chip; an input of the graph is read from DRAM."""
+        a = kernel_inputs.nodes()[kernel_inputs._mat1_idx]
+        held = memory_space_assignment._machine(config.CONFIG_MACHINE).budget
+        size = V.graph.sizevars.optimization_hint(a.get_layout().storage_size()) * a.get_dtype().itemsize
+        self.a_on_chip = a.get_name() not in V.graph.graph_inputs and size <= held
+        yield from super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs)
 
     def _tiles(self, m, n, k, dtype_size):
-        """The tiles offered for an m x n x k GEMM, cheapest first."""
-        return gemm_tiles(m, n, k, dtype_size, bias=self.bias)[:offered()]
+        """The tile offered for an m x n x k GEMM, the cheapest, or none."""
+        return gemm_tiles(m, n, k, dtype_size, self.bias, self._matmul(m, n, k, dtype_size))[:1]
+
+    def _matmul(self, m, n, k, dtype_size):
+        """The Matmul of `batch` such GEMMs before what is fused is known."""
+        pack = max(4 // int(dtype_size), 1)
+        return Matmul(m, n, k, a=Side((Load(pack, self.a_on_chip),)), b=Side((Load(pack, False),)),
+                      outputs=((pack, False),), batch=self.batch)
 
     def _get_config_generator(self):
         def configs(m, n, k, **kwargs):

@@ -14,7 +14,8 @@ from pytorchsim.frontend.inductor.backend_options import backend_options
 
 class NpuKernel(TritonKernel):
     """npu_split: {pointwise prefix: (programs, piece)}, outermost first, from NpuScheduling; the blocks are the
-    fixed config's. smaller: the same kernel at smaller blocks, largest first, for a scratchpad this one overflows."""
+    fixed config's, the powers of two that hold npu_steps {prefix: elements a trip takes}. npu_past: {prefix: (elements,
+    step)} of an axis whose loop goes on past its length, masked. smaller: the same kernel at smaller blocks."""
 
     def __init__(self, tiling, *args, npu_split=None, **kwargs):
         self.npu_split = npu_split or {}

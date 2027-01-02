@@ -20,6 +20,7 @@ from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.loop_body import LoopBody, MemoryUsageType
+from torch._inductor.runtime import hints
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
 from torch._inductor.scheduler import Scheduler, SchedulerNode
@@ -28,8 +29,9 @@ from torch._inductor.virtualized import V
 from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
-from pytorchsim.frontend.decomposition.softmax import row_loop
-from pytorchsim.frontend.inductor import halves, kernel_order, long_division, memory_space_assignment, reduction_window
+from pytorchsim.frontend.decomposition.softmax import reads_rows, row_loop
+from pytorchsim.frontend.inductor import (
+    gather_window, halves, kernel_order, long_division, memory_space_assignment, reduction_window)
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
@@ -135,7 +137,13 @@ def split(lengths, cores):
     return out
 
 
-def blocks(lengths, lane, lanes):
+def _most_elements(lengths):
+    """The most elements of a block over the axes `lengths`: Triton's own limit for a reduction, and Inductor's lower
+    one for a pointwise kernel."""
+    return TRITON_MAX_TENSOR_NUMEL if any(map(prefix_is_reduction, lengths)) else hints.TRITON_MAX_TENSOR_NUMEL
+
+
+def blocks(lengths, lane, lanes, halve=True):
     """{prefix: block} of the axes `lengths`, outermost first, as PTB places them: the axes inside the lane axis (the
     outermost of length above one; those outside it 1) filled innermost-out within one lane's `lane` elements, a
     power of two over each or the largest left, which it loops over; the lane axis over `lanes` with what is left."""
@@ -153,9 +161,10 @@ def blocks(lengths, lane, lanes):
     return {**dict.fromkeys(prefixes[:at], 1), **out}
 
 
-def minor_axis(nodes, lengths, lanes):
-    """The axis of `lengths` the lanes take in the reductions `nodes`, as XLA lays a reduce's operand: the one the widest
-    read steps by least in memory (row-major, a reduced axis no exception), of at least lanes / 4 elements; or None."""
+def minor_axis(nodes, lengths, lanes, slots=()):
+    """The axis of `lengths` the lanes take in the reductions `nodes`, as XLA lays a reduce's operand: the one walking
+    the dimension over the lanes of the widest read, where that is one of `slots`, else the one the read steps by least
+    in memory (row-major, a reduced axis no exception), of at least lanes / 4 elements; or None."""
     axes = [p for p, n in lengths.items() if n != 1]
     widest, minor = 0, None
     for body in (n._body.merge_loops() for n in nodes):
@@ -187,16 +196,53 @@ def minor_blocks(lengths, minor, lane, lanes):
     return {p: out[p] for p in lengths}
 
 
-def block_plans(lengths, lane, lanes, minor=None):
+def walked_axes(nodes, names, lengths):
+    """{buffer: the axes of `lengths` its index walks} of each of the buffers `names` that the loops `nodes` access:
+    every axis where an index is taken from another buffer, or the loops are not the kernel's."""
+    axes = [p for p, n in lengths.items() if n != 1]
+    kept = [p for p in axes if not prefix_is_reduction(p)]
+    walked = {name: set() for name in names}
+    for body in (n._body.merge_loops() for n in nodes):
+        loops = [(v, n) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns) if n != 1]
+        own = next((some for some in (axes, kept) if [lengths[p] for p in some] == [n for _, n in loops]), None)
+        steady = {v for vs in body.vars for v in vs}
+        for entry in (e for entries in body.memory_usage.values() for e in entries if e.buffer_name in walked):
+            used = body.indexing_exprs[entry.index_name].free_symbols
+            walked[entry.buffer_name].update(
+                axes if own is None or not used <= steady else (p for p, (v, _) in zip(own, loops) if v in used))
+    return walked
+
+
+def lane_bytes(walked, plan, lane_axis, lanes):
+    """The bytes of a lane that the tiles of the buffers `walked` (walked_axes) take at the blocks `plan`, `lane_axis`
+    over the lanes."""
+    return sum(V.graph.get_dtype(name).itemsize
+               * math.prod(ceildiv(plan[p], lanes) if p == lane_axis else plan[p] for p in axes)
+               for name, axes in walked.items())
+
+
+def block_plans(lengths, lane, lanes, minor=None, halve=True):
     """`blocks`, or `minor_blocks` of the axis `minor`, of a lane of `lane` elements, then of half as many, and so on to
     one: each different plan once."""
     plans = []
     while lane >= 1:
-        plan = minor_blocks(lengths, minor, lane, lanes) if minor else blocks(lengths, lane, lanes)
+        plan = minor_blocks(lengths, minor, lane, lanes) if minor else blocks(lengths, lane, lanes, halve)
         if plan not in plans:
             plans.append(plan)
         lane //= 2
     return plans
+
+
+def whole_plans(lengths, lane, lanes):
+    """`block_plans` of the reduced axes within what the pointwise ones, a block each, leave of a lane of `lane` elements;
+    none where they leave nothing or an axis's length is unknown."""
+    reduced = {p: n for p, n in lengths.items() if prefix_is_reduction(p)}
+    if not reduced or not all(isinstance(n, int) for n in lengths.values()):
+        return []
+    whole = {p: next_power_of_2(n) for p, n in lengths.items() if p not in reduced}
+    size = math.prod(whole.values())
+    room = min(lane // ceildiv(size, lanes), TRITON_MAX_TENSOR_NUMEL // size)
+    return [{**whole, **plan} for plan in block_plans(reduced, room, 1)]
 
 
 def one_each(axes, ranges, reduction_numel):
@@ -269,10 +315,9 @@ class NpuScheduling(TritonScheduling):
         return super()._codegen_single_template(kernel, *args, **kwargs)
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
-        """One kernel, planned here as a fixed config: its pointwise axes split over the cores, a block per axis within
-        the scratchpad its buffers share (a reduction persistent when its axes fit whole), or XLA's window
-        (reduction_window) where it ends in a reduce. The buffers the compiler adds are not counted, so it holds itself
-        at smaller blocks too (`smaller`), which FirstFit builds when it does not fit."""
+        """One kernel, planned here as a fixed config: its pointwise axes split over the cores, and XLA's window
+        (reduction_window) over axes it ends in, or a block per axis within the scratchpad its buffers share; also at
+        smaller blocks (`smaller`), which FirstFit builds when it does not fit. Persistent if reduced axes fit whole."""
         if any(node.is_split_scan() for node in kernel_features.scheduler_nodes()):
             return super().create_kernel_choices(kernel_features, kernel_args, kernel_kwargs)
         lengths = {p: max(int(n), 1) if isinstance(n, (int, sympy.Integer)) else n
@@ -283,15 +328,17 @@ class NpuScheduling(TritonScheduling):
         machine = config.CONFIG_MACHINE
         held = sum(V.graph.get_dtype(name).itemsize for name in kernel_features.buf_accesses())
         self.kernel_type.apply_feature_required_overrides(kernel_features, kernel_kwargs)
-        kernels = []
+        cut = split({p: n for p, n in lengths.items() if not prefix_is_reduction(p)}, cores)
+        gathered = gather_window.plans(kernel_features, {p: cut[p][1] if p in cut else n for p, n in lengths.items()})
+        lengths, plans, past = not gathered and self._windows(kernel_features, lengths) or (lengths, None, {})
+        npu_split = split({p: n for p, n in lengths.items() if not prefix_is_reduction(p)}, cores)
         pieces = {p: npu_split[p][1] if p in npu_split else n for p, n in lengths.items()}
-        minor = minor_axis(kernel_features.reduction_nodes(), lengths, machine.vector_lanes)
-        plans = block_plans(pieces, max(machine.spad_budget // held, 1), machine.vector_lanes, minor)
-        window = reduction_window.blocks(kernel_features, pieces) if kernel_features.is_reduction() else None
-        if window:
-            plans = [window] + [p for p in plans if p != window]
-        for block in memory_space_assignment.over_lanes(plans, pieces, machine.vector_lanes):
-            kwargs = {**kernel_kwargs, "npu_split": npu_split}
+        kernels = []
+        for steps in plans or self._block_plans(kernel_features, lengths, pieces, gathered):
+            steps = {p: min(n, pieces[p]) if isinstance(pieces[p], int) else n for p, n in steps.items()} \
+                if plans else steps
+            block = {p: next_power_of_2(n) for p, n in steps.items()}
+            kwargs = {**kernel_kwargs, "npu_split": npu_split, "npu_steps": steps, "npu_past": past}
             if kernel_features.is_reduction():
                 persistent = kwargs.setdefault("override_persistent_reduction", all(
                     isinstance(n, int) and block[p] >= n for p, n in lengths.items() if prefix_is_reduction(p)))
@@ -301,6 +348,46 @@ class NpuScheduling(TritonScheduling):
             kernels += super().create_kernel_choices(kernel_features, kernel_args, kwargs)
         kernels[0].smaller = kernels[1:]
         return kernels[:1]
+
+    @staticmethod
+    def _windows(features, lengths):
+        """reduction_window.plan, of the windows that loops_over_lanes takes; None for none."""
+        return reduction_window.plan(features, lengths, lambda axes, steps: memory_space_assignment.loops_over_lanes(
+            V.graph.scheduler.current_node, steps, axes, config.CONFIG_MACHINE.vector_lanes))
+
+    @staticmethod
+    def _block_plans(features, lengths, pieces, gathered):
+        """The blocks to try, largest first, of a kernel no window is found for, `pieces` of its axes `lengths` a
+        core: those of a gather of whole rows (gather_window) first; last those with the lanes along each long axis in
+        turn, where slots allow no other; whole over the rows a row_max reads (reads_rows), the last axis where the
+        kernel reduces."""
+        machine = config.CONFIG_MACHINE
+        held = sum(V.graph.get_dtype(name).itemsize for name in features.buf_accesses())
+        minor = minor_axis(features.reduction_nodes(), lengths, machine.vector_lanes,
+                           memory_space_assignment.held_in_scratchpad(V.graph.scheduler.current_node)[0])
+        lane = max(machine.spad_budget // held, 1)
+        walked = walked_axes(features.scheduler_nodes(), features.buf_accesses(), lengths)
+        lane_axis = minor or next((p for p, n in pieces.items() if n != 1), None)
+        plans, unhalved = (
+            [plan for plan in block_plans(pieces, machine.spad_budget, machine.vector_lanes, minor, halve)
+             if lane_bytes(walked, plan, lane_axis, machine.vector_lanes) <= machine.spad_budget]
+            for halve in (True, False))
+        plans = gathered + [p for p in plans if p not in gathered]
+        by_axis = [block_plans(pieces, lane, machine.vector_lanes, p) for p, n in pieces.items()
+                   if isinstance(n, int) and n >= machine.vector_lanes and not prefix_is_reduction(p)]
+        tries = [plans, unhalved, whole_plans(pieces, lane, machine.vector_lanes), *by_axis]
+        if any(map(reads_rows, features.scheduler_nodes())):
+            body = next(n._body.merge_loops() for n in features.scheduler_nodes() if reads_rows(n))
+            loops = [v for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns) if n != 1]
+            axes = [p for p in lengths if lengths[p] != 1]
+            rows = axes[-1] if features.reduction_nodes() or len(axes) != len(loops) else axes[
+                loops.index(row_loop(body))]
+            tries = [[p for p in some if p[rows] >= pieces[rows]] for some in tries]
+            if not any(tries):
+                raise RuntimeError(f"no block of whole rows of {pieces[rows]} fits {features.scheduler_nodes()}")
+        return next((taken for some in tries if (
+            taken := [p for p in some if memory_space_assignment.loops_over_lanes(
+                V.graph.scheduler.current_node, p, pieces, machine.vector_lanes)])), next(filter(None, tries), [])[:1])
 
     def codegen_node_schedule_with_kernel(self, node_schedule, kernel):
         """Upstream's, for the kernel and its smaller ones; one that would not take the kernel's own launch (other

@@ -1,6 +1,7 @@
 import os
 import sys
 import torch
+from torch._dynamo.utils import counters
 sys.path.insert(0, os.path.join(os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim"), "tests"))
 from result_check import check_result
 
@@ -27,6 +28,36 @@ def test_addBMM(device, batch_size=1, m=32, n=16, k=64, bias_rank=1):#TODO: Fusi
     res = opt_fn(a, b, bias)
     out = bmm(a.cpu(), b.cpu(), bias.cpu())
     check_result("BMM Forward", res, out, rtol=5e-2, atol=5e-2)
+
+def test_rounded_results(device, batch_size=8, n=64):
+    """fp32 results: one read by products alone, one moved into parts of a tensor that products read, one read besides.
+    The reference rounds what its products read, which these sums of large terms of either sign show in their digits."""
+    def products(a, w, x, bmm=torch.bmm):
+        w = w.float()
+        made = bmm(a.float(), w)
+        scaled = (made.sort(-1).values * 0.01).sort(-1).values
+        parts = torch.zeros(batch_size, 2 * n, n, device=a.device)
+        parts[:, :n] = (scaled - x[:, :n]).cumsum(-1)
+        parts[:, n:] = bmm(scaled, w)
+        return bmm(parts, w), bmm(scaled.transpose(1, 2), scaled), parts.to(torch.bfloat16), made
+    torch.manual_seed(0)
+    randn = lambda *size: torch.randn(size, dtype=torch.bfloat16)
+    inputs = randn(batch_size, n, n), randn(batch_size, n, n), randn(batch_size, 2 * n, n).float()
+    rounded = lambda a, b: torch.bmm(a.to(torch.bfloat16).float(), b.to(torch.bfloat16).float())
+    counters.clear()
+    res = torch.compile(dynamic=False)(products)(*(x.to(device) for x in inputs))
+    assert counters["inductor"]["npu_rounded_results"], "No fp32 result was made in bf16"
+    for name, got, want in zip(("Parts", "Transposed", "Joined", "Kept"), res, products(*inputs, rounded)):
+        check_result(f"BMM of Rounded Results {name}", got, want, rtol=5e-2, atol=5e-2)
+
+def test_zeros_operand(device, batch_size=8, n=64):
+    """A product with zeros that nothing else reads, which its kernel makes itself."""
+    def product(a, x):
+        return x - torch.bmm(a, torch.zeros_like(a))
+    torch.manual_seed(0)
+    a, x = torch.randn(batch_size, n, n), torch.randn(batch_size, n, n)
+    res = torch.compile(dynamic=False)(product)(a.to(device), x.to(device))
+    check_result("BMM with Zeros", res, product(a, x))
 
 if __name__ == "__main__":
     device = torch.device("npu:0")

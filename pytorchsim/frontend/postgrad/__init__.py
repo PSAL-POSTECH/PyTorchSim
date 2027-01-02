@@ -19,11 +19,14 @@
 from pytorchsim.frontend import GraphModulePasses
 from pytorchsim.frontend.postgrad import should_reinplace_scatter
 from pytorchsim.frontend.postgrad.complex_to_real import complex_to_real
+from pytorchsim.frontend.postgrad.compute_dot_operands import compute_dot_operands
+from pytorchsim.frontend.postgrad.divide_once import divide_once
 from pytorchsim.frontend.postgrad.int8_matmul import int8_matmul
 from pytorchsim.frontend.postgrad.split_int64 import split_int64
+from pytorchsim.frontend.postgrad.subtract_once import subtract_once
 
 PASSES = GraphModulePasses(
-    __file__, [complex_to_real, int8_matmul, split_int64],
+    __file__, [complex_to_real, divide_once, subtract_once, int8_matmul, split_int64, compute_dot_operands],
     cleanup=True)
 
 

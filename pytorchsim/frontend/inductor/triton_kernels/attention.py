@@ -3,6 +3,7 @@
 takes the call; the math backend's op elsewhere."""
 
 import math
+from typing import Optional
 
 import torch
 import triton
@@ -15,6 +16,14 @@ from pytorchsim import config
 from pytorchsim.frontend.decomposition.matmul import summed_products
 from pytorchsim.frontend.inductor.triton_kernels import fits_scratchpad
 from pytorchsim.frontend.inductor.lowering import NpuLowering, Decline
+
+@torch.library.custom_op("torchsim::sdpa_in_parts", mutates_args=())
+def sdpa_in_parts(query: list[torch.Tensor], key: list[torch.Tensor], value: torch.Tensor,
+                  attn_bias: Optional[torch.Tensor], dropout_p: float, is_causal: bool, scale: float) -> torch.Tensor:
+    """SDPA of a query and a key each given as the parts of its last dimension, which no kernel has to join."""
+    return _math(torch.cat(query, -1), torch.cat(key, -1), value, attn_bias, dropout_p, is_causal, scale=scale)
+
+
 
 
 class FusedSDPA(NpuLowering):

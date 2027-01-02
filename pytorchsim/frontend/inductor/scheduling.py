@@ -2,6 +2,7 @@
 of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader (a reduction, what a broadcast reads);
 NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
+import dataclasses
 import math
 import weakref
 
@@ -17,16 +18,17 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.loop_body import LoopBody, MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
-from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import Scheduler, SchedulerNode
 from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
 from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor import halves, long_division, memory_space_assignment, reduction_window
+from pytorchsim.frontend.inductor import halves, kernel_order, long_division, memory_space_assignment, reduction_window
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
@@ -55,6 +57,17 @@ SLICING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, o
 SCATTERS = (torch.ops.aten.index_put.default, torch.ops.aten.index_put_.default)
 
 RESHAPES = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, torch.ops.aten.reshape.default)
+def is_whole_tiles(x, whole):
+    """Whether the slice `x` is the first elements of `whole` and fills as many tiles on the v6e: XLA makes
+    a bitcast of it, no kernel."""
+    (_, view), (_, full) = map(ir.as_storage_and_layout, (x, whole))
+    if (view.offset, list(view.stride)) != (full.offset, list(full.stride)) or not all(
+            isinstance(n, (int, sympy.Integer)) for n in (*view.size, *full.size)):
+        return False
+    part, every = (kernel_order.tiled_elements([int(n) for n in t.size], full.stride) for t in (view, full))
+    return part == every
+
+
 class Alone(ir.Pointwise):
     """What a kernel computes that nothing is fused with, as XLA's custom calls, gathers and clamps of their indices
     are, and which every kernel reads from memory, even places or a constant, that Inductor would write into each."""
@@ -310,6 +323,52 @@ def _is_reduction(node):
     return type(node) is SchedulerNode and not node.is_template() and node.is_reduction()
 
 
+def _is_dot_input(node):
+    """Whether all `node` does is compute what one matmul, and nothing else, reads."""
+    if type(node) is not SchedulerNode or node.is_template() or node.is_reduction():
+        return False
+    users = [user.node for out in node.get_outputs() for user in out.users]
+    return (len(users) == 1 and hasattr(users[0], "is_template") and users[0].is_template()
+            and node.get_name() in users[0].get_template_node_or_throw().get_allowed_prologue_inps())
+
+
+def made_apart(x, constants=None):
+    """`x`, or where it is a computed value on npu, `x` of a buffer that the slices and concatenations of it, and kernels
+    written by hand, share. What else reads the value computes it: XLA duplicates what is not expensive into each reader
+    that can fuse it, and these fuse no computation, a pad or a concatenation (`constants` no None) not even places or,
+    if so, a constant. Its slot is that of the value's node."""
+    if not isinstance(x, ir.TensorBox) or ir.get_device_type(x) != "npu":
+        return x
+    views, made = [], x.data
+    while isinstance(made, ir.BaseView) and type(made) is not ir.View:
+        views.append(made)
+        made = made.data
+    held = made.unwrap_view() if isinstance(made, ir.BaseView) else made
+    value = held.data if isinstance(held, ir.StorageBox) else held
+    joined = constants is not None and isinstance(value, ir.Pointwise)
+    used = value.inner_fn_opcount().used_ops if joined else frozenset()
+    joined = joined and "load" not in used and FREE_OPS.issuperset(used) and (constants or "index_expr" in used)
+    if not joined and (not NpuScheduling.is_own_buffer(value, broadcast=True)
+                       or NpuScheduling.is_own_buffer(value, broadcast=False)):
+        return x
+    from torch._inductor.lowering import lowerings
+
+    buffers = V.graph.__dict__.setdefault("npu_made_apart", {})
+    if id(made) not in buffers:
+        x = ir.TensorBox(made)
+        buffer = lowerings[torch.ops.aten.clone.default](x) if not joined else Alone.create(
+            device=x.get_device(), dtype=x.get_dtype(), inner_fn=x.make_loader(), ranges=x.get_size())
+        buffer.realize()
+        if getattr(value, "origin_node", None) is not None:
+            for held in halves.buffers(buffer):
+                held.data.data.made_for = value.origin_node, None
+        buffers[id(made)] = made, buffer.data
+    out = buffers[id(made)][1]
+    for view in reversed(views):
+        out = dataclasses.replace(view, data=out)
+    return ir.TensorBox(out)
+
+
 def _launch(kernel):
     """What a call of `kernel` takes and leaves to the graph."""
     _, call_args, _, arg_types = kernel.args.python_argdefs()
@@ -393,6 +452,35 @@ def _install_shared_values():
     ir.Pointwise.make_loader = make_loader
 
 
+def _install_dot_operands():
+    """Fuse what a dot computes (compute_dot_operands) whichever views lie between them: where upstream compares a read
+    and a write of as many loops as they stand, compare the elements they walk too; and walk an operand as the dot reads
+    it, where Inductor orders its loops by the tensors it is computed from."""
+    upstream, fuse_nodes = Scheduler.fusable_read_and_write, Scheduler.fuse_nodes
+
+    def fusable_read_and_write(self, read, write):
+        """Upstream's answer, or for an operand of a dot its answer on the loops merged."""
+        if upstream(self, read, write):
+            return True
+        made = self.name_to_buf.get(write.name)
+        return (made is not None and made.defining_op_name() in V.graph.invoke_quant_ops
+                and isinstance(read, MemoryDep) and upstream(self, read.normalize(), write.normalize()))
+
+    def fuse_nodes_in_order(self, nodes):
+        """Upstream's, the loops of each operand of a dot in the order it is written first."""
+        for node in nodes:
+            if not node.is_template() and not node.is_reduction() and not V.graph.invoke_quant_ops.isdisjoint(
+                    node.get_operation_names()):
+                write, = node.read_writes.writes
+                steps = [int(write.index.coeff(v)) for v in write.var_names]
+                order = sorted(range(len(steps)), key=lambda at: -steps[at])
+                if order != sorted(order):
+                    node.apply_new_loop_order(order)
+        return fuse_nodes(self, nodes)
+
+    Scheduler.fusable_read_and_write, Scheduler.fuse_nodes = fusable_read_and_write, fuse_nodes_in_order
+
+
 def _moves_halves(target):
     """Whether the lowering of the op `target` may leave its 64-bit operands and results as halves: one that computes
     element by element, or that moves, widens or gathers elements."""
@@ -440,6 +528,8 @@ def install():
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
+    _install_dot_operands()
+    _install_shared_values()
     _install_halves()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3

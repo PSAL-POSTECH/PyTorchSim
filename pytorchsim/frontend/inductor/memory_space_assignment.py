@@ -782,6 +782,12 @@ def _plan(scheduler):
         kernels.append(Kernel(node.get_name(), _compute_seconds(node, machine), reads, writes,
                               frozenset(_takes_in_dram(node, reads.keys() | writes.keys()))))
     values = _values(nodes, kernels)
+    inputs = {v.name for v in values if v.is_input}
+    there = {v.name for v in values if v.is_output}.union(*(k.dram - inputs for k in kernels))
+    for j, (node, kernel) in enumerate(zip(nodes, kernels)):
+        if not node.is_template():
+            dram = _passes_rows(node, (kernel.reads.keys() | kernel.writes.keys()) - kernel.dram - there)
+            kernels[j], there = kernel._replace(dram=kernel.dram | dram), there | dram - inputs
     plan = assign(kernels, values, machine, _copy_bytes(nodes, values))
     _log(plan)
     return plan
@@ -872,6 +878,24 @@ def _takes_in_dram(node, names):
             if (wraps or at.lanes < run < at.columns or not sees_slot(walk, at, whole=name in V.graph.graph_inputs)
                     or (sub in widths and not _linear_over(walk.axes, widths[sub]))):
                 out.add(name)
+    return out
+
+
+def _passes_rows(node, names):
+    """Those of the buffers `names` whose rows an axis of the generated `node` runs on past, where none of its blocks
+    both ends with them and suits the others: over_lanes has none for a kernel that finds all on chip."""
+    from torch._inductor.loop_body import LoopBody
+    from torch._inductor.virtualized import V
+
+    hint, lanes, out = V.graph.sizevars.optimization_hint, int(config.CONFIG_MACHINE.vector_lanes), set()
+    sizes = [sub._body.sizes for sub in node.get_nodes() if isinstance(getattr(sub, "_body", None), LoopBody)]
+    longest = max(sizes, key=lambda parts: sum(map(len, parts)), default=())
+    lengths = {f"{kind}{i}": int(hint(n)) for kind, part in zip("xr", longest) for i, n in enumerate(part)}
+    for p, found in _lane_steps(node, names, lengths).items():
+        n = lengths[p]
+        if not any(all(not _is_past(1 << i, n, *at) and not _is_short(1 << i, n, *at, lanes) for _, *at in found)
+                   for i in range(n.bit_length() + 1)):
+            out |= {name for name, *at in found if _is_past(n, n, *at)}
     return out
 
 
@@ -984,14 +1008,18 @@ def over_lanes(plans, lengths, lanes):
     end, and not on into the next row, which starts at lane 0 again; then the last with the axes that walk none halved
     on to one. When none does, each with its axes along one brought to such a block, the others halved, outermost
     first, to keep its size."""
-    steps = _lane_steps(lengths)
+    from torch._inductor.virtualized import V
+
+    plan, node = _get_plan(), V.graph.scheduler.current_node
+    j = plan and plan.index.get(node.get_name())
+    held = plan.reads.get(j, set()) | plan.writes.get(j, set()) if j is not None else set()
+    steps = _lane_steps(node, held, lengths)
 
     def past(plan, p):
-        return any(min(plan[p], lengths[p]) * step > columns for step, columns in steps[p])
+        return any(_is_past(plan[p], lengths[p], *at) for _, *at in steps[p])
 
     def short(plan, p):
-        return any(plan[p] * step % lanes and plan[p] * step < min(lengths[p] * step, columns)
-                   for step, columns in steps[p])
+        return any(_is_short(plan[p], lengths[p], *at, lanes) for _, *at in steps[p])
 
     fit = [plan for plan in plans if not any(past(plan, p) or short(plan, p) for p in steps)]
     if fit:
@@ -1015,32 +1043,39 @@ def over_lanes(plans, lengths, lanes):
     return out
 
 
-def _lane_steps(lengths):
-    """{axis: {(the elements a step of it moves along the last dimension of a tensor the kernel being generated has in
-    the scratchpad, that dimension's length, or the axis's where a load's masks leave a part of it inside one row)}} of
-    the kernel axes `lengths` that walk one; none of a node of other loops than those, or those a reduction leaves."""
+def _is_past(block, n, step, columns):
+    """Whether a tile of `block` of an axis of `n`, each `step` elements on, leaves its row of `columns`."""
+    return min(block, n) * step > columns
+
+
+def _is_short(block, n, step, columns, lanes):
+    """Whether it ends inside a lane round its row goes on in."""
+    return block * step % lanes != 0 and block * step < min(n * step, columns)
+
+
+def _lane_steps(node, names, lengths):
+    """{axis: {(name, the elements a step of it moves along the last dimension of the slot of that buffer, one of
+    `names`, that dimension's length, or the axis's where a load's masks leave a part of it inside one row)}} of the
+    axes `lengths` of `node`'s kernel that walk one; none where its loops are not those, or those a reduction leaves."""
     from torch._inductor.utils import prefix_is_reduction
     from torch._inductor.virtualized import V
 
-    plan, node, real = _get_plan(), V.graph.scheduler.current_node, V.graph.scheduler.mutation_real_name
-    j = plan and plan.index.get(node.get_name())
-    if j is None:
-        return {}
-    held = plan.reads.get(j, set()) | plan.writes.get(j, set())
-    axes, out = [p for p, n in lengths.items() if n != 1], {}
+    real, out = V.graph.scheduler.mutation_real_name, {}
+    axes = [p for p, n in lengths.items() if n != 1]
     kept = [p for p in axes if not prefix_is_reduction(p)]
     for sub in node.get_nodes():
         for name, walk in _walks(sub):
             name = real.get(name, name)
             loops = [(n, step) for n, step in walk.axes or () if n != 1]
             over = next((ps for ps in (axes, kept) if [n for n, _ in loops] == [lengths[p] for p in ps]), None)
-            if name not in held or over is None:
+            if name not in names or over is None:
                 continue
             at, (low, high) = slot_layout(name), walk.live or (0, math.inf)
             in_row = (walk.offset + low) % at.columns + high - low <= at.columns
             for p, (n, step) in zip(over, loops):
                 if step % at.columns:
-                    out.setdefault(p, set()).add((step, max(n, at.columns) if in_row and step == 1 else at.columns))
+                    out.setdefault(p, set()).add(
+                        (name, step, max(n, at.columns) if in_row and step == 1 else at.columns))
     return out
 
 

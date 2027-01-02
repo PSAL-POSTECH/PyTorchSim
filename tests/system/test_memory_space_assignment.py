@@ -4,6 +4,7 @@ result on chip, a turned one a fused prologue would gather is in DRAM, and so is
 rotary embedding swaps. Breaks when the plan or its statement drifts."""
 import functools
 import json
+import math
 import os
 import sys
 from unittest import mock
@@ -243,6 +244,19 @@ def test_a_table_of_cosines_then_sines_repeated_over_the_heads():
         got, specs = _compile(functools.partial(rotate, half), x, table)
         torch.testing.assert_close(got, rotate(half, x, table), rtol=0, atol=0)
         assert {a["memory"] for a in specs[-1]["args"] if a["sizes"] == [16, 128]} == {memory}, (half, specs[-1])
+
+
+def test_rows_no_block_ends_with_are_in_dram():
+    def fn(x, w):
+        heads = (x @ w).view(16, 4, 128).float()
+        return heads.pow(2).sum(-1, keepdim=True).sqrt() + heads
+
+    g = torch.Generator().manual_seed(0)
+    x, w = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [(16, 128), (128, 512)])
+    got, specs = _compile(fn, x, w)
+    torch.testing.assert_close(got, fn(x.float(), w.float()), rtol=1e-6, atol=0)
+    memory = {n: {a["memory"] for s in specs for a in s["args"] if math.prod(a["sizes"]) == n} for n in (64, 8192)}
+    assert memory == {64: {"scratchpad"}, 8192: {"dram"}}, specs
 
 
 if __name__ == "__main__":

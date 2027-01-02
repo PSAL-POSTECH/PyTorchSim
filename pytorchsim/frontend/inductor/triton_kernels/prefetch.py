@@ -25,10 +25,10 @@ def _prefetch_kernel(x_ptr, o_ptr, FIRST: tl.constexpr, ROWS: tl.constexpr, COLU
         tl.store(o_ptr + at, tl.load(x_ptr + at, mask=live), mask=live)
 
 
-def launch(wrapper, name, start=0, size=None, **launched):
-    """Write the launch that copies graph input `name`, or its `size` bytes from byte `start` on (whole rows, or a part
-    of an only row), launched as generate_kernel_call's `launched` says: one program, in the largest blocks of whole
-    rows a lane's scratchpad budget holds, a power of two that divides them."""
+def launch(wrapper, name, start=0, size=None, out=False, **launched):
+    """Write the launch that copies `name` in or `out`, or the blocks of rows (of a single row the columns) that begin in
+    its `size` bytes from byte `start` on, launched as generate_kernel_call's `launched` says: one program, in blocks of a
+    power of two of whole rows, the largest a lane's scratchpad budget and a piece of a copy hold."""
     buffer = ir.InputsKernel.unwrap_storage_for_input(V.graph.get_buffer(name))
     machine, layout = config.CONFIG_MACHINE, buffer.get_layout()
     at, itemsize = memory_space_assignment.slot_layout(name), layout.dtype.itemsize

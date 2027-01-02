@@ -28,6 +28,7 @@ from torch._inductor.virtualized import V
 from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
+from pytorchsim.frontend.decomposition.softmax import row_loop
 from pytorchsim.frontend.inductor import halves, kernel_order, long_division, memory_space_assignment, reduction_window
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
@@ -57,6 +58,7 @@ SLICING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, o
 SCATTERS = (torch.ops.aten.index_put.default, torch.ops.aten.index_put_.default)
 
 RESHAPES = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, torch.ops.aten.reshape.default)
+TILE_AXES = 4
 def is_whole_tiles(x, whole):
     """Whether the slice `x` is the first elements of `whole` and fills as many tiles on the v6e: XLA makes
     a bitcast of it, no kernel."""
@@ -430,6 +432,44 @@ def _put_in_rows(put, copied, x, indices, values, accumulate=False, is_slice=Fal
     return x
 
 
+def _merged_beside(merge, body, loops):
+    """LoopBody `body` with its loops merged by `merge`, `loops` apart."""
+    exprs = body.indexing_exprs
+    apart = {f"lane_loop{k}": v for k, v in enumerate(loops)}
+    body.indexing_exprs = {**exprs, **apart}
+    try:
+        merged = merge(body)
+    finally:
+        body.indexing_exprs = exprs
+    for name in apart:
+        merged.indexing_exprs.pop(name, None)
+    return merged
+
+
+def _install_loops():
+    """Give a merged npu loop body the sizes its loops had at first as `dimensions`: XLA iterates over those. Keep the
+    loops over a buffer's lanes (memory_space_assignment.lane_loops) and over the rows a row_max reads apart."""
+    upstream = LoopBody.merge_loops
+
+    def merge_loops(self):
+        """Upstream's on npu, with an index of each such loop alone among the body's, which no merged loop gives: of
+        those over the lanes and of the rows that lie together, the last joined again where a tile has too few axes."""
+        stored = self.memory_usage[MemoryUsageType.STORE] or self.memory_usage[MemoryUsageType.LOAD]
+        if not stored or V.graph.get_buffer(stored[0].buffer_name).get_device().type != "npu":
+            return upstream(self)
+        lanes, rows = memory_space_assignment.lane_loops(self)
+        if "row_max" in self.op_counts:
+            lanes = list(dict.fromkeys([row_loop(self), *lanes]))
+        loops = list(dict.fromkeys([*lanes, *rows]))
+        tries = (_merged_beside(upstream, self, loops[:kept]) for kept in range(len(loops), -1, -1))
+        merged = next((merged for merged in tries if len(merged.iter_vars) <= TILE_AXES), None) or _merged_beside(
+            upstream, self, lanes)
+        merged.dimensions = getattr(self, "dimensions", self.sizes)
+        return merged
+
+    LoopBody.merge_loops = merge_loops
+
+
 def _install_shared_values():
     """Trace what several ops of a loop body read, and no buffer holds, once for each place: upstream traces it again
     for each reader, twice as often with each step of a chain that reads its values twice."""
@@ -529,6 +569,7 @@ def install():
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
     _install_dot_operands()
+    _install_loops()
     _install_shared_values()
     _install_halves()
     inductor_config.triton.prefer_nd_tiling = True

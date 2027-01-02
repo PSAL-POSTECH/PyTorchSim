@@ -83,14 +83,12 @@ class NpuWrapperCodegen(PythonWrapperCodegen):
             name = memory_space_assignment.cross_program_prefetch()
             if name is not None:
                 prefetch.launch(self, name, cross_program_prefetch=True)
-        planned, at = memory_space_assignment.prefetches_due()
-        while self.prefetches_launched < len(planned) and planned[self.prefetches_launched].launched <= at:
-            piece = planned[self.prefetches_launched]
-            self.prefetches_launched += 1
-            launch = f"{piece.name}+{piece.start}"
-            prefetch.launch(self, piece.name, piece.start, piece.bytes, asynchronous=launch)
-            self.under_way = (*self.under_way, (piece.used, launch))
-        for launch in (launch for used, launch in self.under_way if used == at):
+        planned, at = memory_space_assignment.copies_to_launch()
+        while self.copies_launched < len(planned) and planned[self.copies_launched].launched <= at:
+            piece = planned[self.copies_launched]
+            self.copies_launched += 1
+            launch = f"{piece.name}+{piece.start}#{self.copies_launched}"
+            prefetch.launch(self, piece.name, piece.start, piece.bytes, piece.out, asynchronous=launch)
             self.add_import_once("from pytorchsim.backend.launcher import join_launch")
             self.writeline(f"join_launch({launch!r})")
         self.under_way = tuple((used, launch) for used, launch in self.under_way if used != at)

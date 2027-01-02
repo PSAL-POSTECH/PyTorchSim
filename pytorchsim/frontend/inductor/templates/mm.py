@@ -2,19 +2,27 @@
 the top k when the mapping strategy autotunes in timing mode, for upstream's selection to time on TOGSim; none when
 no tile is a legal block. Registered with Inductor's template heuristics."""
 
+import itertools
 import logging
+import math
 
+import sympy
+from torch._inductor import ir
 from torch._inductor.heuristics.template.registry import register_template_heuristic
 from torch._inductor.heuristics.template.triton import BaseConfigHeuristic, MMTemplateConfigMixin
 from torch._inductor.heuristics.template.triton_addmm import AddMMConfigMixin
 from torch._inductor.kernel.bmm import bmm_template
 from torch._inductor.kernel.mm import mm_template
-from torch._inductor.runtime.runtime_utils import ceildiv
+from torch._inductor.runtime.runtime_utils import next_power_of_2
+from torch._inductor.utils import sympy_dot
 from torch._inductor.virtualized import V
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
+from pytorchsim.frontend.decomposition.matmul import folded
 from pytorchsim.frontend.inductor.gemm_tiles import gemm_tiles
+from pytorchsim.frontend.postgrad.compute_dot_operands import DOT_OPERANDS
+from torch._inductor.runtime.runtime_utils import ceildiv
+from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +74,77 @@ class NPUAddmmTemplateConfigHeuristic(AddMMConfigMixin, NPUMMTemplateConfigHeuri
     """addmm and baddbmm: the same tiles with the bias tile counted."""
 
     bias = True
+
+
+def reduced_parts(nodes):
+    """The elements of a row each reduction of scheduler nodes `nodes` folds into one."""
+    return {int(node.group[1][1]) for node in nodes if node.is_reduction()}
+
+
+def folded_axis(nodes, node):
+    """The axis of the output of the template among scheduler nodes `nodes` that the reduction `node` folds: -1 each
+    row or each of its equal parts, -2 the whole columns of each matrix, -3 each whole matrix, 0 the batch; else None."""
+    template = next(n.node for n in nodes if n.is_template())
+    size = template.get_layout().size
+    if len(template.inputs) < 2:
+        return None
+    body = node._body.merge_loops()
+    if len([n for n in size if n != 1]) < 2 or not all(
+            isinstance(n, (int, sympy.Integer)) for n in (*size, *itertools.chain(*body.sizes))):
+        return None
+    (kept, folded), (kept_vars, folded_vars) = body.sizes, body.vars
+    count, made = math.prod(folded), output_names(nodes)
+    strides = {name: V.graph.get_buffer(name).get_layout().stride for name in made}
+    reads = [(index, strides[name][-2] if len(strides[name]) > 1 else size[-1])
+             for name in made for index in body.get_all_read_expr(name)]
+    if not reads or math.prod(kept) * count != math.prod(size):
+        return None
+    dense = lambda ranges, variables: sympy_dot(ir.FlexibleLayout.contiguous_strides(ranges), variables)
+
+    def walks(rows, columns):
+        """Whether every read steps through the (lengths, variables) `rows`, outermost first, by the buffer's row, which
+        Inductor may pad, and through `columns` one element after another."""
+        row, column = dense(*rows), dense(*columns)
+        return all(sympy.expand(index - row * stride - column) == 0 for index, stride in reads)
+
+    if count == size[-1] and walks((kept, kept_vars), (folded, folded_vars)):
+        return -1
+    if (count == size[-1] or count == next_power_of_2(int(count)) and size[-1] % count == 0) and walks(
+            ((), ()), ([*kept, *folded], [*kept_vars, *folded_vars])):
+        return -1
+    b = nodes[next(i for i, n in enumerate(nodes) if n.is_template())].node.inputs[-1]
+    if len(size) == len(b.get_size()) == 3 and count == size[0] and all(sympy.expand(
+            index - dense([*folded, *kept], [*folded_vars, *kept_vars])) == 0 for index, _ in reads):
+        return 0
+    if count == size[-2] and len(folded) == 1 and kept[-1] == size[-1] and walks(
+            ([*kept[:-1], *folded], [*kept_vars[:-1], *folded_vars]), (kept[-1:], kept_vars[-1:])):
+        return -2
+    if count == size[-1] * size[-2] and all(stride == size[-1] and sympy.expand(
+            index - dense([*kept, *folded], [*kept_vars, *folded_vars])) == 0 for index, stride in reads):
+        return -3
+    return None
+
+
+def output_names(nodes):
+    """The buffers in which the kernel of scheduler nodes `nodes` has its template's output or what a loop makes of it."""
+    at = next(i for i, n in enumerate(nodes) if n.is_template())
+    return {name for n in nodes[at:] if n.is_template() or not n.is_reduction() for name in n.get_buffer_names()}
+
+
+def _folds(nodes, axis):
+    """Whether a reduction of scheduler nodes `nodes`, a template's kernel, folds `axis` of its output (folded_axis)."""
+    return any(not n.is_template() and n.is_reduction() and folded_axis(nodes[:i], n) == axis
+               for i, n in enumerate(nodes))
+
+
+def reduces_columns(nodes):
+    """Whether a reduction of scheduler nodes `nodes`, a template's kernel, folds whole columns of its output."""
+    return _folds(nodes, -2)
+
+
+def reduces_matrices(nodes):
+    """Whether a reduction of scheduler nodes `nodes`, a template's kernel, folds each whole matrix of its output."""
+    return _folds(nodes, -3)
 
 
 def install():

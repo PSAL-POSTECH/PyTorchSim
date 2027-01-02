@@ -38,6 +38,7 @@ def install():
     """Wrap the table's entry of every op npu decomposes or preserves, then drop the table Inductor cached
     without them."""
     made_once.install()
+    softmax.install()
     for op in dict.fromkeys((*preserved.PRESERVED_OPS, *NPU_DECOMPOSITIONS)):
         upstream_decomposition = decompositions.get(op)
         if getattr(upstream_decomposition, "_dispatches_on_device", False) or (

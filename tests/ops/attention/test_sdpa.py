@@ -159,11 +159,42 @@ def test_qwen3_attention(device, seq_len=256, decode=False, num_heads=32, num_kv
     assert_close(f"Qwen3 {'decode' if decode else 'prefill'}(S:{seq_len})", out.float(), cpu_out)
 
 
+def test_masked_row(device):
+    """A row whose keys are all masked is 0, as on the CPU, in the fusions, the online-softmax, the prefill
+    kernel and a decode step, under a bool mask and one of -inf."""
+    torch.manual_seed(0)
+    for L, S, D in (64, 64, 64), (256, 256, 64), (512, 512, 128), (1, 512, 64):
+        q = torch.randn(2, 4, L, D, dtype=torch.bfloat16)
+        k, v = (torch.randn(2, 4, S, D, dtype=torch.bfloat16) for _ in range(2))
+        keep = torch.ones(2, 1, L, S, dtype=torch.bool)
+        keep[1, :, 0] = False
+        bias = lambda x: torch.zeros_like(keep, dtype=torch.bfloat16).masked_fill(~keep, x)
+        for name, mask in ("bool", keep), ("-inf", bias(float("-inf"))):
+            clear_caches()
+            out = _run_sdpa(device, q, k, v, attn_mask=mask.to(device)).cpu()
+            assert out[1, :, 0].eq(0).all(), f"L {L} S {S} {name}: {out[1, :, 0].abs().max()}"
+            cpu_out = _cpu_sdpa(q.float(), k.float(), v.float(), attn_mask=mask if name == "bool" else mask.float())
+            assert_close(f"masked row (L:{L}, S:{S}, {name})", out.float(), cpu_out)
+
+
+def test_parts_of_zero_scale(device):
+    """A query and keys joined of two parts keep a scale of 0."""
+    def fn(q1, q2, k1, k2, v):
+        return F.scaled_dot_product_attention(torch.cat([q1, q2], -1), torch.cat([k1, k2], -1), v, scale=0.0)
+    torch.manual_seed(0)
+    parts = [torch.randn(1, 4, 256, D, dtype=torch.bfloat16) for D in (64, 64, 64, 64, 128)]
+    clear_caches()
+    out = torch.compile(dynamic=False)(fn)(*[x.to(device) for x in parts])
+    assert_close("SDPA in parts, scale 0", out.float(), fn(*[x.float() for x in parts]))
+
+
 if __name__ == "__main__":
     with torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.FLASH_ATTENTION]):
         test_sdpa(device)
     test_qwen3_attention(device)
     test_qwen3_attention(device, decode=True)
+    test_masked_row(device)
+    test_parts_of_zero_scale(device)
     #test_gqa(device)
 
     # Example: quick single-config run

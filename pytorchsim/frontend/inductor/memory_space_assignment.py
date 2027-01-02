@@ -51,12 +51,13 @@ class Options(NamedTuple):
 
 class Walk(NamedTuple):
     """One access of a kernel: the `axes` [(size, elements a step)] it walks of a tensor from element `offset` (None
-    where no such steps say), a number every steady index adds a multiple of (0 for none), and the (low, high) part of
-    the axis that steps one element a load's masks leave, None for a store."""
+    where no such steps say), a number every steady index adds a multiple of (0 for none), the (low, high) part of the
+    axis that steps one element a load's masks leave, None for a store, and if it is `masked`: a tile of every axis."""
     axes: list | None
     offset: int = 0
     steady: int = 0
     live: tuple | None = None
+    masked: bool = False
 
 
 class Machine(NamedTuple):
@@ -714,11 +715,12 @@ def is_view(axes, offset, at):
 
 def _is_converted(walk, at):
     """Whether a load is of a tile that starts off lane 0, a view of the slot but for that, which the compiler carries
-    across the lanes: its axis over the lanes no longer than they are and, masked, inside one row of the slot; each lane
-    round it reads starts at lane 0 of the slot or of the tile."""
+    across the lanes: repeated by no axis, but of rows shorter than the lanes; its axis over them no longer than they
+    are and, masked, inside one row; each lane round it reads starts at lane 0 of the slot or of the tile."""
     lanes = max((size for size, step in walk.axes if step == 1), default=0)
-    if walk.live is None or not 1 < lanes <= at.lanes or not is_view(walk.axes, 0, at) or at.rows != 1 and any(
-            step % at.columns for size, step in walk.axes if size != 1 and step != 1):
+    if walk.live is None or not 1 < lanes <= at.lanes or not is_view(walk.axes, 0, at) or any(
+            at.rows != 1 and step % at.columns or walk.masked and step == 0 and at.columns >= at.lanes
+            for size, step in walk.axes if size != 1 and step != 1):
         return False
     low, high = walk.live
     row, column = divmod(walk.offset + low, at.columns)
@@ -899,8 +901,9 @@ def _walks(node):
     sizes = {v: int(hint(n)) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns)}
     for kind, entries in body.memory_usage.items():
         for entry in (e for e in entries if e.buffer_name is not None):
-            bounds = _mask_bounds(body, entry.index_name) if kind is MemoryUsageType.LOAD else None
-            yield entry.buffer_name, _steps(body, body.indexing_exprs[entry.index_name], sizes, bounds)
+            load, bounds = kind is MemoryUsageType.LOAD, _mask_bounds(body, entry.index_name)
+            walk = _steps(body, body.indexing_exprs[entry.index_name], sizes, (bounds or {}) if load else None)
+            yield entry.buffer_name, walk._replace(masked=load and bounds is not None)
 
 
 def _steps(body, index, sizes, bounds):
@@ -931,15 +934,15 @@ def _steps(body, index, sizes, bounds):
 
 def _mask_bounds(body, index_name):
     """{loop variable: (low, high)} of the constants `ops.masked` compares it with around the one block of the loop body
-    that computes index `index_name`; {} where one block does so outside a mask."""
+    that computes index `index_name`; {} where another block does so too, None where no mask is around one."""
     blocks = [body.root_block, *body.subblocks.values()]
-    names = [None, *body.subblocks]
+    names = ["", *body.subblocks]
     users = [name for name, block in zip(names, blocks) if any(
         n.target == "get_index" and n.args == (index_name,) for n in block.graph.nodes)]
-    if len(users) != 1 or users[0] is None:
-        return {}
+    if not any(name.startswith("masked_subblock") for name in users):
+        return None
     call = next((n for block in blocks for n in block.graph.nodes if n.target == users[0]), None)
-    bounds, todo = {}, [call.args[0]] if call is not None and users[0].startswith("masked_subblock") else []
+    bounds, todo = {}, [call.args[0]] if call is not None and len(users) == 1 else []
     while todo:
         n = todo.pop()
         if n.target == "and_":

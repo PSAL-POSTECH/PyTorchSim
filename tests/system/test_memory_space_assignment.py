@@ -2,6 +2,7 @@
 schedule, which accesses see a tensor's slot as it is, and compiled graphs, values unchanged: an mm -> mm chain keeps its
 result on chip, a turned one a fused prologue would gather is in DRAM, and so is one of several rows whose halves a
 rotary embedding swaps. Breaks when the plan or its statement drifts."""
+import functools
 import json
 import os
 import sys
@@ -12,6 +13,7 @@ sys.path.insert(0, os.environ.get("TORCHSIM_DIR", default="/workspace/PyTorchSim
 import torch  # noqa: E402
 from torch._inductor import config as inductor_config  # noqa: E402
 from torch._inductor.virtualized import V  # noqa: E402
+from torch.utils._pytree import tree_map  # noqa: E402
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb  # noqa: E402
 
 from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_assignment  # noqa: E402
@@ -89,6 +91,15 @@ def test_a_masked_load_off_lane_0_sees_the_slot_and_a_store_there_does_not():
     assert not sees_slot(Walk(halves, 32, live=(64, 128)), row), "neither side starts at lane 0"
 
 
+def test_a_masked_load_off_lane_0_that_repeats_sees_only_rows_shorter_than_the_lanes():
+    wide, narrow = scratchpad_layout((16, 128), (128, 1), 128), scratchpad_layout((16, 64), (64, 1), 128)
+    heads = Walk([(16, 128), (8, 0), (64, 1)], 64, live=(0, 64), masked=True)
+    assert not sees_slot(heads, wide), "the compiler moves no tile that repeats"
+    assert sees_slot(heads._replace(masked=False), wide), "outside a mask the tile does not repeat"
+    assert sees_slot(heads._replace(axes=[(16, 128), (1, 0), (64, 1)]), wide), "one head repeats nothing"
+    assert sees_slot(Walk([(16, 64), (8, 0), (128, 1)], -64, live=(64, 128), masked=True), narrow), "its rows fill 64"
+
+
 def test_a_result_walked_across_its_last_dimensions_is_laid_out_by_them_together():
     shapes = [scratchpad_layout(*shape, 128) for shape in _merged([1, 4, 7, 1, 1], [28, 7, 1, 28, 28])]
     assert [(at.rows, at.columns) for at in shapes] == [(4, 7), (1, 28)], shapes
@@ -131,7 +142,7 @@ def _compile(fn, *inputs):
             mock.patch.object(backend_options, "backend_options", record), \
             inductor_config.patch(force_disable_caches=True):
         got = torch.compile(fn, dynamic=False)(*[t.to("npu:0") for t in inputs])
-    return got.cpu(), specs
+    return tree_map(torch.Tensor.cpu, got), specs
 
 
 def test_a_compiled_chain_states_its_memories():
@@ -211,6 +222,27 @@ def test_a_part_of_the_axis_masked_to_one_row_is_walked_by_whole_blocks():
     got, specs = _compile(fn, x, table)
     torch.testing.assert_close(got, fn(x, table), rtol=0, atol=0)
     assert [a["memory"] for a in specs[-1]["args"] if a["sizes"] == [32, 64]] == ["scratchpad"] * 2, specs[-1]
+
+
+def test_a_table_of_cosines_then_sines_repeated_over_the_heads():
+    def joined(a, b, cos, sin):
+        return torch.cat([a * cos - b * sin, a * sin + b * cos], -1)
+
+    def stacked(a, b, cos, sin):
+        return torch.stack([a * sin, b * sin], 1)
+
+    def apart(a, b, cos, sin):
+        return a * cos - b * sin, a * sin + b * cos
+
+    def rotate(half, x, table):
+        return half(*x.chunk(2, -1), *(table + 1)[:, None].chunk(2, -1))
+
+    g = torch.Generator().manual_seed(0)
+    x, table = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [(16, 8, 128), (16, 128)])
+    for half, memory in (joined, "dram"), (stacked, "dram"), (apart, "scratchpad"):
+        got, specs = _compile(functools.partial(rotate, half), x, table)
+        torch.testing.assert_close(got, rotate(half, x, table), rtol=0, atol=0)
+        assert {a["memory"] for a in specs[-1]["args"] if a["sizes"] == [16, 128]} == {memory}, (half, specs[-1])
 
 
 if __name__ == "__main__":

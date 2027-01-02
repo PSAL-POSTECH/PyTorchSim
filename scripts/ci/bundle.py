@@ -38,6 +38,14 @@ def randn(*shapes, scale=1.0):
     return lambda g: [(torch.randn(*s, generator=g) * scale).to(torch.bfloat16) for s in shapes]
 
 
+def _unwritten(*shapes):
+    """Bf16 weights on the npu that nothing writes: no kernel's code depends on them, and a launch that reads one is not
+    run."""
+    weights = [torch.empty(shape, dtype=torch.bfloat16, device="npu:0") for shape in shapes]
+    UNWRITTEN.update(w.untyped_storage().data_ptr() for w in weights)
+    return weights
+
+
 def _attention(kind, Hq, Hkv, S):
     """SDPA as a model calls it: prefill is causal over S queries, decode is one query over S keys."""
     def sdpa(q, k, v):
@@ -314,8 +322,8 @@ L70_WEIGHTS = {"q_proj": (L70_HID, L70_HQ * HEAD_DIM), "k_proj": (L70_HID, L70_H
 
 
 def _llama_weights(*names):
-    """The weights of the matmuls `names`, unwritten: no kernel's code depends on them, and the layer's take 1.7 GB."""
-    return [torch.empty(L70_WEIGHTS[n], dtype=torch.bfloat16, device="npu:0") for n in names]
+    """The weights of the matmuls `names`: the layer's take 1.7 GB."""
+    return _unwritten(*(L70_WEIGHTS[n] for n in names))
 
 
 def _llama_timescale():
@@ -510,6 +518,7 @@ def workloads(suites=None):
 
 LAUNCHED = []
 RUNNING = []
+UNWRITTEN = set()
 
 
 def remember_autotuners():
@@ -537,22 +546,25 @@ def launch_values(manifest, meta, args):
 
 
 def record_launches():
-    """Put a recorder between PTB's driver and the launcher: each launch that is not an Inductor benchmark is
-    appended to LAUNCHED with its manifest, workdir and launch values, then runs as it would and leaves no tensors."""
+    """Put a recorder between PTB's driver and the launcher: each launch that is not an Inductor benchmark is appended
+    to LAUNCHED with its manifest, workdir and launch values, then runs as it would and leaves no tensors, but for one
+    that reads UNWRITTEN weights."""
     run = launcher.run_launch
 
     def record(binary, kernel_object, grid, args, artifacts=None):
-        if getattr(launcher._MEASURED, "cycles", None) is None:
-            manifest = json.loads(kernel_object)
-            args_by_value = launcher._by_value(args)
-            meta = launcher._get_meta(manifest, grid, args_by_value)
-            LAUNCHED.append({"manifest": manifest, "grid": tuple(grid),
-                             "workdir": launcher._get_workdir(binary, kernel_object, manifest, artifacts),
-                             "values": launch_values(manifest, meta, args_by_value),
-                             "tuner": RUNNING[-1]})
+        if getattr(launcher._MEASURED, "cycles", None) is not None:
+            return run(binary, kernel_object, grid, args, artifacts=artifacts)
+        manifest = json.loads(kernel_object)
+        args_by_value = launcher._by_value(args)
+        meta = launcher._get_meta(manifest, grid, args_by_value)
+        LAUNCHED.append({"manifest": manifest, "grid": tuple(grid),
+                         "workdir": launcher._get_workdir(binary, kernel_object, manifest, artifacts),
+                         "values": launch_values(manifest, meta, args_by_value),
+                         "tuner": RUNNING[-1]})
+        if any(torch.is_tensor(a) and a.untyped_storage().data_ptr() in UNWRITTEN for a in args):
+            return None
         result = run(binary, kernel_object, grid, args, artifacts=artifacts)
-        if getattr(launcher._MEASURED, "cycles", None) is None:
-            contract.remove_launch_dir(LAUNCHED[-1]["workdir"])
+        contract.remove_launch_dir(LAUNCHED[-1]["workdir"])
         return result
     launcher.run_launch = record
     from triton.backends.pytorchsim.driver import set_launcher
@@ -675,6 +687,7 @@ def capture(name, fn, make, out):
     values its kernel file takes from the launch (launched again on others, another); its launches in order, each
     naming its directory."""
     LAUNCHED.clear()
+    UNWRITTEN.clear()
     torch._dynamo.reset()
     xs = [x.to("npu:0") for x in make(torch.Generator().manual_seed(0))]
     if isinstance(fn, torch.nn.Module):

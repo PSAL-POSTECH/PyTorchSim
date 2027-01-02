@@ -1,6 +1,5 @@
-"""The configs npu's templates are offered: mm.py (mm, bmm, addmm, baddbmm), this machine's first tile or its top k
-for upstream's selection to time, and no aten choice on npu; conv.py (conv, through NPUChoices' config heuristic),
-the first tile."""
+"""The configs npu's templates are offered: mm.py (mm, bmm, addmm, baddbmm), this machine's first tile, and no aten
+choice on npu; conv.py (conv, through NPUChoices' config heuristic), the first tile."""
 
 import os
 

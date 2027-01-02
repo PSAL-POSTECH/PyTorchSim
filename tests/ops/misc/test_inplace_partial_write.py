@@ -80,6 +80,20 @@ def test_scatter_keeps_the_base(device):
     check_result("scatter_ keeps the untouched elements", npu_out, cpu_out)
 
 
+def test_scatter_of_one_place_a_row(device):
+    """One element a row, the first and the last of it among them, of a single row and of several."""
+    def f(vals, idx):
+        return vals.new_full((vals.shape[0], 128), -20.0).scatter_(1, idx, vals).sigmoid()
+
+    g = torch.Generator().manual_seed(4)
+    for rows in (1, 16, 1024):
+        for place in (0, 127, None):
+            vals = torch.randn(rows, 1, generator=g)
+            idx = torch.randint(0, 128, (rows, 1), generator=g) if place is None else torch.full((rows, 1), place)
+            npu_out = torch.compile(dynamic=False)(f)(vals.to(device), idx.to(device))
+            check_result(f"scatter_ of one place in each of {rows} rows", npu_out, f(vals, idx))
+
+
 def test_index_put_keeps_the_base(device):
     def f(vals, idx):
         rows = torch.arange(T, device=vals.device)
@@ -130,6 +144,7 @@ if __name__ == "__main__":
     device = torch.device("npu:0")
     torch.compiler.is_compiling = lambda: True  # FIXME. Same as tests/models/Llama.
     test_scatter_keeps_the_base(device)
+    test_scatter_of_one_place_a_row(device)
     test_index_put_keeps_the_base(device)
     test_index_copy_keeps_the_base(device)
     test_masked_fill_is_the_boundary(device)

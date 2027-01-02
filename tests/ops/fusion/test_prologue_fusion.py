@@ -1,5 +1,7 @@
+import importlib
 import os
 import sys
+from unittest import mock
 
 import torch
 from torch._dynamo.utils import counters
@@ -110,6 +112,26 @@ def test_ops_between_two_matmuls(device):
     assert left == 1, f"{left} products are left as summed, not 1"
     check_result("Ops Between Two Matmuls", res, layer(*(x.float() for x in inputs)), rtol=5e-2, atol=5e-2)
 
+def test_bmm_made_in_the_bmm_that_reads_it(device):
+    """Of batched matmuls, the one whose result only another reads, scaled or not, is computed in its kernel; one
+    behind a softmax, and one another op reads too, in a kernel of its own."""
+    plain = lambda a, b, c, s: a @ b @ c
+    scaled = lambda a, b, c, s: (a @ b * s) @ c
+    attends = lambda a, b, c, s: (a @ b).softmax(-1) @ c
+    twice = lambda a, b, c, s: ((ab := a @ b) @ c, ab)
+    torch.manual_seed(0)
+    sizes = ((32, 64, 128), (32, 128, 64), (32, 64, 128), (32, 64, 1))
+    for dtype in (torch.bfloat16, torch.float32):
+        inputs = [torch.randn(n, dtype=dtype) * 0.1 for n in sizes]
+        for layer, joined in ((plain, 1), (scaled, 1), (attends, 0), (twice, 0)):
+            counters["inductor"].pop("npu_chained_matmuls", None)
+            res = torch.compile(dynamic=False)(layer)(*(x.to(device=device) for x in inputs))
+            found = counters["inductor"]["npu_chained_matmuls"]
+            assert found == joined, f"{found} matmuls are computed in the next, not {joined}"
+            want = layer(*(x.float() for x in inputs))
+            res, want = (x[0] if isinstance(x, tuple) else x for x in (res, want))
+            check_result("Bmm Made in the Bmm That Reads It", res, want, rtol=5e-2, atol=5e-2)
+
 def test_product_viewed_as_its_factor(device):
     """A product a matmul reads in rows of chunks, its factor read in the same by the matmul, by others, or by none."""
     chunks = lambda x: x.reshape(128, 64, x.shape[-1])
@@ -124,6 +146,26 @@ def test_product_viewed_as_its_factor(device):
         res, want = (x[0] if isinstance(x, tuple) else x for x in (res, want))
         check_result("Product Viewed as Its Factor", res, want, rtol=5e-2, atol=5e-2)
 
+def test_conversion_computed_again(device):
+    """A conversion to fp32 that a slice reads in memory too: the matmul behind a product of it reads the bf16 tensor."""
+    def layer(k, scale, c):
+        wide = (k * k).float()
+        return (wide.reshape(128, 64, 128) * scale).to(torch.bfloat16) @ c, wide[:, :32] + 1
+    torch.manual_seed(0)
+    k, c = (torch.randn(n, dtype=torch.bfloat16) * 0.1 for n in ((8, 1024, 128), (128, 128, 64)))
+    scale = torch.randn(128, 64, 1)
+    made_in = importlib.import_module("pytorchsim.frontend.postgrad.compute_dot_operands")
+    read, copy = [], made_in._copy_operand
+    def record(graph, dot, at, made, ops):
+        read.extend(x.meta["val"].dtype for op in ops for x in op.all_input_nodes
+                    if x not in ops and x.meta["val"].numel() == k.numel())
+        copy(graph, dot, at, made, ops)
+    with mock.patch.object(made_in, "_copy_operand", record):
+        res = torch.compile(dynamic=False)(layer)(*(x.to(device=device) for x in (k, scale, c)))
+    assert read == [torch.bfloat16], f"the matmul reads {read}"
+    for x, want in zip(res, layer(k, scale, c)):
+        check_result("Conversion Computed Again", x, want.float(), rtol=5e-2, atol=5e-2)
+
 if __name__ == "__main__":
     device = torch.device("npu:0")
     test_operand_of_several_matmuls(device)
@@ -131,3 +173,8 @@ if __name__ == "__main__":
     test_elem_fusion(device)
     test_elem_bmm_input_fusion(device, batch_size=4, m=512, n=512, k=64)
     test_elem_bmm_weight_fusion(device, batch_size=12, m=512, n=512, k=64)
+    test_matmuls_of_the_parts_of_a_split(device)
+    test_ops_between_two_matmuls(device)
+    test_bmm_made_in_the_bmm_that_reads_it(device)
+    test_product_viewed_as_its_factor(device)
+    test_conversion_computed_again(device)

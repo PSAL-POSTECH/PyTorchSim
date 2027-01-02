@@ -1,5 +1,6 @@
 """The mm tiles this machine takes: every (tile_M, tile_N, tile_K) whose blocks Triton accepts and the
-scratchpad holds, and the GemmConfigs of them an mm or conv template is offered, cheapest first."""
+scratchpad holds, and the GemmConfigs of them an mm or conv template is offered, XLA's window first, whose matrices
+of a batch are the most a program holds in such a tile."""
 
 from torch._inductor.heuristics.template.triton import GemmConfig
 from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL

@@ -7,12 +7,19 @@ from collections import Counter
 from typing import NamedTuple
 
 CHUNK, SUBLANES = 128, 8
+LATCH = 16                   # sublane chunks a matrix unit latches at once
+BUDGET = 6553                # chunks of 4 KiB a window may hold: 0.8 of 32 MiB (a0216c0)
+WHOLE_SHARE = 0.9            # of it, for a window whole in a dimension (a0216c0)
 CHUNK_BYTES, DRAM_BYTES_PER_CYCLE = 4096, 936.0       # a5f4b40
 LATENCY = 2100               # of a transfer: 1200 ns at 1750 MHz
 GRANULE_COST = 4 * 32 / 936  # a granule read or written, in the queue's score (fusion-order.md 2.3)
 UNITS = ("push", "mul", "xlu", "alu0", "alu1", "alu", "eup", "load", "store")
 
 # The bundle slots a chunk of an operation takes (CycleTable by a0353d0); an operation not listed is one of either ALU.
+SLOTS = {"add": {"alu1": 1}, "sub": {"alu1": 1}, "mul": {"alu0": 1},
+         "truediv": {"eup": 1, "alu0": 3, "alu1": 2, "alu": 9}, "sigmoid": {"eup": 1, "alu0": 3, "alu1": 3, "alu": 11}}
+
+
 def ceildiv(a, b):
     return -(-a // b)
 
@@ -53,6 +60,14 @@ class Operand(NamedTuple):
     fused: bool = False
     inner: "Product" = None
 
+    def slots(self):
+        out = Counter()
+        for op, count in self.ops:
+            for unit, n in SLOTS.get(op, {"alu": 1}).items():
+                out[unit] += n * count
+        return out
+
+
 class Product(NamedTuple):
     """[m, k] @ [k, n] in a kernel. columns: whether the lanes take the columns of A, of B [n, k] as it is stored, and
     of the result. epilogue: whether loops follow it there. inside: its result is an operand of another's."""
@@ -67,10 +82,43 @@ class Product(NamedTuple):
     epilogue: bool
     inside: bool = False
 
+    def base(self):
+        """The chunks of the whole matmul: am, ak of A, bn, bk of B, cm, cn of the result."""
+        size = lambda n, lanes: ceildiv(n, CHUNK if lanes else SUBLANES)
+        a, b, c = self.columns
+        return dict(am=size(self.m, not a), ak=size(self.k, a), bn=size(self.n, not b), bk=size(self.k, b),
+                    cm=size(self.m, not c), cn=size(self.n, c))
+
     def unit(self, side):
         """Elements a chunk has along the dimension of A, B or the result named as in `base`."""
         a, b, c = self.columns
         return CHUNK if dict(am=not a, ak=a, bn=not b, bk=b, cm=not c, cn=c)[side] else SUBLANES
+
+    def packs(self):
+        """Whether A is pushed as pairs of bf16 (a1d6a10): asked of a kernel whose operands are both fusions."""
+        a, b, c = self.columns
+        if not (self.a.fused and self.b.fused) or self.k <= 8:
+            return False
+        if a:
+            return (self.k % CHUNK == 0 or not b) and self.m > 8 and (c or b)
+        return not c or self.m > 8
+
+    def window_inside(self, rows, columns):
+        """The window of a matmul in another's operand, of which it makes rows x columns chunks (a033cb0): all of K."""
+        w = self.base()
+        into = lambda chunks, a, b: min(w[b], ceildiv(chunks * self.unit(a), self.unit(b)))
+        return {**w, "cm": rows, "cn": columns, "am": into(rows, "cm", "am"), "bn": into(columns, "cn", "bn")}
+
+    def held(self, w):
+        """Chunks the window `w` holds (GetConvMemoryUsage a037180): what is not whole twice."""
+        base, used = self.base(), 0
+        for operand, sides in ((self.a, ("am", "ak")), (self.b, ("bn", "bk"))):
+            used += self._reads(operand, sides, w, base) + math.prod(w[s] for s in sides) * operand.fused
+            if operand.inner:
+                used += operand.inner.held(operand.inner.window_inside(*(w[s] for s in sides)))
+        out, copies = w["cm"] * w["cn"], 1 if (w["cm"], w["cn"]) == (base["cm"], base["cn"]) else 2
+        return (used + (out + self._reads(self.c, ("cm", "cn"), w, base)) * self.epilogue
+                + out * copies * (not self.inside))
 
     def _reads(self, operand, sides, w, base):
         total = 0
@@ -84,6 +132,143 @@ class Product(NamedTuple):
 
     def _axis(self, read):
         return int(read.axis == "n")
+
+    def window(self):
+        """The window the fusion pass takes (EstimateConvolutionWindows a0216c0): whole along K, or in the result, the
+        one of fewer reads of the operands; else halves of the longest dimension."""
+        base, one = self.base(), dict.fromkeys(self.base(), 1)
+        held = lambda w: math.ceil(self.held(w))
+        least = {side: 1 if self.unit(side) == CHUNK else LATCH for side in base}
+        limit, found = WHOLE_SHARE * BUDGET, []
+
+        def grow(w, room, x, y, by_x, by_y):
+            """AllocateMinorDimension a03be90: the sides x and y as far as `room` chunks reach."""
+            gx, gy = least[x], least[y]
+            more = lambda side, unit: min(2 * unit, base[side]) - min(unit, base[side])
+            step = more(x, gx) * w[by_x] + more(y, gy) * w[by_y]
+            times = max(1, int(max(room, 0) // step)) if step > 0 else max(base.values())
+            w[x], w[y] = min(gx * times, base[x]), min(gy * times, base[y])
+
+        w = {**one, "ak": base["ak"], "bk": base["bk"]}
+        if held(w) <= limit:
+            wide = {**w, "bn": base["bn"], "cn": base["cn"]}
+            whole = held(wide) <= limit
+            if whole:
+                w = wide
+            else:
+                grow(w, (BUDGET - held(w)) // 2, "bn", "cn", "bk", "cm")
+            grow(w, (BUDGET - held(w)) // 2, "am", "cm", "ak", "cn")
+            if whole:
+                return w
+            found.append(w)
+        w = {**base, "ak": 1, "bk": 1}
+        if held(w) <= limit:
+            grow(w, BUDGET - held(w), "ak", "bk", "am", "bn")
+            return w
+        if found:
+            return found[0]
+        w, last = dict(base), 1
+        area = lambda w: w["am"] * w["ak"] + w["bn"] * w["bk"] + w["cm"] * w["cn"]
+        while held(w) > BUDGET and area(w) != last:       # CalculateMinor2DimBounds a0368e0
+            last = area(w)
+            m, k, n = (w[side] * self.unit(side) for side in ("am", "ak", "bn"))
+            x, y, size = (("am", "cm", self.m) if m > k and m > n else ("ak", "bk", self.k) if m <= k and k > n
+                          else ("bn", "cn", self.n))
+            half = min(w[x] * self.unit(x), size) // 2
+            w[x], w[y] = ceildiv(half, self.unit(x)), ceildiv(half, self.unit(y))
+        return w
+
+    def _multiply(self, w):
+        """The matrix units' slots for a window (RecordConvKernelCycles a044c60)."""
+        a, b, c = self.columns
+        base, out = Counter(), w["cm"] * w["cn"]
+        sized = lambda n, chunks, lanes: ((min(ceildiv(n, SUBLANES), LATCH * chunks), chunks) if lanes
+                                          else (chunks, ceildiv(chunks, LATCH)))
+        (ks, kt), (ms, mt), (ns, nt) = sized(self.k, w["ak"], a), sized(self.m, w["cm"], not c), sized(self.n, w["bn"],
+                                                                                                     not b)
+        count, whole = (ms if c else ns) * kt * (nt if c else mt), w["bk"] == self.base()["bk"]
+        if not c:
+            latch = (ms * kt if a else nt * ks * mt) if b else nt * ms * kt if a else nt * ks * mt
+        elif b:
+            latch = ns * kt
+        else:
+            latch = ks * nt if a or nt == 1 else mt * ks * nt
+        paired = False
+        if c and not b and not a and nt != 1 and self.k >= SUBLANES and not (whole and mt > 1):
+            paired = self.packs() and ms > 1
+            if ms >= LATCH * mt:
+                count = ms // (LATCH * mt) * ceildiv(ks, LATCH) * mt * nt * ceildiv(min(ms, LATCH), 2 if paired else 1)
+        base.update(mul=count * (1 if paired else 0.5), push=latch * 0.5, alu1=out * (count // out - 1))
+        base["alu"] += w["am"] * w["ak"] // 2 * self.packs() + out * (not whole)
+        if c and not b and not a and whole and mt > 1 and nt != 1 and self.packs():
+            base["alu"] += LATCH * ceildiv(ks, LATCH) * mt
+        return base
+
+    def names(self):
+        return {read.name for operand in (self.a, self.b, self.c) for read in operand.reads}
+
+    def _slots(self, w, common=None, seen=None):
+        """The slots and transfers of a window for A, B, the matrix units and the result (a02dd10); a tensor both
+        matmuls of a kernel read is counted once."""
+        a, b, units, c = (Counter() for _ in range(4))
+        if common is None:
+            inner = [operand.inner for operand in (self.a, self.b) if operand.inner]
+            common, seen = {name for p in inner for name in p.names() & self.names()}, set()
+
+        def read(slots, operand, sides, fused):
+            chunks = math.prod(w[s] for s in sides)
+            for x in operand.reads:
+                if x.name in common and x.name in seen:
+                    continue
+                seen.add(x.name)
+                slots["in"] = LATENCY
+                if x.axis is None or not fused:
+                    slots["in_bytes"] += _transfer(chunks, x.pack)
+                    slots.update({"load": chunks, "alu": chunks * (x.pack == 2)} if fused else {})
+                    continue
+                side = sides[self._axis(x)]
+                count = ceildiv(w[side] * self.unit(side), 1024)
+                slots["in_bytes"] += _transfer(count, x.pack)
+                slots["load"] += count
+                if x.pack != 1:            # RecordBroadcastSublaneChunkCycles, RecordVunpackWithShapeCycles
+                    slots.update(load=(LATCH - 1) * count, alu=(LATCH + 3 * (x.pack == 2)) * count,
+                                 xlu=2 * LATCH * count, alu1=count * (x.pack == 2))
+            if fused:
+                slots.update({unit: n * chunks for unit, n in operand.slots().items()})
+
+        read(c, self.c, ("cm", "cn"), True)
+        for slots, operand, sides in ((a, self.a, ("am", "ak")), (b, self.b, ("bn", "bk"))):
+            read(slots, operand, sides, operand.fused)
+            if operand.inner:
+                for of in operand.inner._slots(operand.inner.window_inside(*(w[s] for s in sides)), common, seen):
+                    slots["in"] = max(slots["in"], of.pop("in", 0))
+                    slots.update(of)
+        units.update(self._multiply(w))
+        if not self.inside:
+            out = w["cm"] * w["cn"]
+            c.update({"out": LATENCY, "out_bytes": _transfer(out, self.pack)})
+            if self.epilogue:
+                c.update(store=out / self.pack, alu=out / 2 * (self.pack == 2))
+        return a, b, units, c
+
+    def cycles(self, before=None):
+        """The cycles of the kernel (GetOutputFusionOrConvolutionCycles a027dc0): its first reads, the windows but one,
+        and the last. before: this kernel without the loop the queue asks about, whose windows it keeps
+        (GetCyclesIfFused)."""
+        w, base = (before or self).window(), self.base()
+        parts = self._slots(w)
+        m, n, k = (ceildiv(base[side], w[side]) for side in ("cm", "cn", "bk"))
+        reads_a, reads_b = m * k * (n if m * k > 1 else 1), k * n * (m if k > 1 else 1)       # a02d040
+        each = lambda name: max(part[name] for part in parts)
+        first = Counter({"in": each("in"), "in_bytes": sum(part["in_bytes"] for part in parts)})
+        rest = Counter({"in": each("in") * (m * n * k - 1), "out": each("out") * (m * n * k - 1)})
+        last = Counter(out=each("out"))
+        for part, times in zip(parts, (reads_a, reads_b, m * n * k, m * n)):
+            for unit in (*UNITS, "in_bytes", "out_bytes"):
+                rest[unit] += part[unit] * (times - 1)
+                last[unit] += part[unit] * (unit != "in_bytes")
+        return sum(map(_longest, (rest, first, last)))
+
 
 def _longest(slots):
     """The cycles of `slots` as bundles: of the fullest unit, what takes either ALU spread over the two
@@ -144,6 +329,9 @@ class Chain:
             reads += self._reads(at, self.items[at])
             ops.update(dict(self.items[at].ops))
         return Operand(tuple(reads), tuple(ops.items()), fused, inner)
+
+    def _reads(self, at, loop):
+        return [read._replace(axis=None) if (at, read) in self.whole else read for read in loop.reads]
 
     def _up(self, last, wrapped, inside=False):
         x = Operand((Read("norm" if self.norm else "x"),), (), wrapped)

@@ -200,6 +200,10 @@ class Queue:
             if val.numel() != 1:
                 whole.add(key)
 
+    def nodes(self, keys):
+        """The nodes of `keys`, for a step of a long division those it is a step of."""
+        return {n for key in keys for n in self.steps.get(key, [key])}
+
     @staticmethod
     def _cut(n):
         """What node `n` is a slice of, or one of the slices of a split; None for another."""
@@ -419,6 +423,23 @@ class Queue:
                     queue[x] = self._priority(x)
                     heapq.heappush(heap, place(x))
         return skipped | once
+
+
+def stays(graph):
+    """Of the elementwise nodes of the post-grad `graph`, {node: whether XLA leaves it in memory} where it may fuse it into
+    every reader, and of those a convolution's kernel computes, none of which it does, and {node: the nodes that compute
+    it again} where it may fuse it into some; none where a length is unknown."""
+    vals = [get_fake(n, None) for n in graph.nodes if n.op != "output"]
+    if not all(type(n) is int for val in vals if isinstance(val, torch.Tensor) for n in val.shape):
+        return {}, {}
+    queue = Queue(graph)
+    asked = [n for n in graph.nodes if n in queue.values and queue.values[n].kind == "elementwise"
+             and all(queue._fusible(n, reader) for reader in queue.readers[n])]
+    kept = queue.kept()
+    into = {n: readers for n, readers in queue.goes_into.items() if isinstance(n, fx.Node)
+            and n in queue.values and queue.values[n].root == "elementwise"}
+    return {**{n: n in kept for n in asked},
+            **{n: False for n in graph.nodes if n.meta.get("npu_convolution") and _is_elementwise(n)}}, into
 
 
 def run(graph):

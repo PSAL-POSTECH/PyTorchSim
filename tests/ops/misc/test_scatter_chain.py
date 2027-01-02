@@ -1,5 +1,6 @@
 """A chain of view scatters, the delta rule's `attn[..., i, :i] = ...` loop, is written in place on the npu:
-only the first write, fused with attn's producer, covers all of attn; each later one writes its own row."""
+only attn's producer and the copies into and out of its layout cover all of attn; each write writes its own row.
+What reads a value after a part of it was written sees the write, though it could compute the value again."""
 
 import os
 import re

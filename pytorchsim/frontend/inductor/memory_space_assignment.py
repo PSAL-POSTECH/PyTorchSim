@@ -260,9 +260,9 @@ class Assignment:
         found = (self._fit(size, a, last) for last in reversed(self._reach(t, times)))
         return next((o for o in found if o is not None), None)
 
-    def _in_time(self, new):
-        """Whether the copies with `new` all finish: served in start order, one at a time, each kernel's
-        elapsed time offered once."""
+    def _in_time(self, new, copies=None):
+        """Whether the `copies`, those in if none are named, with `new` all finish: served in start order, one at a
+        time, each kernel's elapsed time offered once."""
         at, used = -1, 0
         for after, before, need, _ in sorted(self.copies + new, key=lambda c: (c[0], c[3])):
             if after + 1 > at:
@@ -924,6 +924,18 @@ def lane_dimension(sizes, strides=None):
         return None
     in_order = at.step == 1 and (at.rows == 1 or at.columns % at.lanes == 0)
     return (at.lanes, 1) if in_order else (at.columns, at.step)
+
+
+def is_column(dep):
+    """Whether the MemoryDep `dep` reads one element of the dimension its buffer has over the lanes, in several rows."""
+    from torch._inductor.virtualized import V
+
+    hint = V.graph.sizevars.optimization_hint
+    buffer = V.graph.get_buffer(V.graph.scheduler.mutation_real_name.get(dep.name, dep.name))
+    at = _layout_of(*(assigned_slot(buffer) or _own_shape(buffer.get_layout())))
+    walked = [(int(hint(n)), dep.index.coeff(v)) for v, n in zip(dep.var_names, dep.size) if n != 1]
+    return at is not None and bool(walked) and at.columns != 1 and all(step != at.step for _, step in walked) and (
+        math.prod(n for n, _ in walked) * at.columns <= int(hint(buffer.get_numel())))
 
 
 def sees_slot(walk, at, whole=False):

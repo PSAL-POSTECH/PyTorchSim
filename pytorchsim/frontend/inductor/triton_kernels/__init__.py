@@ -13,13 +13,14 @@ def install():
     variant."""
     from pytorchsim.frontend.inductor import lowering
 
-    from . import (
-        attention, attention_tokenwise, depthwise_conv, grouped_mm, ragged_paged_attention_decode, ragged_paged_attention_prefill, sort, topk)
+    from . import (attention, attention_tokenwise, depthwise_conv, filled_rows, grouped_mm,
+                   ragged_paged_attention_decode, ragged_paged_attention_prefill, sort, topk)
 
     tokenwise = config.CONFIG_KVCACHE_LAYOUT == "tokenwise"
     lowering.install([attention_tokenwise.TOKENWISE_SDPA if tokenwise else attention.FUSED_SDPA,
                       attention.SDPA_IN_PARTS,
                       grouped_mm.GROUPED_MM, sort.SORT, topk.TOPK, depthwise_conv.DEPTHWISE,
+                      filled_rows.FILLED_ROWS,
                       ragged_paged_attention_decode.RPA_DECODE, ragged_paged_attention_prefill.RPA_PREFILL])
 
 

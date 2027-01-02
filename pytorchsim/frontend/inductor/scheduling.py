@@ -1634,6 +1634,71 @@ def _install_data_movement():
         user_lowerings[op] = functools.partial(in_rows, op, put, copied)
 
 
+def _install_places():
+    """One buffer for the equal ranges of places of a graph that only scatters write, or kernels of a lowering's own
+    read: XLA fuses an iota into neither, and makes equal ones once."""
+    from torch._inductor.lowering import lowerings, user_lowerings
+
+    iota = torch.ops.prims.iota.default
+
+    def reads_buffer(node, user):
+        """Whether `user` takes `node` from memory and leaves it as it is."""
+        if user.target is torch.ops.aten.expand.default and user.meta["val"].shape == node.meta["val"].shape:
+            return bool(user.users) and all(reads_buffer(user, u) for u in user.users)
+        if isinstance(user.target, torch._ops.HigherOrderOperator) or user.target is halves.HALVES:
+            return user.graph is not V.graph.graph
+        return user.target in SCATTERS and user.args[2] is node and user.args[0] is not node
+
+    def places(length, **kwargs):
+        """Upstream's lowering, or the buffer of an equal one."""
+        node = V.current_node
+        if kwargs.get("device") is None or torch.device(kwargs["device"]).type != "npu" or not (
+                node.users and all(reads_buffer(node, user) for user in node.users)):
+            return None
+        made = V.graph.__dict__.setdefault("npu_places", {})
+        key = length, kwargs["start"], kwargs["step"], kwargs["dtype"]
+        if key not in made:
+            made[key] = lowerings[iota](length, **kwargs)
+            made[key].realize()
+        return made[key]
+
+    user_lowerings[iota] = places
+
+
+def _install_gather_loops():
+    """Compute a sum over the rows a gather picks in the kernel that reads it, a matmul's as one of its loops, where XLA
+    runs the three in one loop (gather_window)."""
+    from torch._inductor.lowering import lowerings, to_dtype, user_lowerings
+
+    add, mm, total = torch.ops.aten.add.Tensor, torch.ops.aten.mm.default, torch.ops.aten.sum.dim_IntList
+
+    def sum_of_picks(x, *args, **kwargs):
+        """Upstream's lowering of a sum, unrolled into its reader; None for any other sum."""
+        node = V.graph.current_node
+        loop = gather_window.loop_of_reduction(node) if ir.get_device_type(x) == "npu" else None
+        if loop is None or not loop.with_reader:
+            return None
+        with inductor_config.patch(unroll_reductions_threshold=loop.picks + 1):
+            out = lowerings[total](x, *args, **kwargs)
+        node.meta["loops"] = out.data.data
+        return out
+
+    def add_to_picks(bias, a, b, *, beta=1, alpha=1, layout=None):
+        """An addmm of such a sum, whose loops go behind the matmul though Inductor gives so many a buffer; else None."""
+        node, dtypes = V.graph.current_node.args[0], []
+        while node.target in gather_window.CONVERSIONS:
+            dtypes.insert(0, node.args[1])
+            node = node.args[0]
+        if beta != 1 or alpha != 1 or "loops" not in node.meta:
+            return None
+        bias = node.meta["loops"]
+        with ir.IRNode.current_origins(bias.origins):
+            bias = functools.reduce(to_dtype, dtypes, ir.TensorBox.create(bias))
+            return lowerings[add](lowerings[mm](a, b), bias)
+
+    user_lowerings[total], user_lowerings[torch.ops.aten.addmm.default] = sum_of_picks, add_to_picks
+
+
 def _install_concatenations():
     """Make a buffer of each operand a concatenation would compute, once for every element of the result, as XLA fuses
     none but a padded concatenation into one; one Pointwise of a concatenation XLA pads (is_padded) and all its readers
@@ -2816,14 +2881,18 @@ def _replaced(node, made):
 def install():
     """Register npu with Inductor: NpuScheduling and NpuWrapperCodegen, no-op device overrides, the post-grad
     passes for npu graphs; and, process-wide, keep every axis of a kernel its own (up to three pointwise), a reduction
-    one kernel (upstream splits one of few outputs for a GPU's parallelism), and round a cast of an intermediate."""
+    one kernel (upstream splits one of few outputs for a GPU's parallelism, and unrolls one of few elements into what
+    reads it) that computes what it reads whatever tiling that had alone (can_fuse holds the axes against each other),
+    of as many ops as it takes, round a cast of an intermediate, and fuse chained matmuls behind Inductor's fusion."""
     from pytorchsim.frontend.postgrad import PASSES
 
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
     _install_data_movement()
+    _install_gather_loops()
     _install_concatenations()
+    _install_places()
     _install_prologues()
     _install_written_results()
     _install_views()
@@ -2840,6 +2909,7 @@ def install():
     inductor_config.triton.tile_reductions = True
     inductor_config.triton.tiling_prevents_reduction_fusion = False
     inductor_config.split_reductions = False
+    inductor_config.unroll_reductions_threshold = 1
     inductor_config.max_fusion_size = sys.maxsize
     inductor_config.emulate_precision_casts = True
     inductor_config._post_fusion_custom_pass = chained_mm.FuseChained()

@@ -29,6 +29,7 @@ def install():
     config.triton.cooperative_reductions = False
     config.triton.nested_reduction = False
     config.triton.num_decompose_k_splits = 0
+    config.assert_indirect_indexing = False
     config.benchmark_template_fusion = False
     config.unroll_reductions_threshold = 1
     config.epilogue_fusion_first = True

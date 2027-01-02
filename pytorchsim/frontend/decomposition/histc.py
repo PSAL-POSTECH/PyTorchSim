@@ -6,16 +6,14 @@ aten = torch.ops.aten
 
 
 def histc(self, bins=100, min=0, max=0):
-    """aten's histc as ops on the device: each value's bin compared with every bin, the hits summed. A float
-    with min == max stays whole: aten refuses a non-finite range, ops cannot. An integer is int32 unless
-    (max - min) * bins can overflow it, it is wider, or its range is the data's: then int64."""
+    """aten's histc as ops on the device: ones added into a buffer of zeros at each value's bin. A float
+    with min == max stays whole: aten refuses a non-finite range, ops cannot. An integer's bin is computed in 64 bits,
+    as TorchTPU's is."""
     integral = not self.is_floating_point()
     if min == max and not integral:
         return NotImplemented
     bins = int(bins)
-    wide = integral and (self.element_size() > 4 or min == max or not -(2**31) <= min <= max < 2**31
-                         or (max - min) * bins >= 2**31)
-    flat = self.reshape(-1).to(torch.int64 if wide else torch.int32 if integral else self.dtype)
+    flat = self.reshape(-1).to(torch.int64 if integral else self.dtype)
     lo, hi = _bin_range(flat, min, max, integral)
     return _count_per_bin(flat, lo, hi, bins, integral).to(self.dtype)
 
@@ -38,7 +36,7 @@ def _bin_range(flat, lo, hi, integral):
 
 
 def _count_per_bin(flat, lo, hi, bins, integral):
-    """How many values of flat fall in each of bins equal-width bins over [lo, hi], by int32 bins and seats.
+    """How many values of flat fall in each of bins equal-width bins over [lo, hi], by int32 bins.
     Values outside the range, and NaN, are not counted; a value equal to hi goes in the last bin. Integers
     take the floor of an exact division, floats aten's formula."""
     scaled = (flat - lo) * bins
@@ -47,10 +45,8 @@ def _count_per_bin(flat, lo, hi, bins, integral):
     else:
         pos = (scaled / (hi - lo)).to(torch.int32)
     pos = pos.clamp_max(bins - 1)
-    inside = (flat >= lo) & (flat <= hi)
-    seats = torch.arange(bins, dtype=torch.int32, device=flat.device)
-    hits = (pos.reshape(-1, 1) == seats.reshape(1, -1)) & inside.reshape(-1, 1)
-    return hits.sum(0)
+    counts = ((flat >= lo) & (flat <= hi)).to(torch.int32)
+    return counts.new_zeros(bins).scatter_add(0, pos, counts)
 
 
 DECOMPOSITIONS = {aten.histc.default: histc}

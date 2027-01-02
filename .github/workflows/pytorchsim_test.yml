@@ -42,6 +42,7 @@ jobs:
           - tests/models/Llama/test_llama.py
           - tests/models/Llama/test_llama3.py
           - tests/models/Llama/test_llama3x.py
+          - tests/models/Llama/test_llama4_maverick.py
           - tests/models/MobileNet/test_mobilenet.py
           - tests/models/Qwen/test_qwen.py
           - tests/models/Yolo/test_yolo.py

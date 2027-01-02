@@ -70,15 +70,25 @@ def _records(trace_path):
 
 def test_an_inline_view_is_named_by_its_buffer():
     from torch._inductor.utils import run_and_get_code
-    x = torch.arange(512, dtype=torch.float32).to(torch.device("npu:0"))
+    x = torch.arange(512, dtype=torch.float32).view(2, 256).to(torch.device("npu:0"))
     torch._dynamo.reset()
     with torch.no_grad(), torch.npu.TOGSimulator() as sim:
-        out, code = run_and_get_code(torch.compile(lambda x: _add_one(x[128:384]), dynamic=False), x)
-    torch.testing.assert_close(out.cpu(), x.cpu()[128:384] + 1)
+        out, code = run_and_get_code(torch.compile(lambda x: _add_one(x.view(2, 1, 256)), dynamic=False), x)
+    torch.testing.assert_close(out.cpu(), x.cpu().view(2, 1, 256) + 1)
     assert any("(reinterpret_tensor(arg0_1" in line for c in code for line in c.splitlines()), code
     (record,) = _records(sim.trace_path)
     first = record["args"][0]
-    assert first["name"] == "arg0_1" and first["data_ptr"] == x.data_ptr() + 128 * 4, record
+    assert first["name"] == "arg0_1" and first["data_ptr"] == x.data_ptr(), record
+
+
+def test_a_reshape_a_hand_written_kernel_reads_has_its_own_launch():
+    """A vector's reshape to a matrix moves elements: the kernel that makes it reads the input, the next its result."""
+    x = torch.arange(512, dtype=torch.float32).to(torch.device("npu:0"))
+    torch._dynamo.reset()
+    with torch.no_grad(), torch.npu.TOGSimulator() as sim:
+        out = torch.compile(lambda x: _add_one(x.view(2, 256)), dynamic=False)(x)
+    torch.testing.assert_close(out.cpu(), x.cpu().view(2, 256) + 1)
+    assert [record["args"][0]["name"] for record in _records(sim.trace_path)] == ["arg0_1", "buf0"]
 
 
 def test_addrs_file_and_record_name_each_argument():

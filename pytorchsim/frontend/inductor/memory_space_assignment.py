@@ -1,9 +1,10 @@
 """Where every value of a compiled graph lives between its kernels: XLA's memory space assignment (MSA) as libtpu runs
-it for v6e, DRAM the default memory and the scratchpad the alternate one, but for its evictions, which nothing makes:
-only inputs no kernel writes are copied (prefetch.py), and a result a kernel takes in DRAM stays there. The plan is the
-memory each kernel's tensors are stated in, and those copies."""
+it for v6e, DRAM the default memory and the scratchpad the alternate one. The plan is the memory each kernel's tensors are
+stated in, and the copies between them (prefetch.py): inputs no kernel writes and results copied out before, in, and
+results that leave the scratchpad before their last use, out."""
 
 import bisect
+import ctypes
 import itertools
 import math
 import statistics
@@ -20,9 +21,11 @@ from pytorchsim.frontend.inductor.kernel_order import (element_bytes, keeps_rows
 logger = config.setup_logger()
 
 DRAM, SPAD, SCRATCHPAD = "dram", "spad", "scratchpad"
-FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE = (
-    "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made")
+FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE, SLICED, STUCK = (
+    "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made",
+    "a slice from DRAM", "no time to take it out")
 
+OWN, AFTER = "the kernels' own share", "what is kept after the graph"
 MIB = 1 << 20
 OVERLAY_ROWS = 16
 _PLANS, _SLOTS, _LOADS = weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary()
@@ -43,19 +46,22 @@ CHUNK_BYTES, WINDOW_SHARE = 4096, 0.8
 
 class Options(NamedTuple):
     """libtpu 0.0.53.1's settings: the scratchpad's bandwidth over DRAM's; least, preferred and longest time on chip in
-    copy times (the longest of a copy of the whole budget); repacks a graph, copies in flight; and when a copy is cut in
-    slices, at what cost, the program prefetch is freed early and a copy is dropped as inefficient."""
+    copy times (the longest of a copy of the whole budget); repacks a graph, tries a value, copies in flight; and when a
+    copy is cut in slices, at what cost, the program prefetch is freed early and a copy is dropped as inefficient; and
+    the part of a kernel's time copies get where the SparseCores work beside it (hbm_bandwidth_adjustment_factor)."""
     spad_over_dram: float = 13.0
     least: float = 1.0
     preferred: float = 2.0
     longest: float = 8.0
     repacks: int = 4
+    tries: int = 2
     in_flight: int = 40
     slice_from: int = MIB
     slice_bytes: int = 4 * MIB
     slice_cost: float = 1.8
     free_early: float = 0.6
     inefficient: float = 0.5
+    beside_sparse_cores: float = 0.8
     counted_from: int = MIB
     align: int = 4096
 
@@ -63,11 +69,14 @@ class Options(NamedTuple):
 class Walk(NamedTuple):
     """One access of a kernel: the `axes` [(size, elements a step)] it walks of a tensor from element `offset` (None
     where no such steps say), a number every steady index adds a multiple of (0 for none), and the (low, high) part of
-    the axis that steps one element a load's masks leave, None for a store."""
+    the axis that steps one element a load's masks leave, None for a store; `picks`: its one axis takes single elements
+    at an index; `turns`: a load of a kernel of pointwise loops alone, whose tile the compiler may turn."""
     axes: list | None
     offset: int = 0
     steady: int = 0
     live: tuple | None = None
+    picks: bool = False
+    turns: bool = False
 
 
 class Machine(NamedTuple):
@@ -86,35 +95,49 @@ class Machine(NamedTuple):
 
 
 class Kernel(NamedTuple):
-    """A kernel of the schedule: its compute seconds, the bytes it reads and writes of each buffer, and those of them it
-    takes in DRAM alone."""
+    """A kernel of the schedule: compute seconds, bytes read and written of each buffer, the buffers it takes in DRAM alone,
+    `slices` {buffer read in part: [(offset, elements, whether the v6e's slice of it is one the DRAM may serve)]}, the
+    scratchpad the v6e's kernel of it keeps, 0 for what all do, the bytes that one which is a loop in the v6e's program
+    holds on chip for a trip before its rows have their last place, 0 for no loop, whether the SparseCores work beside it,
+    whether it is a step without data of its own, which takes its place in the schedule and a cycle, the bytes of the
+    constants it reads, those of the rows a trip gathers, and the copies made for the loop."""
     name: str
     compute: float
     reads: dict
     writes: dict
     dram: frozenset = frozenset()
+    slices: dict = {}
+    scoped: int = 0
+    loop: int = 0
+    beside: bool = False
+    step: bool = False
+    constants: int = 0
+    gathered: int = 0
+    held: frozenset = frozenset()
 
 
 class Value(NamedTuple):
-    """A buffer, an input or a constant: its bytes, the scratchpad bytes it takes over all lanes, the length of its
-    outermost axis (what a copy is cut along), whether it exists before the first kernel, whether the graph returns
-    it, whether every use reads it as a contraction's second operand, and whether it is a single element."""
+    """A buffer, an input or a constant: its bytes, the scratchpad bytes it takes over all lanes, whether it exists
+    before the first kernel, whether the graph returns it, whether every use reads it as a factor of a matrix product,
+    whether it is a single element, the bytes XLA counts for it, its tiles whole, and the elements its uses make."""
     name: str
     bytes: int
     footprint: int
-    rows: int = 1
     is_input: bool = False
     is_output: bool = False
     is_weight: bool = False
     is_scalar: bool = False
+    tiled: int = 0
+    used: int = 0
+
     @property
     def size(self):
         return self.tiled or self.bytes
 
 
 class Allocation:
-    """A stay of a value in `space` over the kernels start..end, at `offset` on chip. kind: "home" (where it was defined),
-    "copy", "slices" or "program" (resident before the first kernel); a copy runs between kernels `after` and `before`.
+    """A stay of a value in `space` over the kernels start..end, at `offset` on chip, by its kind: "home" where defined,
+    "copy", "slices", "evicted" or "program", there before the first kernel. A copy runs between `after` and `before`.
     `pieces` [(first kernel, bytes from offset, bytes)]; `uses` the kernels served; `since`, its last writer."""
 
     def __init__(self, kind, space, start, end, offset=None, after=None, before=None, pieces=()):
@@ -128,14 +151,15 @@ class Allocation:
         return max(self.since, self.start if self.before is None else self.before)
 
 
-class Prefetch(NamedTuple):
-    """A copy of input `name` into the scratchpad beside the kernels: launched before kernel `launched`, done before
-    kernel `used`, of `bytes` bytes from byte `start` of the input on, at the same place of its slot."""
+class Copy(NamedTuple):
+    """A copy of `name` into the scratchpad, or `out` of it, beside the kernels: launched before kernel `launched`, done
+    before kernel `needed`, of `bytes` bytes from byte `start` of the tensor on, at the same place of its slot."""
     name: str
     launched: int
-    used: int
+    needed: int
     start: int
     bytes: int
+    out: bool = False
 
 
 class Plan(NamedTuple):
@@ -153,59 +177,77 @@ class Plan(NamedTuple):
         return next((name for name in stays if any(a.kind == "program" for a in stays[name])), None)
 
     @property
-    def prefetches(self):
-        """The Prefetch of each piece brought in beside the kernels, in the order they are launched."""
-        return sorted((Prefetch(name, t, a.before, start, size) for name, stays in self.placed.allocations.items()
-                       for a in stays if a.kind in ("copy", "slices") for t, start, size in a.pieces),
-                      key=lambda prefetch: prefetch.launched)
+    def copies(self):
+        """The Copy of each piece brought in beside the kernels, of each result taken out, and of the program's prefetch
+        for its next run, done by its end, in launch order."""
+        found = []
+        for name, stays in self.placed.allocations.items():
+            found += [Copy(name, t, a.before, start, size) for a in stays if a.kind in ("copy", "slices")
+                      for t, start, size in a.pieces]
+            found += [Copy(name, a.after + 1, a.before, 0, self.placed.sizes[name], True) for a in stays
+                      if a.kind == "evicted"]
+            found += [Copy(name, a.again + 1, self.placed.end, *a.pieces[0][1:]) for a in stays if a.again is not None]
+        return sorted(found, key=lambda copy: copy.launched)
 
 
 class Assignment:
-    """MSA's state over `kernels`: time t is kernel t, -1 before the first and len(kernels) the graph's end. Only
-    inputs no kernel writes are copied; a result the graph returns, or a kernel takes in DRAM alone, is there always.
+    """MSA's state over `kernels`: time t is kernel t, -1 before the first and len(kernels) the graph's end. `budget`: the
+    scratchpad less all kernels' own share, or, as in XLA, all of it where a hand-written kernel states its own: then
+    each kernel's share is an allocation too, `own` [(kernel, kernel, offset, bytes)], which a repack moves.
     `allocations` {value: [Allocation]}; `why` {(value, kernel index): why that use reads DRAM}."""
 
-    def __init__(self, kernels, values, machine, copy_bytes=None, options=Options()):
-        self.kernels, self.values, self.machine, self.options = kernels, values, machine, options
+    def __init__(self, kernels, values, machine, copy_bytes=None, options=Options(), movable=True):
+        self.movable, self.moved, self.kernels, self.values = movable, False, kernels, values
+        self.machine, self.options = machine, options
         self.end, self.copy_bytes = len(kernels), copy_bytes
-        self.elapsed = [max(k.compute, self._memory(k)) for k in kernels]
+        self.elapsed = [max(_float(k.compute), self._memory(k)) for k in kernels]
         self.until = [0.0]
         for seconds in self.elapsed:
-            self.until.append(self.until[-1] + seconds)
-        self.slots = [int(seconds * 1e12) for seconds in self.elapsed]
-        self.longest = options.longest * machine.budget / machine.dram
-        self.chunks, self.copies = [], []
+            self.until.append(_float(self.until[-1] + seconds))
+        self.slots = [int(_float(seconds * options.beside_sparse_cores if k.beside else seconds) * 1e12)
+                      for k, seconds in zip(kernels, self.elapsed)]
+        self.stated = any(k.scoped for k in kernels)
+        self.budget = machine.capacity if self.stated else machine.budget
+        self.longest = options.longest * self.budget / machine.dram
+        self.scoped = [(t, t, 0, k.scoped or machine.scoped) for t, k in enumerate(kernels) if not k.step]
+        self.after = [(self.end, self.end, 0, machine.scoped)]
+        self.chunks = self.scoped + self.after if self.stated else [(-math.inf, math.inf, 0, machine.scoped)]
+        self.chunks += [(t, t, k.scoped or machine.scoped, k.loop) for t, k in enumerate(kernels) if k.loop]
+        self.copies, self.evictions = [], []
         self.in_dram, self.allocations, self.why, self.repacks = set(), {}, {}, 0
         self.uses = {v.name: [j for j, k in enumerate(kernels) if v.name in k.reads or v.name in k.writes]
                      for v in values}
         self.writers = {v.name: [j for j, k in enumerate(kernels) if v.name in k.writes] for v in values}
-        for v in values:
-            if not v.is_input and (v.is_output or any(v.name in kernels[t].dram for t in self.uses[v.name])):
-                self.in_dram.update((v.name, t) for t in self.uses[v.name])
+        self.sizes = {v.name: v.footprint for v in values}
+        self.held = frozenset().union(*(k.held for k in kernels))
+        self.lives = self._lives()
 
     def _memory(self, kernel, on_chip=0):
-        total = sum(kernel.reads.values()) + sum(kernel.writes.values())
-        return (total - on_chip * (1 - 1 / self.options.spad_over_dram)) / self.machine.dram
+        """The seconds a kernel's bytes take, `on_chip` of them there."""
+        total, on_chip = _float(_moved(kernel)), _float(on_chip)
+        there = _float(on_chip / (self.machine.dram * self.options.spad_over_dram))
+        return _float(there + _float(_float(total - on_chip) / self.machine.dram))
 
     def interval(self, a, b):
         """The seconds the kernels strictly between a and b take."""
-        return self.until[b] - self.until[a + 1] if b > a else 0.0
+        return _float(self.until[b] - self.until[a + 1]) if b > a else 0.0
 
     def saved(self, name, t):
         """The seconds kernel t gains by finding `name` on chip."""
         if t == self.end:
             return 0.0
         kernel = self.kernels[t]
-        return self.elapsed[t] - max(kernel.compute, self._memory(kernel, kernel.reads.get(name, 0)))
+        there = max(_float(kernel.compute), self._memory(kernel, kernel.reads.get(name, 0)))
+        return _float(self.elapsed[t] - there)
 
     def copy_time(self, value):
-        return (self.copy_bytes or value.bytes) / self.machine.dram
+        return _float((self.copy_bytes or value.size) / self.machine.dram)
 
     def _gain(self, t, on_chip):
         """Memory time saved at kernel t where memory bounds it, else its memory time less its compute time."""
         kernel = self.kernels[t]
-        memory = self._memory(kernel)
-        return memory - self._memory(kernel, on_chip) if memory > kernel.compute else memory - kernel.compute
+        memory, compute = self._memory(kernel), _float(kernel.compute)
+        return _float(memory - (self._memory(kernel, on_chip) if memory > compute else compute))
 
     def _definitions(self, value):
         """[(definition, last use)] of the values the buffer holds in turn: an in-place write ends one and starts the
@@ -215,38 +257,58 @@ class Assignment:
         ends = starts[1:] + [self.end if returned else max([starts[-1], *self.uses[value.name]])]
         return list(zip(starts, ends))
 
+    def _lives(self):
+        """{(value, definition): (when allocated, when freed)} by XLA's heap simulator, whose clock counts both: at each
+        kernel what it defines, first what ends first, then what ends there. The inputs live throughout; the results of
+        a kernel of several are a value more, their tuple."""
+        spans = [(max(start, -1), self.end if start < 0 else end, i, (value.name, start))
+                 for i, value in enumerate(self.values) for start, end in self._definitions(value)]
+        spans += [(t, t, -1, None) for t, kernel in enumerate(self.kernels) if len(kernel.writes) > 1]
+        spans.sort(key=lambda span: span[:3])
+        events = sorted([(start, 0, i) for i, (start, *_) in enumerate(spans)]
+                        + [(end, 1, i) for i, (_, end, *_) in enumerate(spans)])
+        clock = {event[1:]: now for now, event in enumerate(events)}
+        return {span[3]: (clock[0, i], clock[1, i]) for i, span in enumerate(spans)}
+
     def priority(self, value):
-        """MSA's order: memory-boundedness over the square root of the size, then size, live length, last use and
-        definition; the first of the values sharing the buffer counts."""
+        """MSA's order: what a loop holds, the largest first, then memory-boundedness over the square root of the size,
+        then size, live length, last use and definition; the first of the values sharing the buffer counts. The last
+        use's gain is added first, as in XLA: the single precision sums order values that gain as much."""
         def boundedness(start):
             gain = self._gain(start, self.kernels[start].writes[value.name]) if start >= 0 else 0.0
-            for t in self.uses[value.name]:
+            for t in reversed(self.uses[value.name]):
                 if t > self._definitions(value)[0][0]:
                     use = self._gain(t, self.kernels[t].reads.get(value.name, 0))
-                    gain = gain + use if gain > 0 and use > 0 else max(gain, use)
-            return gain / math.sqrt(max(value.bytes, 1))
+                    gain = _float(gain + use) if gain > 0 and use > 0 else max(gain, use)
+            return _float(gain / math.sqrt(max(value.size, 1)))
 
-        return min((-boundedness(start), -value.bytes, (0 - self.end) if start < 0 else start - end, end, start)
-                   for start, end in self._definitions(value))
+        lives = {start: (*self.lives[value.name, start], last) for start, last in self._definitions(value)}
+        held = value.name in self.held
+        return min((not held, -value.size * held, -boundedness(start), -value.size, first - freed, last, first)
+                   for start, (first, freed, last) in lives.items())
 
     def _free(self, a, b):
-        """The free regions [low, high) over the kernels a..b, past the kernels' own share."""
-        low = self.machine.scoped
+        """The free regions [low, high) over the kernels a..b."""
+        low = 0
         for lo, hi in sorted((o, o + size) for p, q, o, size in self.chunks if p <= b and q >= a):
             if lo > low:
                 yield low, lo
             low = max(low, hi)
         yield low, math.inf
 
+    def _aligned(self, gap):
+        """(the size, the start) of a free region from its first aligned offset on, which is how MSA ranks them."""
+        low = -(-gap[0] // self.options.align) * self.options.align
+        return gap[1] - low, low
+
     def _fit(self, size, a, b, offset=None):
         """The offset of the smallest free gap over a..b that holds `size`, or `offset` if it is free; else None."""
-        limit, align = self.machine.capacity, self.options.align
+        limit = self.machine.capacity
         if offset is not None:
             free = any(lo <= offset and offset + size <= hi for lo, hi in self._free(a, b))
             return offset if free and offset + size <= limit else None
-        gaps = [(hi - lo, lo, -(-lo // align) * align) for lo, hi in self._free(a, b)]
-        gap = min((g for g in gaps if g[2] + size <= g[1] + g[0]), default=None)
-        return gap[2] if gap and gap[2] + size <= limit else None
+        gap = min((g for g in map(self._aligned, self._free(a, b)) if g[0] >= size), default=None)
+        return gap[1] if gap and gap[1] + size <= limit else None
 
     def _reach(self, t, times):
         """The uses from t on, up to the first a stay on chip would be too long for."""
@@ -266,7 +328,8 @@ class Assignment:
         """Whether the `copies`, those in if none are named, with `new` all finish: served in start order, one at a
         time, each kernel's elapsed time offered once."""
         at, used = -1, 0
-        for after, before, need, _ in sorted(self.copies + new, key=lambda c: (c[0], c[3])):
+        for after, before, need, _ in sorted((self.copies if copies is None else copies) + new,
+                                             key=lambda c: (c[0], c[3])):
             if after + 1 > at:
                 at, used = after + 1, 0
             while need > 0:
@@ -279,9 +342,10 @@ class Assignment:
                     at, used, need = at + 1, 0, need - room
         return True
 
-    def _in_flight(self, a, b, more=0):
-        """Whether the copies running over a..b, and `more`, are as many as may be."""
-        return sum(p + 1 <= b and q >= a for p, q, *_ in self.copies) + more >= self.options.in_flight
+    def _in_flight(self, a, b, more=0, copies=None):
+        """Whether the `copies`, those in if none are named, running over a..b, and `more`, are as many as may be."""
+        copies = self.copies if copies is None else copies
+        return sum(p + 1 <= b and q >= a for p, q, *_ in copies) + more >= self.options.in_flight
 
     def _seconds(self, size, cost=1.0):
         return int(size / self.machine.dram * cost * 1e12)
@@ -294,15 +358,20 @@ class Assignment:
         target = self.options.preferred * self.copy_time(value)
         return min(range(first, last + 1), key=lambda t: abs(target - self.interval(t, use)))
 
-    def _starts(self, value, first, use):
-        """The starts to try for a copy done before `use`: those with the copy time between start and use (the time
-        the use saves counted) and no longer than the longest, the preferred one first, then later and earlier."""
+    def _start_range(self, value, first, use):
+        """The first and the last start from `first` on of a copy done before `use`: those with the copy time between
+        start and use (the time the use saves counted) and no longer than the longest."""
         last = use - 1
         needed = self.options.least * self.copy_time(value) - self.saved(value.name, use)
         while last >= first and needed > self.interval(last, use):
             last -= 1
         while first < last and self.longest < self.interval(first, use):
             first += 1
+        return first, last
+
+    def _starts(self, value, first, last, use):
+        """The starts in first..last to try for a copy done before `use`, the preferred one first, then later and
+        earlier."""
         if first > last:
             return
         later = earlier = self._closest(value, first, last, use)
@@ -323,14 +392,11 @@ class Assignment:
                 up = later <= last
 
     def _slices(self, value):
-        """The bytes of the pieces a copy is cut into along the value's outermost axis, none for a whole copy."""
-        if value.bytes < self.options.slice_from:
+        """The bytes of the pieces a copy is cut into, equal but for the last, none for a whole copy."""
+        size, whole = self.options.slice_bytes, value.footprint
+        if whole < self.options.slice_from or whole <= size:
             return []
-        row = value.bytes / value.rows
-        rows = max(1, math.ceil(self.options.slice_bytes / row))
-        count = math.ceil(value.rows / rows)
-        size = int(rows * row)
-        return [size] * (count - 1) + [value.footprint - size * (count - 1)] if count > 1 else []
+        return [size] * (whole // size) + [whole % size] * (whole % size > 0)
 
     def _slice_starts(self, count, first, use):
         """A start for each piece, spread evenly over the time from `first` to the use."""
@@ -347,19 +413,29 @@ class Assignment:
             t += 1
         return starts + [last] * (count - len(starts))
 
-    def _fit_slices(self, sizes, starts, end):
-        """The lowest offset, in the smallest gap, where piece i is free from its own start on."""
-        align, fits = self.options.align, []
-        for lo, hi in self._free(max(starts) + 1, end):
-            tries = [-(-lo // align) * align] + [o + size for _, _, o, size in self.chunks if lo <= o + size < hi]
-            for offset in sorted(set(tries)):
+    def _fit_slices(self, sizes, starts, end, pieces=()):
+        """(the lowest offset in the smallest gap where each piece is free from its start on, the start of each) with
+        the `starts` rising along the offsets, falling, or rising from the middle out, the first that fits; or None.
+        Of a copy already in `pieces`, one of another size than the first keeps its start."""
+        align, count = self.options.align, len(sizes)
+        kept = {i: t - 1 for i, (_, t, size) in enumerate(sorted((at, t, size) for t, at, size in pieces))
+                if size != sizes[0]}
+        free, orders = list(starts), []
+        for t in kept.values():
+            free.remove(t)
+        for order in map(iter, (free, free[::-1], free[1::2][::-1] + free[::2])):
+            orders.append([kept[i] if i in kept else next(order) for i in range(count)])
+        at = [sum(sizes[:i]) for i in range(count)]
+        for room, lo in sorted(map(self._aligned, self._free(max(starts) + 1, end))):
+            hi = lo + room
+            tries = {o + size - i for _, _, o, size in self.chunks if lo <= o + size < hi for i in at} | {lo}
+            for offset in sorted({-(-o // align) * align for o in tries if o >= lo}):
                 if offset + sum(sizes) > min(hi, self.machine.capacity):
-                    continue
-                at = [offset + sum(sizes[:i]) for i in range(len(sizes))]
-                if all(self._fit(s, t + 1, end, o) is not None for s, t, o in zip(sizes, starts, at)):
-                    fits.append((hi - lo, offset))
                     break
-        return min(fits)[1] if fits else None
+                for order in orders:
+                    if all(self._fit(s, t + 1, end, offset + o) is not None for s, t, o in zip(sizes, order, at)):
+                        return offset, order
+        return None
 
     def _copy_slices(self, value, sizes, starts, use, times):
         """(FITS, the allocation) of a copy in pieces started at `starts`, or (why not, None)."""
@@ -369,36 +445,49 @@ class Assignment:
         if not self._in_time([(t, use, self._seconds(s, cost), math.inf) for t, s in zip(starts, sorted(sizes))]):
             return BUSY, None
         for end in reversed(self._reach(use, times)):
-            for order in (starts, starts[::-1]):
-                offset = self._fit_slices(sizes, order, end)
-                if offset is None:
-                    continue
-                pieces = sorted((t + 1, sum(sizes[:i]), sizes[i]) for i, t in enumerate(order))
-                if not self._in_time([(t - 1, use, self._seconds(s, cost), math.inf) for t, _, s in pieces]):
-                    return BUSY, None
-                for t, at, size in pieces:
-                    self.chunks.append((t, use, offset + at, size))
-                    self._add_copy(t - 1, use, self._seconds(size))
-                return FITS, Allocation("slices", SPAD, starts[0], use, offset, starts[0], use, pieces)
+            found = self._fit_slices(sizes, starts, end)
+            if found is None:
+                continue
+            offset, order = found
+            pieces = sorted((t + 1, sum(sizes[:i]), sizes[i]) for i, t in enumerate(order))
+            if not self._in_time([(t - 1, use, self._seconds(s, cost), math.inf) for t, _, s in pieces]):
+                return BUSY, None
+            for t, at, size in pieces:
+                self.chunks.append((t, use, offset + at, size))
+                self._add_copy(t - 1, use, self._seconds(size))
+            return FITS, Allocation("slices", SPAD, starts[0], use, offset, starts[0], use, pieces)
         return FULL, None
 
     def _copy_whole(self, value, start, use, times):
         """(FITS, the offset) of a whole copy after kernel `start`, or (why not, None)."""
         if self._in_flight(start, use):
             return BUSY, None
-        if not self._in_time([(start, use, self._seconds(value.bytes), math.inf)]):
+        if not self._in_time([(start, use, self._seconds(value.size), math.inf)]):
             return BUSY, None
         offset = self._place(value.footprint, start + 1, use, times)
         return (FULL, None) if offset is None else (FITS, offset)
 
+    def _has_room(self, size, t):
+        """Whether the bytes on chip at kernel t leave `size`, wherever they are."""
+        return sum(n for p, q, _, n in self.chunks if p <= t <= q) + size <= self.machine.capacity
+
     def _prefetch(self, value, home, use, times):
         """(FITS, the allocation) of a copy of `value` from its DRAM `home` done before `use`: at the first start
-        where its pieces fit, else the first where the whole copy does; or (why not, None)."""
-        if not value.is_input or self.writers[value.name]:
+        where its pieces fit, else the first where the whole copy does; or (why not, None). There is no room if the
+        latest start finds none; a copy not cut starts where the bytes on chip leave its size until the use. What the
+        first kernel reads has no time, not no room: XLA's has the program's constants before it."""
+        if value.is_input and self.writers[value.name]:
             return NOT_MADE, None
         sizes, whole, why = self._slices(value), None, TOO_SHORT
-        full_at = -math.inf
-        for start in self._starts(value, home.ready, use):
+        full_at, first = -math.inf, use - 1
+        while first > home.ready and self._has_room(value.footprint, first):
+            first -= 1
+        if first == use - 1 and use > 0:
+            return FULL, None
+        first, last = self._start_range(value, home.ready if sizes else first, use)
+        if self._place(value.footprint, last + 1, use, times) is None:
+            return FULL, None
+        for start in self._starts(value, first, last, use):
             if start <= full_at:
                 return FULL, None
             starts = self._slice_starts(len(sizes), start, use) if sizes else []
@@ -420,18 +509,34 @@ class Assignment:
             return why, None
         start, offset = whole
         self.chunks.append((start + 1, use, offset, value.footprint))
-        self._add_copy(start, use, self._seconds(value.bytes))
+        self._add_copy(start, use, self._seconds(value.size))
         return FITS, Allocation("copy", SPAD, start, use, offset, start, use, [(start + 1, 0, value.footprint)])
 
     def _needs_dram(self, name, t):
         """Whether `name` is in DRAM at t: the graph's ends, a kernel that moves DRAM, a copy found inefficient."""
         return t in (-1, self.end) or name in self.kernels[t].dram or (name, t) in self.in_dram
 
+    def _slice_from_dram(self, value, held, use):
+        """Whether all `use` reads of a result `held` on chip are slices that stand alone in XLA, which takes one from
+        DRAM where the value can be copied out and the slice in before the first kernel that reads it: its sync slice
+        replacement. One that is fused with what computes on it reads the value where it is."""
+        slices = self.kernels[use].slices.get(value.name, ()) if use < self.end else ()
+
+        def has_time(offset, elements):
+            first = next(t for t in self.uses[value.name] if t < self.end and any(
+                part[:2] == (offset, elements) for part in self.kernels[t].slices.get(value.name, ())))
+            size = self._seconds(value.size) + self._seconds(self.kernels[use].reads[value.name])
+            return self._in_time([(held.since, first, size, math.inf)])
+
+        return bool(slices) and all(turned and has_time(offset, n) for offset, n, turned in slices)
+
     def _stay(self, value, valid, last, use, times):
         """FITS when the value stays on chip from `last`, its definition or a use there, to `use`; else why not."""
         held = valid[-1] if valid else None
         if held and held.space != SPAD:
             return NOT_ON_CHIP
+        if held and not value.is_input and self._slice_from_dram(value, held, use):
+            return SLICED
         if self.longest <= self.interval(last, use):
             return TOO_LONG
         start = held.end + 1 if held else last
@@ -447,45 +552,83 @@ class Assignment:
         return FITS
 
     def _serve(self, value, valid, last, use, times):
-        """(why, the allocation) that serves `use`, `valid` the allocations holding the value since kernel `last`."""
+        """(whys, the allocation) that serves `use`, `valid` the allocations holding the value since kernel `last`:
+        (FITS,), or what each try on chip failed for, the last one deciding."""
+        whys = ()
         dram = self._needs_dram(value.name, use)
         if not dram and not self._needs_dram(value.name, last):
             why = self._stay(value, valid, last, use, times)
             if why == FITS:
-                return why, valid[-1]
+                return (FITS,), valid[-1]
+            whys += (why,)
         home = next((a for a in reversed(valid) if a.space == DRAM), None)
         if home is None:
-            home = Allocation("home", DRAM, valid[-1].since if valid else last, use)
+            home = self._evict(value, valid[-1], use) if valid else Allocation("home", DRAM, last, use)
+            if home is None:
+                return (STUCK,), None
             valid.append(home)
-        why = HOME
-        if not dram:
+        if dram or home.kind == "evicted" and any(part[2] for part in self.kernels[use].slices.get(value.name, ())):
+            whys += (HOME,)
+        else:
             why, copy = self._prefetch(value, home, use, times)
             if copy:
                 valid.append(copy)
-                return why, copy
+                return (FITS,), copy
+            whys += (why,)
         home.end = max(home.end, use)
-        return why, home
+        return whys, home
+
+    def _evict(self, value, held, use):
+        """The DRAM allocation from which `use` reads a result `held` on chip until then, None where its copy has no
+        time: it starts after the result's last writer, and the result stays, while its place is free, for the time a
+        copy is preferred to take, on a second try three times that, however many copies are in the way. Where that time
+        ends inside a loop, the copy is done ahead of it."""
+        after, need = held.since, self._seconds(value.size)
+        target = (1 + 2 * self.retry) * self.options.preferred * self.copy_time(value)
+        before = next((t for t in range(after + 1, use) if self.interval(after, t) >= target), use)
+        edges = {t for stays in self.allocations.values() for a in stays if a.space == SPAD
+                 for first in [min(t for t, _, _ in a.pieces)] for t in (first - 1, a.end + 1)}
+        before = max(before, held.end)
+        inside = before - 1 > held.end and self.kernels[before - 1].loop > 0
+        wanted = before = before - inside
+        while before > held.end and not ((before == wanted or before in edges) and self._fit(
+                value.footprint, held.end + 1, before - inside, held.offset) is not None):
+            before, inside = before - 1, False
+        copy = after, before + inside, need, math.inf
+        if self.retry and not self._in_time([copy], self.evictions):
+            copy = after, before + inside, 0, math.inf
+        if before == after or self._in_flight(after + 1, before, copies=self.evictions) or not self._in_time(
+                [copy], self.evictions):
+            return None
+        if before - inside > held.end:
+            self.chunks.append((held.end + 1, before - inside, held.offset, value.footprint))
+            held.end = before - inside
+        self.evictions.append((*copy[:3], len(self.evictions)))
+        return Allocation("evicted", DRAM, after, use, after=after, before=before)
 
     def _allocate(self, value):
-        """(the last failure or FITS, the allocations, {use: why it reads DRAM}) over the value's uses in time order."""
+        """(FULL if a try found no room, STUCK if a result cannot be taken out, else FITS, the allocations, {use: why it
+        reads DRAM}) over the uses in time order."""
         definitions = self._definitions(value)
         last = definitions[0][0]
         times = [t for t in self.uses[value.name] if t > last]
         times += [self.end] if definitions[-1][1] == self.end else []
         valid = [Allocation("home", DRAM, -1, -1)] if value.is_input else []
-        out, status, why = list(valid), FITS, {}
+        out, full, why = list(valid), False, {}
         for use in times:
-            got, served = self._serve(value, valid, last, use, times)
+            whys, served = self._serve(value, valid, last, use, times)
+            if served is None:
+                return STUCK, None, {}
             served.uses.append(use)
             out += [a for a in valid if a not in out]
-            if got != FITS:
-                why[use] = got
-                status = status if got == HOME else got
+            full |= FULL in whys
+            if whys[-1] != FITS:
+                why[use] = whys[-1]
             if use < self.end and value.name in self.kernels[use].writes:
                 served.since = use
                 valid = [served]
             last = use
-        return status, out, why
+        return FULL if full else FITS, out, why
 
     def _inefficient(self, value, allocations):
         """The uses of copies that move more than they save: used bytes under half of those copied."""
@@ -493,113 +636,186 @@ class Assignment:
             return self.kernels[t].reads.get(value.name, 0) + self.kernels[t].writes.get(value.name, 0)
 
         return {(value.name, t) for a in allocations if a.kind in ("copy", "slices")
-                and self.options.inefficient * value.bytes > sum(used(t) for t in a.uses if t < self.end)
+                and self.options.inefficient * value.size > sum(used(t) for t in a.uses if t < self.end)
                 for t in a.uses}
 
-    def _repack(self):
-        """Place every allocation again, by length on chip and size; whether they all fit."""
-        held = [a for allocations in self.allocations.values() for a in allocations if a.space == SPAD]
-        moves, old, self.chunks = [], self.chunks, []
-
-        def key(a):
-            first = max(t for t, _, _ in a.pieces) if a.kind == "slices" else a.pieces[0][0]
-            return -((self.end if a.again is not None else a.end) - first), -max(at + size for _, at, size in a.pieces)
-
-        for a in sorted(held, key=key):
+    def _repack(self, own=True, first=()):
+        """Place all again, `first` and then the longest on chip and largest; where a kernel states its own scratchpad,
+        the `own` share of all as one block too, else at 0, where a compiled kernel has it. None, or the one that has no
+        place, where all stay."""
+        def block(a):
+            """(when `a` is there, [(from, to, bytes from its offset, bytes)])"""
             spans = [(t, a.end, at, size) for t, at, size in a.pieces]
             if a.again is not None:
-                spans.append((a.again, self.end, 0, a.pieces[0][2]))
+                spans.append((a.again + 1, self.end, 0, a.pieces[0][2]))
+            return a, min(t for t, _, _ in a.pieces), spans
+
+        def key(item):
+            a, start, spans = item
+            return (next((i for i, x in enumerate(first) if x is a), len(first)),
+                    start - max(end for _, end, *_ in spans), -max(at + size for *_, at, size in spans))
+
+        blocks = [block(a) for stays in self.allocations.values() for a in stays if a.space == SPAD]
+        moves, old = [], self.chunks
+        if self.stated and own:
+            blocks = [(OWN, 0, self.scoped), (AFTER, self.end, self.after)] + blocks
+            self.chunks = []
+        else:
+            self.chunks = list(self.scoped) if self.stated else old[:1]
+        for a, _, spans in sorted(blocks, key=key):
+            if isinstance(a, Allocation) and a.kind == "slices":
+                sizes = [size for *_, size in sorted(a.pieces, key=lambda piece: piece[1])]
+                found = self._fit_slices(sizes, sorted(t - 1 for t, _, _ in a.pieces), a.end, a.pieces)
+                if found is None:
+                    self.chunks = old
+                    return a
+                pieces = sorted((t + 1, sum(sizes[:i]), sizes[i]) for i, t in enumerate(found[1]))
+                self.chunks += [(t, a.end, found[0] + at, size) for t, at, size in pieces]
+                moves.append((a, found[0], pieces))
+                continue
             free = [(-math.inf, math.inf)]
             for t, end, at, size in spans:
                 gaps = [(lo - at, hi - at - size) for lo, hi in self._free(t, end) if hi - lo >= size]
                 free = [(max(x, u), min(y, v)) for x, y in free for u, v in gaps if max(x, u) <= min(y, v)]
-            align = self.options.align
-            tries = [(hi - lo, lo, -(-lo // align) * align) for lo, hi in free]
-            best = min((g for g in tries if g[2] <= g[1] + g[0]), default=None)
-            if best is None or best[2] + max(at + size for _, _, at, size in spans) > self.machine.capacity:
+            best = min((g for g in map(self._aligned, free) if g[0] >= 0), default=None)
+            if best is None or best[1] + max(at + size for *_, at, size in spans) > self.machine.capacity:
                 self.chunks = old
-                return False
-            self.chunks += [(t, end, best[2] + at, size) for t, end, at, size in spans]
-            moves.append((a, best[2]))
-        for a, offset in moves:
-            a.offset = offset
-        return True
+                return a
+            self.chunks += [(t, end, best[1] + at, size) for t, end, at, size in spans]
+            moves.append((a, best[1], None))
+        for a, offset, pieces in moves:
+            if isinstance(a, Allocation):
+                a.offset, a.pieces = offset, pieces or a.pieces
+        self.moved = any(a is OWN and offset for a, offset, _ in moves)
+        return None
 
     def _program_prefetch(self):
-        """The one input resident before the first kernel: the largest weight that fits over the whole graph, freed
-        after its last use and copied again before the end when the candidates exceed the budget and it is held for a
-        small part of the time."""
-        def written(v):
-            return sum(sum(self.kernels[t].writes.values()) for t in self.uses[v.name])
+        """The one input resident before the first kernel: the largest weight that fits over the whole graph, freed and
+        copied again before the end when the candidates exceed the budget and it is held for a small part of the time.
+        None in a graph with a loop."""
+        if any(kernel.loop for kernel in self.kernels):
+            return
 
-        weights = [v for v in self.values if v.is_weight and v.footprint <= self.machine.budget
+        weights = [v for v in self.values if v.is_weight and v.footprint <= self.budget
                    and not any(v.name in self.kernels[t].dram for t in self.uses[v.name])]
-        demand = sum(v.footprint for v in self.values if not v.is_scalar and v.footprint <= self.machine.budget)
-        for v in sorted(weights, key=lambda v: (-v.bytes, -written(v), self.uses[v.name][-1])):
+        demand = sum(v.footprint for v in self.values if not v.is_scalar and v.footprint <= self.budget)
+        for v in sorted(weights, key=lambda v: (-v.size, -v.used, self.uses[v.name][-1])):
             offset = self._fit(v.footprint, 0, self.end)
             if offset is None:
                 continue
             first, last = self.uses[v.name][0], self.uses[v.name][-1]
-            again = self._closest(v, last, self.end - 1, self.end)
-            held = max(self.interval(again, self.end), v.bytes / self.machine.dram) + self.interval(-1, last)
-            early = (demand > self.machine.budget and last < again
+            again = self._closest(v, last, self.end, self.end)
+            held = max(self.interval(again, self.end), v.size / self.machine.dram) + self.interval(-1, last)
+            early = (demand > self.budget and last < again < self.end
                      and held < self.options.free_early * self.interval(-1, self.end))
             a = Allocation("program", SPAD, 0, last if early else self.end, offset, None, first, [(0, 0, v.footprint)])
             a.uses = list(self.uses[v.name])
             self.chunks.append((0, a.end, offset, v.footprint))
             if early:
-                a.again = again
+                a.again = again - 1
                 self.chunks.append((again, self.end, offset, v.footprint))
             self.allocations[v.name] = [Allocation("home", DRAM, -1, self.end), a]
             return
 
     def run(self):
-        """Decide every value, in MSA's order."""
+        """Decide every value, in MSA's order, the rows a loop gathers among the copies made for it. A graph with a loop,
+        whose buffers are coloured before, is not repacked."""
+        repacks = 0 if any(kernel.loop for kernel in self.kernels) else self.options.repacks
         self._program_prefetch()
-        for value in sorted((v for v in self.values if self.uses[v.name]), key=self.priority):
+        order = [(self.priority(v), v) for v in self.values if self.uses[v.name]]
+        order += [((False, -k.gathered, 0.0), t) for t, k in enumerate(self.kernels) if k.gathered]
+        for _, value in sorted(order, key=lambda item: item[0]):
+            if isinstance(value, int):
+                rows = self.kernels[value].gathered
+                if (offset := self._fit(rows, value, value)) is not None:
+                    self.chunks.append((value, value, offset, rows))
+                continue
             if value.name in self.allocations:
                 continue
-            allocations, repacked = None, False
-            fits = not value.is_scalar and value.footprint <= self.machine.budget
-            while fits:
-                before = list(self.chunks), list(self.copies)
-                status, allocations, why = self._allocate(value)
-                bad = self._inefficient(value, allocations) - self.in_dram
-                repack = status == FULL and not repacked and self.repacks < self.options.repacks
-                if not repack and not bad:
+            allocations, repacked, self.retry = None, False, 0
+            fits = not value.is_scalar and value.footprint <= self.budget
+            while fits and self.retry < self.options.tries:
+                before = list(self.chunks), list(self.copies), list(self.evictions)
+                got, allocations, why = self._allocate(value)
+                bad = self._inefficient(value, allocations) - self.in_dram if allocations else None
+                repack = got == FULL and not repacked and self.repacks < repacks
+                if got != STUCK and not repack and not bad:
                     break
-                (self.chunks, self.copies), allocations = before, None
-                if repack:
+                (self.chunks, self.copies, self.evictions), allocations = before, None
+                if got == STUCK:
+                    self.retry += 1
+                elif repack:
                     repacked, self.repacks = True, self.repacks + 1
-                    self._repack()
+                    self.retry += self._repack(self.movable) is not None
                 else:
                     self.in_dram |= bad
             if allocations is None:
                 start = self._definitions(value)[0][0]
                 home = Allocation("home", DRAM, start, self.end)
                 home.uses = [t for t in self.uses[value.name] if t > start]
-                reason = "single element" if value.is_scalar else "larger than the budget"
+                reason = "single element" if value.is_scalar else STUCK if fits else "larger than the budget"
                 allocations, why = [home], dict.fromkeys(home.uses, reason)
             self.allocations[value.name] = allocations
             self.why.update({(value.name, t): reason for t, reason in why.items()})
         return self
 
+    def count_from_first_kernel(self):
+        """Take out the step `assign` puts before the first kernel: every time is one less."""
+        back = lambda t: t if t is None else max(t - 1, -1)
+        for a in (a for stays in self.allocations.values() for a in stays):
+            a.start, a.end, a.after, a.before, a.again = map(back, (a.start, a.end, a.after, a.before, a.again))
+            a.pieces, a.uses = [(max(t - 1, 0), at, size) for t, at, size in a.pieces], [t - 1 for t in a.uses]
+        self.why = {(name, t - 1): reason for (name, t), reason in self.why.items()}
+        self.uses, self.writers = ({name: [t - 1 for t in times] for name, times in table.items()}
+                                   for table in (self.uses, self.writers))
+        self.chunks = [(a - 1, b - 1, at, size) for a, b, at, size in self.chunks]
+        self.kernels, self.elapsed, self.until = self.kernels[1:], self.elapsed[1:], self.until[1:]
+        self.end -= 1
+        self.lives = self._lives()
+
+    def settle(self):
+        """Whether the allocations have a place beside the kernels' own share at 0, where a compiled kernel has it,
+        given them where a repack moved it: what finds none goes first in the next try, one for each allocation."""
+        if not self.moved:
+            return True
+        first = []
+        for _ in range(sum(map(len, self.allocations.values()))):
+            failed = self._repack(False, first)
+            if failed is None:
+                return True
+            first = [failed, *(a for a in first if a is not failed)]
+        return False
+
+
+def _moved(kernel):
+    """The bytes `kernel` reads and writes."""
+    return sum(kernel.reads.values()) + sum(kernel.writes.values()) + kernel.constants
+
+
+def _float(x):
+    """`x` in single precision, in which XLA keeps its times: they order values that gain the same."""
+    return ctypes.c_float(x).value
+
 
 def assign(kernels, values, machine, copy_bytes=None):
-    """The Plan of `kernels` in schedule order. A kernel has a tensor in one memory, and no copy moves a result
-    between them: a result is on chip for every kernel that touches it or for none, an input for those that find it."""
-    placed = Assignment(kernels, values, machine, copy_bytes).run()
+    """The Plan of `kernels` in schedule order. A kernel has a tensor in one memory: it reads on chip what an allocation
+    there serves it, and leaves on chip what it defines in one or writes in place there. The kernels' own share stays at
+    0 in a repack where the plan has no place beside it otherwise. XLA defines the inputs at times before the first
+    kernel: a step without time stands for them, so that a copy may start where its input is defined or after them."""
+    timed = [Kernel("", 0.0, {}, {}, step=True), *kernels]
+    placed = Assignment(timed, values, machine, copy_bytes).run()
+    if not placed.settle():
+        placed = Assignment(timed, values, machine, copy_bytes, movable=False).run()
+    placed.count_from_first_kernel()
     reads, writes = {}, {}
     for value in values:
-        name = value.name
-        found = {t for a in placed.allocations.get(name, ()) if a.space == SPAD for t in a.uses}
-        if not value.is_input and not (found and found >= set(placed.uses[name][1:])):
-            continue
-        for t in found:
-            reads.setdefault(t, set()).add(name)
-        for t in placed.writers[name] if not value.is_input else ():
-            writes.setdefault(t, set()).add(name)
-    return Plan(placed, reads, writes, {k.name: j for j, k in enumerate(kernels)})
+        stays = [a for a in placed.allocations.get(value.name, ()) if a.space == SPAD]
+        for t in {t for a in stays for t in a.uses}:
+            reads.setdefault(t, set()).add(value.name)
+        for t in placed.writers[value.name] if not value.is_input else ():
+            if any(a.kind == "home" and t == a.start or t in a.uses for a in stays):
+                writes.setdefault(t, set()).add(value.name)
+    return Plan(placed, reads, writes, {k.name: j for j, k in enumerate(kernels) if not k.step})
 
 
 def memories(args):
@@ -624,14 +840,21 @@ def memories(args):
 
 
 def in_one_memory(node):
-    """Whether the kernel of scheduler node `node` has every tensor it reads or writes in one memory, or no plan is
-    made."""
+    """Whether the kernel of scheduler node `node` has every tensor it reads or writes in one memory, and there each it
+    writes laid out as those it reads whose place Inductor lets it take by their size; or no plan is made."""
+    from torch._inductor.codegen.wrapper import can_match_buffer_size
+    from torch._inductor.virtualized import V
+
     plan = _get_plan()
     j = plan and plan.index.get(node.get_name())
     if j is None:
         return True
     kernel, reads, writes = plan.placed.kernels[j], plan.reads.get(j, set()), plan.writes.get(j, set())
-    return not reads and not writes or kernel.reads.keys() <= reads and kernel.writes.keys() <= writes
+    if not reads and not writes:
+        return True
+    alike = all(slot_layout(r) == slot_layout(w) for w in kernel.writes for r in kernel.reads
+                if can_match_buffer_size(V.graph.get_buffer(r), V.graph.get_buffer(w)))
+    return kernel.reads.keys() <= reads and kernel.writes.keys() <= writes and alike
 
 
 def held_in_scratchpad(node):
@@ -773,6 +996,15 @@ def slot_layout(name):
     return _layout_of(*slot_shape(name))
 
 
+def slot_fields(name, memory=SCRATCHPAD):
+    """The fields of a kernel spec's argument that state the layout of buffer `name` in `memory`: its slot's, or in DRAM
+    those of its assigned_slot, none where it has none."""
+    from torch._inductor.virtualized import V
+
+    shape = slot_shape(name) if memory == SCRATCHPAD else assigned_slot(V.graph.get_buffer(name))
+    return dict(zip(("sizes", "strides", "assigned"), shape or ()))
+
+
 def shape_in(name, on_chip):
     """The slot_shape of buffer `name`, or for one a kernel has in DRAM the assigned_slot it lies there by, if any."""
     from torch._inductor.virtualized import V
@@ -817,22 +1049,45 @@ def assigned_slot(buffer, source=None):
 
 
 def slot_shape(name):
-    """The (sizes, strides) the slot of buffer `name` is laid out by: the tensor's; or, for one the kernels make and
-    walk across its last dimensions, those with as many of the last merged as the walks run along, so that every
-    walk's rows are the slot's where one shape allows it (_breaks_rows)."""
+    """The (sizes, strides, whether assigned) the slot of buffer `name` is laid out by: its assigned_slot, an input's
+    too, where every walk sees it; the tensor's, its rows with the padding Inductor gives them; or, for one the kernels
+    make, that of the template that moves a tensor to it (_moved_to), of a slot it is computed from element by element
+    (_computed_from) or of one a kernel takes beside it (_taken_beside), else the first of its _slot_shapes, all where
+    every walk sees it, the last with no axis that _turns, unless one _picks its rows; else the first of its _merged
+    shapes that every walk sees, those of a matrix beside it (_shapes_beside) before the rest and the assigned_slot of
+    one computed from it (_computed_into) before a single row, which its rows that end inside a lane round do not lie
+    in, or its own with the last dimension over the lanes. A loop that writes a buffer in place leaves it in that
+    buffer's own."""
     from torch._inductor.virtualized import V
 
-    scheduler, layout = V.graph.scheduler, V.graph.get_buffer(name).get_layout()
-    slots = _SLOTS.setdefault(scheduler, {})
+    scheduler = V.graph.scheduler
+    real, slots = scheduler.mutation_real_name, _SLOTS.setdefault(scheduler, {})
+    name = real.get(name, name)
+    layout = V.graph.get_buffer(name).get_layout()
     if name not in slots:
-        hint, real = V.graph.sizevars.optimization_hint, scheduler.mutation_real_name
-        slots[name] = [int(hint(n)) for n in layout.size], [int(hint(st)) for st in layout.stride]
+        slots[name] = *_own_shape(layout), False
+        source = next((n for n in V.graph.graph.find_nodes(op="placeholder") if n.target == name), None)
+        touch = [node for node in scheduler.nodes if any(
+            real.get(dep.name, dep.name) == name for dep in node.read_writes.reads_and_writes())]
+        walks = [walk for node in touch for b, walk in _kernel_walks(node) if real.get(b, b) == name]
+        seen = lambda shape, turns: all(sees_slot(walk, at) and (turns or not _turns(walk, at))
+                                        for at in [_layout_of(*shape)] for walk in walks)
+        assigned = assigned_slot(V.graph.get_buffer(name), source)
+        if assigned and seen(assigned, True):
+            slots[name] = assigned
+            return assigned
         if name not in V.graph.graph_inputs:
-            walks = [walk for node in scheduler.nodes for sub in node.get_nodes() for b, walk in _walks(sub)
-                     if real.get(b, b) == name]
-            seen = [shape for shape in _merged(*slots[name]) if all(sees_slot(walk, _layout_of(*shape)) for walk in walks)]
-            slots[name] = next((shape for shape in seen if not any(
-                _breaks_rows(walk.axes, _layout_of(*shape)) for walk in walks)), seen[0] if seen else slots[name])
+            made = lambda *_: [*_moved_to(name), *map(slot_shape, [*_computed_from(name), *_taken_beside(name)])]
+            unassigned = lambda shapes: lambda *own: ((*shape, False) for shape in shapes(*own))
+            tried = [] if any(map(_picks, walks)) else [(made, True), (unassigned(_slot_shapes), False)]
+            beside = lambda *shape: _shapes_beside(name, *shape)
+            rows = lambda *own: (shape for shape in _merged(*own) if len(shape[0]) > 1)
+            into = lambda *own: map(slot_shape, _computed_into(name) if _ends_inside_a_round(*own) else ())
+            tried += [(unassigned(beside), True), (unassigned(rows), True), (into, True), (unassigned(_merged), True),
+                      (lambda sizes, strides: [(*zip(*[
+                          (n, step) for n, step in zip(sizes, strides) if n != 1] or [(1, 1)]), True)], True)]
+            slots[name] = next((shape for shapes, turns in tried for shape in shapes(*slots[name][:2])
+                                if seen(shape, turns)), slots[name])
     return slots[name]
 
 
@@ -860,6 +1115,95 @@ def lane_loops(body):
                   or at.in_memory_order and n != 1 and step == at.columns]
         rows += [v for v, walk in walked if walk == (at.inner_rows, inner)]
     return list(dict.fromkeys(lanes)), list(dict.fromkeys(rows))
+
+
+def _moved_to(name):
+    """The slot_shape of buffer `name` in the dimensions of the template that made it to move a tensor to them
+    (its render's `moves`)."""
+    from torch._inductor.virtualized import V
+
+    for sub in (sub for node in V.graph.scheduler.nodes for sub in node.get_nodes() if sub.is_template()):
+        if name in sub.get_buffer_names() and getattr(sub.node.make_kernel_render, "moves", False):
+            yield *_own_shape(sub.node.get_layout()), False
+
+
+def _shapes_beside(name, sizes, strides):
+    """The _merged shapes of buffer `name` laid out over the axis a matrix is that a loop which reads it reads too: XLA
+    gives the operands of a fusion one layout, so the halves [1024, 16, 40] of a query scaled by a cosine
+    f32[1024,80]{0,1} are {0,2,1}. None of a dot's result, which its own operands lay out."""
+    from torch._inductor.virtualized import V
+
+    scheduler, graph = V.graph.scheduler, V.graph
+    real = lambda buffer: scheduler.mutation_real_name.get(buffer, buffer)
+    writes = lambda node: name in {real(dep.name) for dep in node.read_writes.writes}
+    if any(writes(group) and any(sub.is_template() for sub in group.get_nodes()) for group in scheduler.nodes):
+        return
+    steps = []
+    for node in (sub for group in scheduler.nodes for sub in group.get_nodes() if not sub.is_template()):
+        if writes(node):
+            continue
+        walks = [(real(b), walk) for b, walk in _walks(node) if walk.axes]
+        for own in (walk for b, walk in walks if b == name):
+            for other, walk in walks:
+                if other == name or len(walk.axes) != len(own.axes) or sum(
+                        int(graph.sizevars.optimization_hint(n)) != 1 for n in graph.get_buffer(other).get_size()) != 2:
+                    continue
+                at = slot_layout(other)
+                steps += [step for (_, step), (n, by) in zip(own.axes, walk.axes) if at and n != 1 and by == at.step]
+    for step in dict.fromkeys(steps):
+        for shape in _merged(sizes, strides):
+            last = sorted(zip(*shape), key=lambda dim: dim[1] == step)
+            if last and last[-1][1] == step and (at := _layout_of(*zip(*last))) and at.step == step:
+                yield tuple(map(list, zip(*last)))
+
+
+def _ends_inside_a_round(sizes, strides):
+    """Whether the rows of a slot of these `sizes` and `strides` are no whole rounds of the lanes."""
+    at = _layout_of(sizes, strides)
+    return at is not None and at.columns % at.lanes != 0
+
+
+def _computed_into(name):
+    """The buffers of an assigned_slot that a loop computes element by element from buffer `name` (_computed_from)."""
+    from torch._inductor.virtualized import V
+
+    scheduler = V.graph.scheduler
+    names = lambda deps: {scheduler.mutation_real_name.get(dep.name, dep.name) for dep in deps}
+    loops = [sub for group in scheduler.nodes for sub in group.get_nodes() if not sub.is_template()]
+    made = dict.fromkeys(buffer for sub in loops for buffer in names(sub.read_writes.writes))
+    near = {buffer for sub in loops if name in names(sub.read_writes.reads) for buffer in names(sub.read_writes.writes)}
+    yield from (buffer for buffer in made if buffer != name and buffer in near
+                and assigned_slot(V.graph.get_buffer(buffer)) and name in _computed_from(buffer))
+
+
+def _computed_from(name):
+    """The buffers of its size the kernels make that a loop which writes buffer `name` reads along the very axes it writes
+    it by. What a reduction makes has no dimension of one element to XLA: none with such a one over the lanes for it."""
+    from torch._inductor.virtualized import V
+
+    scheduler = V.graph.scheduler
+    real = lambda walk: (scheduler.mutation_real_name.get(walk[0], walk[0]), walk[1])
+    for node in (sub for group in scheduler.nodes for sub in group.get_nodes() if not sub.is_template()):
+        if name not in {scheduler.mutation_real_name.get(dep.name, dep.name) for dep in node.read_writes.writes}:
+            continue
+        walks = [real(walk) for walk in _walks(node)]
+        written = [walk.axes for buffer, walk in walks if buffer == name and walk.axes and not walk.offset]
+        yield from (buffer for buffer, walk in walks if buffer != name and buffer not in V.graph.graph_inputs
+                    and walk.axes in written and not walk.offset
+                    and V.graph.get_buffer(buffer).get_numel() == V.graph.get_buffer(name).get_numel()
+                    and not (node.is_reduction() and 1 in slot_shape(buffer)[0][-1:]))
+
+
+def _taken_beside(name):
+    """The buffers of an assigned_slot that a hand-written kernel walks as it walks buffer `name`: XLA gives the
+    operands of a sort, the keys and their places, one layout."""
+    from torch._inductor.virtualized import V
+
+    for node in (sub.node for group in V.graph.scheduler.nodes for sub in group.get_nodes()):
+        walks = list(_argument_walks(node))
+        own = [walk for buffer, walk in walks if buffer == name]
+        yield from (buffer for buffer, walk in walks if walk in own and buffer != name
+                    and assigned_slot(V.graph.get_buffer(buffer)))
 
 
 def _own_shape(layout):
@@ -900,19 +1244,12 @@ def _merged(sizes, strides):
         yield [n for _, n in dims], [st for st, _ in dims]
 
 
-def _breaks_rows(axes, at):
-    """Whether a walk of `axes` has other rows than a slot laid out as `at`: it runs on past the last dimension into the
-    next row, or walks shorter rows of its own inside one."""
-    across = [(size, step) for size, step in axes if size != 1 and step % at.columns]
-    return math.prod(size for size, _ in across) > at.columns or any(step != 1 for _, step in across)
-
-
-def _layout_of(sizes, strides):
+def _layout_of(sizes, strides, assigned=False):
     from pytorchsim.backend import compiler_bridge
 
     try:
         return compiler_bridge.compiler_contract("scratchpad").scratchpad_layout(
-            sizes, strides, compiler_bridge.target().vector_lanes)
+            sizes, strides, compiler_bridge.target().vector_lanes, assigned)
     except ValueError:
         return None
 
@@ -1035,24 +1372,16 @@ def _in_slot_order(walk, at):
 def is_view(axes, offset, at):
     """Whether a kernel that walks `axes` [(size, elements a step)] of a tensor from element `offset` sees its slot,
     laid out as `at`, as it is: the last dimension walked from lane 0, one element a lane, by axes that step powers of
-    two or whole lane rounds, and past its end only where it is a power of two long."""
-    # With a partial last round a multi-row slot restarts at lane zero on each row. PTB cannot
-    # prove lane alignment for a column loop or address a full block padded past the row.
-    if at.rows > 1 and at.columns > at.lanes and at.columns % at.lanes:
-        return False
-    # A group of columns repeated by an inner broadcast becomes a divided index when the axes
-    # are merged. Its tile keeps the repeat axis and no longer has unit stride on the lane axis.
-    steps = [step for size, step in axes if size != 1]
-    if any(1 < step < at.columns and inner == 0 for step, inner in zip(steps, steps[1:])):
-        return False
+    two one after another or whole lane rounds, and past its end only where it is a power of two long and each step
+    ends with it."""
     walked = sorted((step, size) for size, step in axes if size != 1 and step != 0)
     across, reach = [(step, size) for step, size in walked if step % at.columns], 1
     if any(step < 0 or step > at.columns for step, _ in across) or not across and at.columns != 1 or offset < 0:
         return False
     for step, size in across:
-        if step != reach or step % at.lanes and step & (step - 1):
+        if step < reach or (reach == 1 or step % at.lanes) and (step != reach or step & (step - 1)):
             return False
-        reach *= size
+        reach = step * size
     past = reach > at.columns
     return offset % at.columns % at.lanes == 0 and not (past and (
         offset % at.columns or at.columns & (at.columns - 1) or any(at.columns % step for step, _ in across)))
@@ -1079,21 +1408,22 @@ def _turns(walk, at, above=0):
 
 def _is_converted(walk, at):
     """Whether a load is of a tile that starts off lane 0, a view of the slot but for that, which the compiler carries
-    across the lanes: its axis over the lanes no longer than they are and, masked, inside one row of the slot; each lane
-    round it reads starts at lane 0 of the slot or of the tile."""
+    across the lanes in parts, each of one lane round of the slot and one of the tile: what its masks leave of its axis
+    over the lanes inside one row of the slot, and each part from lane 0 of either on or in the same lanes of both."""
     lanes = max((size for size, step in walk.axes if step == 1), default=0)
-    if walk.live is None or not 1 < lanes <= at.lanes or not is_view(walk.axes, 0, at) or at.rows != 1 and any(
-            step % at.columns for size, step in walk.axes if size != 1 and step != 1):
+    live, axes = walk.live or walk.turns and (0, lanes), _live_axes(walk)
+    if not live or lanes <= 1 or not is_view(axes, 0, at) or at.rows != 1 and any(
+            step % at.columns and step % at.lanes for size, step in walk.axes if size != 1 and step != 1):
         return False
-    low, high = walk.live
+    low, high = live
     row, column = divmod(walk.offset + low, at.columns)
     if row < 0 or column + high - low > at.columns:
         return False
     while low < high:
-        lane = column % at.lanes
-        if lane and low:
+        lane, into = column % at.lanes, low % at.lanes
+        if lane and into not in (0, lane):
             return False
-        width = min(at.lanes - lane, high - low)
+        width = min(at.lanes - lane, at.lanes - into, high - low)
         low, column = low + width, column + width
     return True
 
@@ -1111,7 +1441,7 @@ def copies_to_launch():
 
     plan = _get_plan()
     at = plan and plan.index.get(V.graph.scheduler.current_node.get_name())
-    return (plan.prefetches, at) if at is not None else ((), None)
+    return (plan.copies, at) if at is not None else ((), None)
 
 
 def _get_plan():
@@ -1127,7 +1457,11 @@ def _get_plan():
 
 
 def _plan(scheduler):
-    """The logged Plan of the scheduler's final nodes (fused and reordered)."""
+    """The logged Plan of the scheduler's final nodes (fused and reordered). A hand-written kernel the v6e has as a custom
+    call takes the time of the bytes it moves; of those of a ragged dot, the weight, which it reads laid out anew, does
+    not count. A kernel that runs in a loop over the rows of a buffer (gather_window) is a
+    loop in the v6e's program, whose buffers are laid down before (_loop_buffers). What the SparseCores compute takes a
+    step to start, and its result is there from the next on: XLA's async-update and async-done."""
     from torch._inductor.scheduler import NopKernelSchedulerNode
 
     from pytorchsim.backend import compiler_bridge
@@ -1135,7 +1469,9 @@ def _plan(scheduler):
 
     machine = _machine(compiler_bridge.target())
     nodes, kernels, unwritten = [], [], set()
+    steps, ahead = [], 0
     for node in scheduler.nodes:
+        ahead += sum(getattr(part, "steps_ahead", 0) for part in {node, *node.get_nodes()})
         reads, writes = _accesses(node, reads=True), _accesses(node, reads=False)
         if isinstance(node, NopKernelSchedulerNode):
             unwritten.update(writes)
@@ -1143,30 +1479,115 @@ def _plan(scheduler):
         reads = {name: size for name, size in reads.items() if name not in unwritten}
         unwritten.difference_update(writes)
         nodes.append(node)
-        kernels.append(Kernel(node.get_name(), _compute_seconds(node, machine), reads, writes,
-                              frozenset(_takes_in_dram(node, reads.keys() | writes.keys()))))
+        steps.append(ahead + any(map(_is_offloaded, node.get_nodes())))
+        ahead = 0
+        compute = _compute_seconds(node, machine)
+        if uncounted := uncounted_arguments(node):
+            reads, writes = ({name: size for name, size in each.items() if name not in uncounted}
+                             for each in (reads, writes))
+            reads.update(dict.fromkeys(reads.keys() & set(_picked_arguments(node)), 0))
+        else:
+            for kept, windowed in zip((reads, writes), _in_windows(node, reads, writes, machine)):
+                kept.update(windowed)
+        kernels.append(Kernel(node.get_name(), compute, reads, writes,
+                              frozenset(_takes_in_dram(node, reads.keys() | writes.keys())), _slices(node, reads),
+                              _kernel_attribute(node, "scoped_bytes", 0),
+                              constants=_constant_bytes(node)))
+        if any(gather_window.goes_through(node, name) for name in reads.keys() | writes.keys()):
+            held, gathered = gather_window.trip_bytes(node)
+            kernels[-1] = kernels[-1]._replace(loop=held, gathered=gathered, held=frozenset(
+                name for name in reads if gather_window.staged_from(name) is not None))
+    for i, node in enumerate(nodes):
+        if kernels[i].loop:
+            streamed, staged = _loop_buffers(node, kernels[i], nodes)
+            kernels = [k._replace(dram=k.dram | streamed & (k.reads.keys() | k.writes.keys())
+                                  | staged & k.writes.keys()) for k in kernels]
+    beside = _beside_sparse_cores(nodes, kernels)
+    kernels = [k._replace(beside=i in beside) for i, k in enumerate(kernels)]
     values = _values(nodes, kernels)
+    empty = Kernel("", 1 / machine.clock, {}, {}, step=True)
+    kernels = [k for kernel, n in zip(kernels, steps) for k in (*[empty] * n, kernel)]
     plan = assign(kernels, values, machine, _copy_bytes(nodes, values))
     _log(plan)
+    for copy in plan.copies:
+        if copy.needed == plan.placed.end:
+            _keep_to_the_end(copy.name, scheduler)
     return plan
 
 
+def _keep_to_the_end(name, scheduler):
+    """Let the generated code drop `name` after the last node, not after the last that reads it, be it the one being
+    generated, whose names the scheduler has taken by now; what it does not drop, as the graph returns it, it keeps."""
+    *nodes, last = scheduler.nodes
+    for node in nodes:
+        if name in node.last_usage:
+            node.last_usage.discard(name)
+            scheduler.buffer_names_to_free.discard(name)
+            last.last_usage.add(name)
+
+
 def _machine(target):
-    """The Machine `target` states. A matrix unit takes, a cycle, tpu_mxu_registers rows times the format's
+    """The Machine `target` states, less the 16 chunks, a register of every lane each, libtpu's OverlayReservedVmemBytes
+    keeps for v6e, DRAM at whole GB/s. A matrix unit takes, a cycle, tpu_mxu_registers rows times the format's
     tpu_mxu_macs_per_pe, of registers x lanes elements each, into as many results: a multiply and an add each."""
     lanes, clock, mxu = target.vector_lanes, target.core_freq_mhz * 1e6, target.cp
     registers = mxu.get("tpu_mxu_registers", 0)
     macs = (registers * lanes) ** 2 * registers * mxu.get("tpu_mxu_macs_per_pe", {}).get("bf16", 0)
     vector = lanes * target.vlen_bits // 32
-    return Machine(target.spad_size * lanes, target.spad_scoped * lanes, config.machine_dram_bandwidth(),
+    capacity = (target.spad_size - OVERLAY_ROWS * target.vlen_bits // 8) * lanes
+    return Machine(capacity, target.spad_scoped * lanes, config.machine_dram_bandwidth() // 1e9 * 1e9,
                    max(2 * macs * mxu.get("tpu_mxu_units", 1), vector) * clock, vector * clock, clock)
 
 
-def _prologue_widths(subs):
-    """For each prologue, the length of the contiguous axis the template reads from its result."""
-    prologue, template, _ = subs[0].get_prologue_template_epilogue(subs)
-    inner = {name: size for name, walk in _walks(template) for size, step in walk.axes if step == 1 and size > 1}
-    return {sub: max((inner.get(name, 1) for name in sub.get_buffer_names()), default=1) for sub in prologue}
+def _takes_in_dram(node, names):
+    """Those of the buffers `names` that `node` takes in DRAM alone: all, where it is on no npu or one of several cores,
+    or holds a convolution's or a pool's template of an image not folded, whose tile starts before it at a border; a
+    hand-written kernel's but those it says it takes from their slots (_taken_from_slots); a tensor no slot holds (not
+    dense); the operands and the result of an op the v6e runs off the TensorCore, in HBM (_from_sparse_core,
+    _is_offloaded_gather); one it accesses in a way the compiler does not take from its slot (sees_slot); one an axis of
+    a template's tile goes through by runs past the end of a row, whose lanes hold several rows; one it makes out of
+    other lanes' elements (_moves_over_lanes); one it stores rows of by an index, for which the kernel holds a copy of
+    it, that is as large as a kernel's own scratchpad; and what a kernel XLA runs in a loop (gather_window) goes
+    through."""
+    import torch
+    from torch._inductor.runtime.hints import DeviceProperties
+    from torch._inductor.virtualized import V
+
+    from pytorchsim.backend import compiler_bridge
+    from pytorchsim.frontend.inductor import gather_window
+
+    device, real = node.get_device(), V.graph.scheduler.mutation_real_name
+    if (device is None or device.type != "npu" or DeviceProperties.create(device).multi_processor_count > 1
+            or any(sub.is_template() and all(len(x.get_layout().size) == 4 for x in (sub.node, *sub.node.inputs[:2]))
+                   for sub in node.get_nodes())):
+        return set(names)
+    if node.is_extern():
+        return set(names) - _taken_from_slots(node.node)
+    out = {name for name in names if gather_window.goes_through(node, name)}
+    for name in names:
+        buffer = V.graph.try_get_buffer(name)
+        if getattr(buffer, "layout", None) is None or slot_layout(name) is None:
+            out.add(name)
+    for sub in node.get_nodes():
+        if _is_offloaded(sub):
+            out |= names & {real.get(name, name) for name in sub.used_buffer_names()}
+    scoped = _machine(compiler_bridge.target()).scoped
+    stored = {real.get(dep.name, dep.name) for dep in node.read_writes.writes}
+    tiled = any(sub.is_template() for sub in node.get_nodes())
+    for name, walk in _kernel_walks(node):
+        name = real.get(name, name)
+        if name not in names or name in out:
+            continue
+        size = int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))) * V.graph.get_dtype(name).itemsize
+        at = slot_layout(name)
+        if (not sees_slot(walk, at) or tiled and _turns(walk, at, above=1)
+                or name in stored and _picks(walk) and size >= scoped):
+            out.add(name)
+    for sub in node.get_nodes():
+        made = real.get(sub.get_name(), sub.get_name())
+        if made in names and made not in out and not sub.is_template() and _moves_over_lanes(sub, slot_layout(made)):
+            out.add(made)
+    return out
 
 
 def _moves_over_lanes(node, at):
@@ -1304,6 +1725,9 @@ def _only_copies(node, but=frozenset()):
     """Whether the kernel of scheduler node `node` moves elements and computes nothing, `but` ops left aside."""
     from torch._inductor.loop_body import LoopBody
 
+    return all(not sub.is_template() and not sub.is_reduction() and isinstance(getattr(sub, "_body", None), LoopBody)
+               and not any(op not in FREE_OPS and op != "to_dtype" and op not in but for op in sub._body.op_counts)
+               for sub in node.get_nodes())
 
 
 def uncounted_arguments(node):
@@ -1387,11 +1811,9 @@ def _argument_walks(kernel):
     for param in getattr(kernel.get_kernel_and_metadata()[0], "scratchpad_args", ()):
         if kernel.kwargs.get(param) is None:
             continue
-        if next_step is not None and step != next_step:
-            return False
-        span *= size
-        next_step = size * step
-    return span % width == 0
+        layout, name = kernel.kwargs[param].get_layout(), kernel.kwargs[param].get_name()
+        yield real.get(name, name), Walk([(int(hint(n)), int(hint(st))) for n, st in zip(layout.size, layout.stride)],
+                                         int(hint(layout.offset)))
 
 
 def _from_sparse_core(node):
@@ -1399,7 +1821,6 @@ def _from_sparse_core(node):
     (histc: libtpu makes its scatter scatter_offload_async, operands and result in HBM), by the op each of its FX nodes
     was decomposed from."""
     import torch
-    from torch._inductor.virtualized import V
 
     origins = node.node.get_origins() if node.node is not None else ()
     ops = (origin.meta.get("original_aten") for origin in origins)
@@ -1410,9 +1831,6 @@ def _is_offloaded(node):
     """Whether one scheduler node is a scatter or a gather that libtpu has the SparseCores compute."""
     return node.is_reduction() and _from_sparse_core(node) or _is_offloaded_gather(node)
 
-def _walks_an_image(node):
-    """Whether `node` holds a template of a tensor with height and width: a convolution's or a pool's."""
-    return any(sub.is_template() and len(sub.node.get_layout().size) == 4 for sub in node.get_nodes())
 
 def _is_offloaded_gather(node):
     """Whether one scheduler node gathers single elements that libtpu 0.0.54 has the SparseCores gather, operands and
@@ -1463,14 +1881,28 @@ def _walks(node, merged=False):
     hint = V.graph.sizevars.optimization_hint
     if node.is_template():
         for x in (*node.node.inputs, node.node):
+            if x is not node.node and getattr(node.node.make_kernel_render, "reads_runs", False):
+                yield x.get_name(), Walk(None)
+                continue
             layout = x.get_layout()
             yield x.get_name(), Walk([(int(hint(n)), int(hint(st))) for n, st in zip(layout.size, layout.stride)],
                                      int(hint(layout.offset)))
         return
+    if isinstance(node, NopKernelSchedulerNode) and not node.read_writes.reads:
+        return
     body = getattr(node, "_body", None)
     if not isinstance(body, LoopBody):
-        yield from ((dep.name, Walk(None)) for dep in (*node.read_writes.reads, *node.read_writes.writes))
+        real, stated = V.graph.scheduler.mutation_real_name, list(_argument_walks(node.node))
+        deps = {real.get(dep.name, dep.name) for dep in (*node.read_writes.reads, *node.read_writes.writes)}
+        yield from stated
+        yield from ((name, Walk(None)) for name in sorted(deps - {name for name, _ in stated}))
         return
+    walks = _WALKS.setdefault(body, {})
+    if merged not in walks:
+        walks[merged] = list(_body_walks(body.merge_loops() if merged else body, not node.is_reduction()))
+    yield from walks[merged]
+
+
 def _body_walks(body, turns):
     """The _walks of the loop body `body`, found once as its _body_steps are; `turns`: whether it may turn a tensor."""
     from torch._inductor.loop_body import MemoryUsageType
@@ -1500,12 +1932,16 @@ def _element_gather(body, index, sizes):
 
 def _steps(body, index, sizes, bounds):
     """The Walk of `index` over the loops `sizes` {variable: size}, `bounds` {variable: (low, high)} the masks of a load
-    and None for a store."""
+    and None for a store. It ends at the last row its masks leave, as a part of a padded concatenation is read, and one
+    that starts before the tensor, as a later part is, starts at the first."""
     from torch.utils._sympy.functions import Identity
 
-    index = sympy.expand(sympy.sympify(index).replace(Identity, lambda x: x))
+    index, loops = _strip_mine(sympy.sympify(index).replace(Identity, lambda x: x), sizes)
+    if bounds and not bounds.keys() <= loops.keys():
+        return Walk(None)
+    index = sympy.expand(index)
     axes, rest, live, steady = [], index, None, 0
-    for v, n in sizes.items():
+    for v, n in loops.items():
         step = index.coeff(v)
         if not step.is_Integer:
             return Walk(None)
@@ -1518,10 +1954,47 @@ def _steps(body, index, sizes, bounds):
         step = rest.coeff(symbol)
         if not step.is_Integer:
             return Walk(None)
+        if not is_steady(body, symbol, sizes):
+            picking = _picking_axes(body, symbol, sizes, axes, int(step))
+            if not picking:
+                return Walk(None)
+            axes = [(n, int(step) if d in picking else by) for d, (n, by) in enumerate(axes)]
         steady = math.gcd(steady, int(step))
         rest -= step * symbol
     rest = sympy.expand(rest)
-    return Walk(axes, int(rest), steady, live) if rest.is_Integer else Walk(None)
+    if not rest.is_Integer:
+        return Walk(None)
+    offset = int(rest)
+    for d, (v, (n, step)) in enumerate(zip(loops, axes)):
+        low, high = (bounds or {}).get(v, (0, n))
+        low, high = max(low, 0) if offset < 0 else 0, min(high, n)
+        if step > 1 and low < high:
+            axes[d], offset = (high - low, step), offset + low * step
+    return Walk(axes, offset, steady, live)
+
+
+def _picking_axes(body, symbol, sizes, axes, step):
+    """The places in `axes`, those of the loops `sizes`, of the loops whose positions pick the indirect index `symbol`,
+    which picks whole rows of `step` elements, the axes of lesser steps walk; none where it does not."""
+    made = next((n for n in body.root_block.graph.nodes if n.op == "call_module" and n.target == f"set_{symbol}"), None)
+    todo, seen, chosen = list(made.all_input_nodes) if made is not None else [], set(), set()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.op == "call_module" and n.target != "get_index":
+            return set()
+        if n.op == "call_module":
+            chosen |= body.indexing_exprs[n.args[0]].free_symbols
+        todo += n.all_input_nodes
+    at = {d for d, v in enumerate(sizes) if v in chosen}
+    if len(axes) != len(sizes) or not chosen <= sizes.keys() or any(axes[d][1] != 0 for d in at):
+        return set()
+    row = sorted((st, n) for d, (n, st) in enumerate(axes) if d not in at and n != 1 and st < step)
+    whole = step > 1 and all(st == math.prod(n for _, n in row[:d]) for d, (st, _) in enumerate(row))
+    return at if whole and math.prod(n for _, n in row) == step else set()
+
 
 def _strip_mine(index, sizes):
     """`index` over the loops `sizes` with each it takes a quotient or a remainder of cut into those that count them, the
@@ -1572,8 +2045,9 @@ def _mask_bounds(body, name, index_name):
             var = var.args[1] if var.target == "index_expr" else var
             if var.target != "get_index" or limit.target != "constant":
                 continue
-            low, high = bounds.get(v := body.indexing_exprs[var.args[0]], (-math.inf, math.inf))
-            bounds[v] = (low, min(high, limit.args[1])) if n.target == "lt" else (max(low, limit.args[1]), high)
+            before, v = sympy.sympify(body.indexing_exprs[var.args[0]]).as_coeff_Add()
+            (low, high), end = bounds.get(v, (-math.inf, math.inf)), limit.args[1] - int(before)
+            bounds[v] = (low, min(high, end)) if n.target == "lt" else (max(low, end), high)
     return bounds
 
 
@@ -1804,19 +2278,24 @@ def _body_steps(body):
 
 
 def _accesses(node, reads):
-    """{buffer: bytes} `node` reads (or writes), upstream's count: a fused node's accesses together, at most the buffer,
-    none of one that stays inside it and no read of one it makes; a template reads its inputs whole. A mutated buffer
-    goes by its own name; a dependence that only orders is no access."""
+    """{buffer: bytes} `node` reads (or writes), upstream's count: a fused node's accesses together, at most the buffer and
+    none of one it reads of its own; a template reads its inputs whole. A mutated buffer goes by its own name; a
+    dependence that only orders is no access. Each as XLA counts it, its tiles whole; of the tensors one kernel scatters
+    single elements into, one scatter of XLA's, the first alone, as what it writes; nothing for what a kernel whose
+    function states `fills_and_scatters` reads, a custom fusion that counts its result alone; and none of a kernel that
+    _splits_an_input."""
     from torch._inductor.dependencies import WeakDep
     from torch._inductor.virtualized import V
 
     kinds = {"include_reads": reads, "include_writes": not reads}
-    made, parts = node.get_buffer_names() if reads else (), Counter()
+    parts = Counter()
     for sub in node.get_nodes():
         parts.update(sub.get_read_write_buffer_accesses(**kinds))
-    whole = node.get_read_write_buffer_accesses(**kinds)
+    whole, made = node.get_read_write_buffer_accesses(**kinds), node.get_buffer_names() if reads else ()
     for sub in node.get_nodes() if reads else ():
         for x in sub.node.inputs if sub.is_template() else ():
+            if x.get_name() in made:
+                continue
             size = V.graph.sizevars.optimization_hint(V.graph.get_numel(x.get_name()), fallback=0)
             whole[x.get_name()] = parts[x.get_name()] = int(size) * x.get_dtype().itemsize
     out = {}
@@ -2144,7 +2623,7 @@ def _loops(nodes):
     from torch._inductor.utils import sympy_product
     from torch._inductor.virtualized import V
 
-    for sub in node.get_nodes():
+    for sub in nodes:
         if isinstance(sub, SchedulerNode) and isinstance(sub._body, LoopBody):
             kept, reduced = (V.graph.sizevars.optimization_hint(sympy_product(r), fallback=1) for r in sub.get_ranges())
             yield sub._body, int(kept * reduced), int(kept)
@@ -2215,8 +2694,10 @@ def _once(body):
 
 def _compute_seconds(node, machine):
     """The node's operations at the machine's peak rates, one cycle at least: each arithmetic op of a loop once per
-    element (a reduction once per element it folds in), and upstream's flop count of a template or an extern call, from
-    the ops a user kernel was lowered from."""
+    element (a reduction once per element it folds in), and upstream's flop count of a template, but one that only
+    `moves` the input of the one that computes, or an extern call, from the ops a user kernel was lowered from; none, as
+    XLA of a custom call, of a kernel that is one on the v6e, whose Triton function says `is_a_call`. One that says its
+    `flops` of its arguments is counted by those."""
     from torch._inductor.fx_utils import count_flops_fx
 
     if _kernel_attribute(node, "is_a_call", False):
@@ -2232,7 +2713,8 @@ def _compute_seconds(node, machine):
             flops += (elements - kept) * ops["store_reduction"]
             flops += 2 * elements * len(_rounded_products(body, made))
     for sub in node.get_nodes():
-        if sub.is_template() or sub.is_extern():
+        if (sub.is_template() or sub.is_extern()) and not getattr(
+                getattr(sub.node, "make_kernel_render", None), "moves", False):
             flops += sub.estimate_flops() or sum(count_flops_fx(origin) or 0 for origin in sub.node.origins)
     return max(1 / machine.clock, flops / machine.flops, transcendentals / machine.transcendentals,
                _dot_seconds(node, machine))
@@ -2419,23 +2901,57 @@ def _values(nodes, kernels):
         if not isinstance(layout, ir.Layout) or layout.device.type != "npu":
             continue
         span, itemsize = int(hint(layout.storage_size())), layout.dtype.itemsize
-        axes = [(int(hint(stride)), int(hint(size))) for stride, size in zip(layout.stride, layout.size)]
         written = any(name in k.writes for k in kernels)
         is_input = name in V.graph.graph_inputs or not written
-        held = slot_layout(name) is not None
+        weight = name in V.graph.graph_inputs and name not in returned and not written and _is_weight(name, nodes)
+        shape, at = slot_shape(name), slot_layout(name)
         values.append(Value(
             name, span * itemsize,
-            scratchpad.argument_lane_bytes(target, *slot_shape(name), itemsize) * target.vector_lanes
-            if held else span * itemsize,
-            max((axis for axis in axes if axis[1] > 1), default=(1, 1))[1], is_input, name in returned,
-            name in V.graph.graph_inputs and name not in returned and not written and _is_weight(name, nodes),
-            int(hint(sympy_product(layout.size))) <= 1))
+            scratchpad.argument_lane_bytes(target, *shape[:2], itemsize, shape[2]) * target.vector_lanes
+            if at else span * itemsize,
+            is_input, name in returned, weight,
+            int(hint(sympy_product(layout.size))) <= 1, _tiled_bytes(name),
+            _uses_elements(name, nodes, kernels, lambda x: int(hint(V.graph.get_numel(x)))) if weight else 0))
     return values
 
 
+def _uses_elements(name, nodes, kernels, elements):
+    """The `elements` of all that the uses of `name` make, by which XLA takes one of several weights as large: a
+    kernel's results, and the weight again for each bitcast of it in the v6e's program: where the product is computed in
+    the shape its one reader has it in, and where the graph reads the weight in other sizes."""
+    import torch
+    from torch._inductor.virtualized import V
+
+    aten = torch.ops.aten
+
+    def split(product):
+        x, reshaped = product, False
+        while x is not None and len(x.users) == 1:
+            user = next(iter(x.users))
+            if not isinstance(user.target, torch._ops.OpOverload) or not (
+                    user.target.is_view or user.target._opname == "_unsafe_view"):
+                return reshaped
+            if not isinstance(user.meta["val"], torch.Tensor):
+                return False
+            before, after = x.meta["val"].shape, user.meta["val"].shape
+            reshaped |= sorted(before) != sorted(after) and before[-1] != after[-1]
+            x = user
+        return False
+
+    made = sum(elements(out) for k in kernels if name in k.reads or name in k.writes for out in k.writes)
+    products = [sub.node.origin_node for node in nodes for sub in node.get_nodes()
+                if sub.is_template() and name in [x.get_name() for x in sub.node.inputs]]
+    sizes = lambda n: sorted(size for size in n.meta["val"].shape if size != 1)
+    reshaped = [view for n in V.graph.graph.nodes if n.op == "placeholder" and n.name == name for view in n.users
+                if view.target in (aten.reshape.default, aten.view.default) and sizes(view) != sizes(n)]
+    return made + elements(name) * (sum(map(split, products)) + len(reshaped))
+
+
 def _is_weight(name, nodes):
-    """Whether every reader of `name` is a contraction template that takes it as its second operand,
-    the last of its inputs (addmm's bias comes first)."""
+    """Whether every reader of `name` is a contraction template of more than one row that takes it as a factor (addmm's
+    bias comes first), as XLA's LooksLikeAnActivation leaves it: the v6e has a product of one row as a reduction."""
+    from torch._inductor.virtualized import V
+
     readers = [sub for node in nodes for sub in node.get_nodes() if any(d.name == name for d in sub.read_writes.reads)]
     return bool(readers) and all(
         sub.is_template() and name in [x.get_name() for x in sub.node.inputs[-2:]]
@@ -2475,25 +2991,127 @@ def gathered_from(sub):
 
 def _copy_bytes(nodes, values):
     """The one size every copy is timed at: the median of the graph's values over 1 MiB, those inside its kernels
-    included (what a kernel reads, and each op of a loop at its dtype but a to_dtype to the dtype its operand has), at
-    most the largest value between kernels."""
-    import torch
-    from torch._inductor.codegen.common import DataTypePropagation, OptimizationContext
+    included (what a kernel but a copy reads, the parts it reads alone, what it writes in place, and the values of its
+    products, loops and hand-written kernel), at most the largest between kernels; the results of a kernel that makes
+    several are one tuple and not counted. In a loop over a gather the values are of a trip's rows, 5 of them the
+    gathered ones; what it writes, and reads whole every trip, it carries too."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
 
-    between = {v.name: v.bytes for v in values}
-    sizes = list(between.values())
+    from pytorchsim.frontend.inductor import gather_window, scheduling
+
+    between = {v.name: v.size for v in values}
+    made_of = [[name for name in node.get_buffer_names() if name in between] for node in nodes]
+    parts_of_a_tuple = set(itertools.chain(*(names for names in made_of if len(names) > 1)))
+    sizes = [size for name, size in between.items() if name not in parts_of_a_tuple]
+    in_loops = gather_window.run_in_loops(nodes)
     for node in nodes:
-        for sub in node.get_nodes():
-            sizes += [between[name] for name in _accesses(sub, reads=True) if name in between]
-        for body, elements, _ in _loops(node):
-            DataTypePropagation.propagate_loopbody(body)
-            made = {n: n.meta[OptimizationContext.key].dtype for n in body.get_nodes()
-                    if OptimizationContext.key in n.meta}
-            dtypes = [made[n] for n in made if n.op == "call_method" and n.target not in FREE_OPS
-                      and not (n.target == "to_dtype" and made.get(n.args[1]) == made[n])]
-            sizes += [elements * dtype.itemsize for dtype in dtypes if isinstance(dtype, torch.dtype)]
+        seen, parts, made, loops = {}, node.get_nodes(), [], in_loops.get(node, ())
+        by_rows = gather_window.read_by_rows(node) if loops else ()
+        cut = _slices(node, _accesses(node, reads=True).keys() & between.keys())
+        sizes += [n * V.graph.get_dtype(name).itemsize for name, reads in cut.items() for _, n, _ in reads]
+        dot = next((i for i, sub in enumerate(parts) if sub.is_template()), -1)
+        for i, sub in enumerate(parts):
+            if (cut or not _only_copies(node)) and not _kernel_attribute(sub, "is_a_call", False):
+                read = [between[name] for name in _accesses(sub, reads=True) if name in between]
+                sizes += read * (2 if i < dot and not loops else 1)
+            if isinstance(sub.node, ir.Operation) and isinstance(sub.node.layout, ir.MutationLayoutSHOULDREMOVE):
+                sizes += [_tiled_bytes(sub.node.get_name())] * (2 if len(parts) > 1 else 1)
+            if sub.is_template():
+                product, *factors = _product_values(sub, between)
+                made.append(product)
+                for name, size in factors:
+                    (sizes if loops and name not in by_rows else made).append(size)
+            for body, elements, _ in _loops([sub]):
+                whole = _loop_elements(sub, elements)
+                made += [whole * itemsize for itemsize in _loop_values(
+                    body, elements, seen, scheduling._convolves(sub))]
+        made += gather_window.gathered_in_loops(node) * 5
+        if loops:
+            sizes += [between[name] for name in _accesses(node, reads=True) if name in between and name not in by_rows]
+            sizes += [between[name] for name in node.get_buffer_names() if name in between] * 2
+        trips = max((loop.outer // loop.rows for loop in loops), default=1)
+        sizes += [size // trips for size in made]
+        sizes += _grouped_values(node) + _joined_values(node)
     counted = [size for size in sizes if size > Options().counted_from]
     return min(statistics.median_high(counted), max(between.values())) if counted else None
+
+
+def _loop_elements(sub, elements):
+    """The elements in the tiles of a value of the loop of `sub` over `elements`: of a tensor of as many that it writes,
+    else of the largest that it reads."""
+    from torch._inductor.virtualized import V
+
+    hint = V.graph.sizevars.optimization_hint
+    for deps in (sub.read_writes.writes, sub.read_writes.reads):
+        names = {dep.name for dep in deps if elements > 1 and int(hint(V.graph.get_numel(dep.name))) == elements}
+        if names:
+            return max(_tiled_bytes(name) // V.graph.get_dtype(name).itemsize for name in names)
+    return elements
+
+
+def _product_values(sub, between):
+    """The bytes of the values inside XLA's fusion of the product `sub`, besides what it reads: the product and, as each
+    factor is a fusion of its own there, (its name, bytes) of its result and, of the buffers `between` kernels, of what
+    that reads and its view, of another the view alone if it is read in another shape than it is made in."""
+    from torch._inductor.virtualized import V
+
+    factors = [x.get_name() for x in sub.node.inputs[-2:]]
+    viewed = [name for name, x in zip(factors, sub.node.inputs[-2:]) if name not in between and (
+        [*x.get_layout().size] != [*V.graph.get_buffer(name).get_layout().size])]
+    return [_made_elements(sub) * _product_bytes(sub), *((name, _tiled_bytes(name)) for name in factors),
+            *((name, between[name]) for name in factors * 2 if name in between),
+            *((name, _tiled_bytes(name)) for name in viewed)]
+
+
+def _product_bytes(sub):
+    """The bytes of an element of the product of template `sub`: in its own type, in fp32 where it adds a bias."""
+    dtype = sub.node.get_layout().dtype
+    return _computed_bytes(dtype) if len(sub.node.inputs) > 2 else dtype.itemsize
+
+
+def _grouped_values(node):
+    """The bytes of the values inside XLA's ragged dot besides what it reads: the weight three times, the rows repeated
+    for each group twice, the mask of the rows' groups over the product, the product, zeros and their choice."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    kernel = getattr(node, "node", None)
+    if not isinstance(kernel, ir.UserDefinedTritonKernel) or not {"a_ptr", "b_ptr", "c_ptr"} <= {*kernel.kernel_args}:
+        return []
+    rows, weight, out = (kernel.kernel_args[name] for name in ("a_ptr", "b_ptr", "c_ptr"))
+    hint, itemsize = V.graph.sizevars.optimization_hint, weight.get_dtype().itemsize
+    (m, k), groups, n = map(hint, rows.get_size()), hint(weight.get_size()[0]), hint(out.get_size()[-1])
+    whole = lambda sizes, itemsize: tiled_bytes(sizes, range(len(sizes), 0, -1), itemsize)
+    made = whole((groups, m, n), itemsize)
+    return [whole((groups, k, n), itemsize)] * 3 + [whole((groups, m, k), itemsize)] * 2 + [
+        whole((groups, m, n), 1), made, made, made]
+
+
+def _joined_values(node):
+    """The bytes of the values inside XLA's masked scores of queries and keys in parts besides what it reads: of each
+    factor, a fusion of its own, what that reads, the parts padded, as they are and in fp32, and their largest, the
+    queries scaled, and of the scores the mask, the infinity, the product, the choice and the two positions compared."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    kernel = getattr(node, "node", None)
+    args = kernel.kernel_args if isinstance(kernel, ir.UserDefinedTritonKernel) else {}
+    if args.get("kx_ptr") is None:
+        return []
+    numel = lambda name: int(V.graph.sizevars.optimization_hint(V.graph.get_numel(args[name].get_name())))
+    itemsize, scores = args["k_ptr"].get_dtype().itemsize, numel("s_ptr")
+    out = [scores, *[scores * itemsize] * 3, *[scores * 4] * 2]
+    for names, scaled in ((("q_ptr", "qx_ptr", "qy_ptr"), 2), (("k_ptr", "kx_ptr"), 0)):
+        parts = [numel(name) for name in names if args.get(name) is not None]
+        out += [part * itemsize for part in parts]
+        out += [sum(parts) * itemsize] * (len(parts) + 2) + [sum(parts) * 4] * (len(parts) + 2 + scaled)
+    return out
+
+
+def _computed_bytes(dtype):
+    """The bytes of an element of `dtype` in arithmetic, which XLA does on a half in fp32."""
+    return 4 if dtype.is_floating_point else dtype.itemsize
 
 
 def _value_types(body):
@@ -2509,6 +3127,120 @@ def _value_types(body):
 
     Types.propagate_loopbody(body)
     return {n: n.meta[OptimizationContext.key].dtype for n in body.get_nodes() if OptimizationContext.key in n.meta}
+
+
+def _loop_values(body, elements, seen, of_taps=False):
+    """The bytes an element of each value XLA has for the loop `body` of `elements` and not for one `seen` before in its
+    kernel: each op's result, a choice's and its constants' in their own type, of halves and a sum's products rounded, a
+    half made fp32 that is not rounded there, the broadcasts of a constant and of a load that reads elements again,
+    those of parts put together each padded, in both types, and the largest, and a copy and a view of a result it turns.
+    What several gathered elements are folded by is one reduction there, and the taps of a convolution written as its
+    taps (`of_taps`), which differ in where they read, are one."""
+    import torch
+    from torch._inductor.virtualized import V
+
+    made = _value_types(body)
+    walked = {v for vs, sizes in zip(body.vars, body.sizes) for v, size in zip(vs, sizes) if size != 1}
+    place = {v: sympy.Symbol(f"loop{i}") for i, v in enumerate(itertools.chain(*body.vars))}
+    bounds, keys, rounded = _part_bounds(body) | _gathered_parts(body), {}, _rounded_products(body, made)
+
+    def is_wide(n):
+        """Whether XLA computes `n` in fp32 and rounds it there."""
+        return n.op == "call_method" and n.target not in (*FREE_OPS, "to_dtype", "load", "where", "constant") and (
+            isinstance(made.get(n), torch.dtype) and _computed_bytes(made[n]) != made[n].itemsize)
+
+    def goes_back(n, rounded=False):
+        """Whether `n` is only read in fp32: by a conversion, and the result `rounded` there by what computes in it."""
+        return bool(n.users) and all(
+            rounded and (is_wide(user) or user.target == "reduction") or user.target == "to_dtype" and (
+                made.get(user) == torch.float32 or made.get(user) == made[n] and goes_back(user, rounded))
+            for user in n.users)
+
+    def is_turned(index):
+        """Whether the loops walk the tensor at `index` in another order than its dimensions'."""
+        steps = [int(step) for v in body.vars[0] if (step := sympy.expand(index).coeff(v)).is_Integer and step]
+        return steps != sorted(steps, reverse=True)
+
+    def is_rounded(n):
+        while n.target == "to_dtype" and made.get(n.args[1]) == made.get(n):
+            n = n.args[1]
+        return is_wide(n)
+
+    for n in body.get_nodes():
+        if n.op == "call_module" and n.target == "get_index":
+            index = sympy.sympify(body.indexing_exprs[n.args[0]])
+            index = sympy.expand(index).as_coeff_Add()[1] if of_taps else index
+            key = ("index", index.xreplace(place))
+        elif n.op == "call_method":
+            key = (n.target, *(keys.get(x, x) if isinstance(x, torch.fx.Node) else str(x) for x in n.args),
+                   *(f"{name}={x}" for name, x in n.kwargs.items()), str(body.sizes))
+        elif n.op == "call_module" and of_taps:
+            key = (n.op, *(keys.get(x, x) for x in n.args))
+        else:
+            key = (n.op, n if n.op == "call_module" else n.target)
+        is_new = key not in seen
+        keys[n] = seen.setdefault(key, len(seen))
+        if is_new and n.op == "call_method" and n.target == "store" and (
+                isinstance(made.get(n.args[3]), torch.dtype) and is_turned(body.indexing_exprs[n.args[2].args[0]])):
+            yield from [made[n.args[3]].itemsize] * 2
+        dtype = made.get(n)
+        if not is_new or n in bounds or n.op != "call_method" or not isinstance(dtype, torch.dtype):
+            continue
+        whole = _computed_bytes(dtype)
+        if n.target == "to_dtype":
+            if made.get(n.args[1]) != dtype and not (dtype.itemsize < 4 and goes_back(n)):
+                yield dtype.itemsize
+        elif n.target == "load":
+            if walked - body.indexing_exprs[n.args[2].args[0]].free_symbols or (
+                    V.graph.sizevars.optimization_hint(V.graph.get_numel(n.args[1])) < elements):
+                yield dtype.itemsize
+        elif n.target == "where" and n.args[1] in bounds:
+            parts = sum(x.op == "call_module" for x in n.args[2:])
+            yield from [dtype.itemsize] * parts
+            yield whole
+            yield from [whole] * (parts + 1) if whole != dtype.itemsize else []
+        elif n.target == "where" or n.target == "constant" and all(user.target == "where" for user in n.users):
+            yield dtype.itemsize
+        elif n.target not in FREE_OPS or n.target == "constant":
+            yield whole
+            if n in rounded:
+                yield from [whole] * 2
+            if n.target != "constant" and whole != dtype.itemsize:
+                for x in n.all_input_nodes:
+                    if made.get(x) == dtype and x.target != "constant" and not is_rounded(x) and (
+                            "fp32", keys[x]) not in seen:
+                        seen["fp32", keys[x]] = len(seen)
+                        yield whole
+                yield whole
+                if not goes_back(n, rounded=True):
+                    yield dtype.itemsize
+            if whole != dtype.itemsize and any(user.target == "reduction" for user in n.users):
+                yield whole
+
+
+def _part_bounds(body):
+    """The nodes of the loop `body` that only say where the parts it puts together lie, or that nothing uses."""
+    found = set()
+    for n in reversed(list(body.get_nodes())):
+        if n.op == "call_method" and "store" not in n.target and all(
+                user in found or user.op == "call_module" and "masked_subblock" in str(user.target)
+                or user.target == "where" and n is user.args[1]
+                and any(x.op == "call_module" and "masked_subblock" in str(x.target) for x in user.args[2:])
+                for user in n.users):
+            found.add(n)
+    return found
+
+
+def _gathered_parts(body):
+    """The nodes of the loop `body` that only elements it gathers go into, where it gathers several, but the last."""
+    picks = {n for n in body.get_nodes() if n.target == "load" and not set(body.indirect_vars).isdisjoint(
+        body.indexing_exprs[n.args[2].args[0]].free_symbols)}
+    found = set(picks) if len(picks) > 1 else set()
+    for n in body.get_nodes() if found else ():
+        read = [x for x in n.all_input_nodes if x.op == "call_method" and x.target != "constant"]
+        if n.op == "call_method" and read and found.issuperset(read):
+            found.add(n)
+    return {n for n in found if found.issuperset(n.users)}
 
 
 def _stays(done, name):
@@ -2535,7 +3267,7 @@ def _log(plan):
                 machine.capacity * mib, machine.scoped * mib, machine.budget * mib, dram / 1e9, machine.flops / 1e12,
                 machine.transcendentals / 1e12, (done.copy_bytes or 0) * mib, copy, done.options.preferred * copy,
                 done.longest * us)
-    for j, k in enumerate(done.kernels):
+    for j, k in ((j, k) for j, k in enumerate(done.kernels) if not k.step):
         logger.info("[msa] kernel %d %s: compute %.3f us, %.3f MiB read, %.3f written, elapsed %.3f us, starts at "
                     "%.2f; on chip in %s out %s", j, k.name, k.compute * us, sum(k.reads.values()) * mib,
                     sum(k.writes.values()) * mib, done.elapsed[j] * us, done.until[j] * us,

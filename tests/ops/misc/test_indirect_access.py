@@ -55,6 +55,16 @@ def test_multidim_indirect_index_reuse(device, size=(64, 64), n=256):
     out = gather_reuse(x.cpu(), ix.cpu(), iy.cpu())
     check_result("Multi-dim Indirect index reuse (x[ix,iy]+ix)", res, out)
 
+def test_elements_of_a_computed_vector(device):
+    """Any number of elements gathered from a vector of any length that a dot before the gather made."""
+    torch.manual_seed(0)
+    def program(x, w, at):
+        return torch.tanh(x @ w).view(-1)[at] + 1
+    for count, size in ((6, 256), (3, 50), (100, 300), (1000, 300), (200, 5000)):
+        args = torch.randn(1, 64), torch.randn(64, size) * 0.2, torch.randint(0, size, (count,))
+        res = torch.compile(dynamic=False)(program)(*(a.to(device=device) for a in args))
+        check_result(f"{count} elements of {size}", res, program(*args))
+
 def test_scatter_full(device, size=(128, 128)):
     def vectoradd(a, idx, b):
         a[idx, :] = b
@@ -75,4 +85,5 @@ if __name__ == "__main__":
     test_indirect_vectoradd(device)
     test_multidim_indirect(device)
     test_multidim_indirect_index_reuse(device)
+    test_elements_of_a_computed_vector(device)
     #test_embedding(device, 1024, 2048)

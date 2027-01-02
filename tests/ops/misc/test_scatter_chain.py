@@ -2,6 +2,7 @@
 only attn's producer and the copies into and out of its layout cover all of attn; each write writes its own row.
 What reads a value after a part of it was written sees the write, though it could compute the value again."""
 
+import math
 import os
 import re
 import sys
@@ -25,9 +26,10 @@ def _delta_rule(x):
 
 
 def _full_size_kernels(src):
-    """The kernel calls in a wrapper whose last argument, the element count, is all of attn."""
-    calls = re.findall(r"pytorchsim_triton_compiler\w+\(([^()]*)\)", src)
-    return [c for c in calls if c.split(",")[-1].strip() == str(B * L * L)]
+    """The kernel calls in a wrapper, `name.run(buffers, sizes, stream=...)`, whose sizes are all of attn."""
+    sizes = [[int(x) for x in re.findall(r"\b\d+\b", call)] for call in re.findall(r"\.run\(([^()]*), stream=", src)]
+    assert sizes, "no kernel call in the wrapper"
+    return [of for of in sizes if math.prod(of) == B * L * L]
 
 
 def test_scatter_chain_in_place(device):

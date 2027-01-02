@@ -79,10 +79,11 @@ def test_generated_kernel_axes():
     DeviceProperties.create.cache_clear()
     try:
         r = lambda *shape: torch.randn(*shape, device=device)
-        _check(_source(lambda x: x * 2 + 1, r(4, 6, 128)), 4, {"XBLOCK": 1024},
-               ["xoffset = tl.program_id(0) * 768", "xmask = tl.arange(0, XBLOCK)[:] < 768"])
-        _check(_source(lambda a, b: torch.relu(a + b), r(4, 6, 128), r(6, 128)), 4, {"YBLOCK": 1, "XBLOCK": 1024},
-               ["yoffset = tl.program_id(0) * 1", "xmask = xindex < xnumel"])
+        _check(_source(lambda x: x * 2 + 1, r(4, 6, 128)), 4, {"ZBLOCK": 1, "YBLOCK": 8, "XBLOCK": 128},
+               ["zoffset = tl.program_id(0) * 1", "ymask = yindex < ynumel"])
+        _check(_source(lambda a, b: torch.relu(a + b), r(4, 6, 128), r(6, 128)), 4,
+               {"ZBLOCK": 1, "YBLOCK": 8, "XBLOCK": 128},
+               ["zoffset = tl.program_id(0) * 1", "ymask = yindex < ynumel"])
         _check(_source(lambda a, b: torch.relu(a + b), r(2, 6, 128), r(6, 1)), 4,
                {"ZBLOCK": 1, "YBLOCK": 4, "XBLOCK": 128},
                ["zoffset = tl.program_id(0) // 2 * 1", "yoffset = (tl.program_id(0) % 2) * 3",
@@ -91,12 +92,12 @@ def test_generated_kernel_axes():
                ["xoffset = tl.program_id(0) * 2", "r0_mask = r0_index < r0_numel"])
         add = lambda a, b: torch.relu(a + b)
         big = torch.randn(16, 300, 1000), torch.randn(300, 1)
-        _check(_source(add, *[a.to(device) for a in big]), 4, {"ZBLOCK": 4, "YBLOCK": 32, "XBLOCK": 1024},
-               ["zoffset = tl.program_id(0) * 4", "ymask = yindex < ynumel"])
+        _check(_source(add, *[a.to(device) for a in big]), 4, {"ZBLOCK": 4, "YBLOCK": 64, "XBLOCK": 1024},
+               ["zoffset = tl.program_id(0) * 4", "ymask = tl.arange(0, YBLOCK)[None, :, None] < 60"])
         _matches(add, *big)
         wide = torch.randn(4, 300000), torch.randn(4, 1)
-        _check(_source(add, *[a.to(device) for a in wide]), 4, {"YBLOCK": 1, "XBLOCK": 524288},
-               ["yoffset = tl.program_id(0) * 1", "xmask = xindex < xnumel"])
+        _check(_source(add, *[a.to(device) for a in wide]), 4, {"YBLOCK": 1, "XBLOCK": 131072},
+               ["yoffset = tl.program_id(0) * 1", "xmask = (tl.arange(0, XBLOCK)[None, :] < 100096) & (xindex < xnumel)"])
         _matches(add, *wide)
     finally:
         os.remove(four)

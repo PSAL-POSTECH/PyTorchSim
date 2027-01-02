@@ -54,7 +54,8 @@ def test_reduce_gather_bias(device, NW=4, H=3, Q=32, K=32, T=64):
     check_result("ReduceGatherBias", res, out)
 
 def test_reduce_joined(device):
-    """A reduction of what a cat joins is one of each part, also through a view and beside another reader."""
+    """A reduction of what a cat joins is one of each part, also through a view and beside another reader. A softmax's
+    maximum is none: it is a row_max, as XLA has a reduce-window."""
     def fn(a, b):
         joined = torch.cat([a + 1, b * 2], 1)
         shifted = joined.unsqueeze(1)
@@ -65,7 +66,7 @@ def test_reduce_joined(device):
     out = torch.compile(dynamic=False)(fn)(a.to(device), b.to(device))
     for name, x, expected in zip(("max", "sum", "min", "softmax"), out, fn(a, b)):
         check_result(f"ReduceJoined {name}", x, expected)
-    assert torch._dynamo.utils.counters["inductor"]["npu_reduced_parts"] - before == 4
+    assert torch._dynamo.utils.counters["inductor"]["npu_reduced_parts"] - before == 3
 
 def test_sum_of_broadcast_by_viewed(device):
     """A sum of a product whose viewed factor has fewer dimensions than the product."""

@@ -78,6 +78,7 @@ def test_a_view_of_a_slot_walks_the_last_dimension_from_lane_0():
     assert not is_view([(28, 128), (128, 1)], 64, row), "it starts in lane 64"
     assert not is_view([(28, 1024)], 0, rows), "a column is in one lane"
     assert not is_view([(7168, 1)], 0, scratchpad_layout((2, 3584), (3584, 1), 128)), "row 1 starts inside a tile"
+    assert not is_view([(28, 1024), (512, 2), (2, 1)], 0, rows), "two axes share the lanes"
 
 
 def test_a_masked_load_off_lane_0_sees_the_slot_and_a_store_there_does_not():
@@ -211,6 +212,33 @@ def test_a_part_of_the_axis_masked_to_one_row_is_walked_by_whole_blocks():
     got, specs = _compile(fn, x, table)
     torch.testing.assert_close(got, fn(x, table), rtol=0, atol=0)
     assert [a["memory"] for a in specs[-1]["args"] if a["sizes"] == [32, 64]] == ["scratchpad"] * 2, specs[-1]
+
+
+def test_a_loop_the_kernel_splits_is_walked_by_its_parts():
+    def fn(x, w, cos, sin):
+        a, b = (x @ w).view(-1, 5, 64, 2).unbind(-1)
+        return torch.stack([a * cos - b * sin, b * cos + a * sin], -1).view(-1, 5, 128) + 1
+
+    g = torch.Generator().manual_seed(0)
+    x, w, cos, sin = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [
+        (128, 256), (256, 640), (128, 1, 64), (128, 1, 64)])
+    got, specs = _compile(fn, x, w, cos, sin)
+    torch.testing.assert_close(got, fn(x, w, cos, sin), rtol=0, atol=0)
+    assert specs[0]["args"][-1]["memory"] == "dram", specs
+
+
+def test_loops_the_kernel_merges_are_walked_as_one():
+    def fn(x, w, row):
+        y = torch.relu(x @ w)
+        return y * y.amax((1, 2), keepdim=True) + row
+
+    g = torch.Generator().manual_seed(0)
+    x, w, row = (torch.randint(-1, 2, shape, generator=g).bfloat16() for shape in [
+        (2, 12, 12, 8), (8, 256), (12, 1, 256)])
+    got, specs = _compile(fn, x, w, row)
+    torch.testing.assert_close(got, fn(x, w, row), rtol=0, atol=0)
+    most = [a for a in specs[-1]["args"] if a["sizes"] == [2, 1, 1, 256]]
+    assert specs[-1]["extra"]["scalar_values"]["znumel"] == 24 and most[0]["memory"] == "dram", specs[-1]
 
 
 if __name__ == "__main__":

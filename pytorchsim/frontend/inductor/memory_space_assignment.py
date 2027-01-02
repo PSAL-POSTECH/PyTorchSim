@@ -21,7 +21,7 @@ FITS, FULL, TOO_LONG, TOO_SHORT, NOT_ON_CHIP, BUSY, HOME, NOT_MADE = (
     "fits", "no room", "too long", "too short", "not on chip", "copies too slow", "needs DRAM", "copy not made")
 
 MIB = 1 << 20
-_PLANS, _SLOTS = weakref.WeakKeyDictionary(), weakref.WeakKeyDictionary()
+_PLANS, _SLOTS, _WALKS, _TILINGS = (weakref.WeakKeyDictionary() for _ in range(4))
 
 FREE_OPS = frozenset({"load", "store", "store_reduction", "output", "constant", "get_index", "index_expr",
                       "value_expr", "indirect_indexing", "check_bounds", "identity", "masked", "reduction"})
@@ -635,7 +635,7 @@ def slot_layout(name):
 def slot_shape(name):
     """The (sizes, strides) the slot of buffer `name` is laid out by: the tensor's; or, for one the kernels make and
     walk across its last dimensions, those with as many of the last merged as the walks run along, so that every
-    walk's rows are the slot's where one shape allows it (_breaks_rows)."""
+    loop's rows are the slot's where one shape allows it (_breaks_rows)."""
     from torch._inductor.virtualized import V
 
     scheduler, layout = V.graph.scheduler, V.graph.get_buffer(name).get_layout()
@@ -644,11 +644,12 @@ def slot_shape(name):
         hint, real = V.graph.sizevars.optimization_hint, scheduler.mutation_real_name
         slots[name] = [int(hint(n)) for n in layout.size], [int(hint(st)) for st in layout.stride]
         if name not in V.graph.graph_inputs:
-            walks = [walk for node in scheduler.nodes for sub in node.get_nodes() for b, walk in _walks(sub)
-                     if real.get(b, b) == name]
+            uses = [(sub, node) for node in scheduler.nodes for sub in node.get_nodes()]
+            walks = [walk for sub, node in uses for b, walk in _walks(sub, node) if real.get(b, b) == name]
+            loops = [walk for sub, _ in uses for b, walk in _walks(sub) if real.get(b, b) == name]
             seen = [shape for shape in _merged(*slots[name]) if all(sees_slot(walk, _layout_of(*shape)) for walk in walks)]
             slots[name] = next((shape for shape in seen if not any(
-                _breaks_rows(walk.axes, _layout_of(*shape)) for walk in walks)), seen[0] if seen else slots[name])
+                _breaks_rows(walk.axes, _layout_of(*shape)) for walk in loops)), seen[0] if seen else slots[name])
     return slots[name]
 
 
@@ -689,8 +690,8 @@ def sees_slot(walk, at, whole=False):
 
 def is_view(axes, offset, at):
     """Whether a kernel that walks `axes` [(size, elements a step)] of a tensor from element `offset` sees its slot,
-    laid out as `at`, as it is: the last dimension walked from lane 0, one element a lane, by axes that step powers of
-    two or whole lane rounds, and past its end only where it is a power of two long."""
+    laid out as `at`, as it is: the last dimension walked from lane 0, one element a lane, by one axis over the lanes
+    and others that step whole lane rounds, and past its end only where it is a power of two long."""
     # With a partial last round a multi-row slot restarts at lane zero on each row. PTB cannot
     # prove lane alignment for a column loop or address a full block padded past the row.
     if at.rows > 1 and at.columns > at.lanes and at.columns % at.lanes:
@@ -705,7 +706,7 @@ def is_view(axes, offset, at):
     if any(step < 0 or step > at.columns for step, _ in across) or not across and at.columns != 1 or offset < 0:
         return False
     for step, size in across:
-        if step != reach or step % at.lanes and step & (step - 1):
+        if step != reach or step != 1 and step % at.lanes:
             return False
         reach *= size
     past = reach > at.columns
@@ -859,7 +860,7 @@ def _takes_in_dram(node, names):
     wrapped = _wrapped(template) if template is not None else set()
     row = int(V.graph.sizevars.optimization_hint(template.node.get_layout().size[-1])) if template is not None else 0
     for sub in subs:
-        for name, walk in _walks(sub):
+        for name, walk in _walks(sub, node):
             wraps = (name if sub is template else sub.get_name()) in wrapped
             name = real.get(name, name)
             if name not in names or name in out:
@@ -878,10 +879,18 @@ def _walks_an_image(node):
     return any(sub.is_template() and len(sub.node.get_layout().size) == 4 for sub in node.get_nodes())
 
 
-def _walks(node):
-    """(buffer, Walk) of each access of one scheduler node: a template's inputs and output by their layouts, a loop's by
-    its indices; a Walk of no axes for one no such steps say (an index that is no sum of the loops' positions, an
-    indirect one but a row chosen once for the whole kernel)."""
+def _walks(node, kernel=None):
+    """(buffer, Walk) of each access of one scheduler node, along the axes of `kernel`, the one it is generated in, or
+    its own loops: a template's by the layouts, a loop's by its indices; a Walk of no axes for one no such steps say (an
+    index that is no sum of the loops' positions, an indirect one but a row chosen once for the whole kernel)."""
+    found = _WALKS.setdefault(node, {})
+    if (kernel is None) not in found:
+        found[kernel is None] = list(_find_walks(node, kernel))
+    return found[kernel is None]
+
+
+def _find_walks(node, kernel):
+    """What _walks keeps."""
     from torch._inductor.loop_body import LoopBody, MemoryUsageType
     from torch._inductor.virtualized import V
 
@@ -897,28 +906,65 @@ def _walks(node):
         yield from ((dep.name, Walk(None)) for dep in (*node.read_writes.reads, *node.read_writes.writes))
         return
     sizes = {v: int(hint(n)) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns)}
+    taken = kernel and _taken(body, kernel) or [[(v, n, 1)] for v, n in sizes.items()]
     for kind, entries in body.memory_usage.items():
         for entry in (e for e in entries if e.buffer_name is not None):
             bounds = _mask_bounds(body, entry.index_name) if kind is MemoryUsageType.LOAD else None
-            yield entry.buffer_name, _steps(body, body.indexing_exprs[entry.index_name], sizes, bounds)
+            yield entry.buffer_name, _steps(body, body.indexing_exprs[entry.index_name], sizes, bounds, taken)
 
 
-def _steps(body, index, sizes, bounds):
-    """The Walk of `index` over the loops `sizes` {variable: size}, `bounds` {variable: (low, high)} the masks of a load
-    and None for a store."""
+def _taken(body, kernel):
+    """[[(loop variable of `body`, size, the loop's iterations a step)]]: the loops and parts of loops, outermost first,
+    each axis of the generated kernel of scheduler node `kernel` runs along, by upstream's tiling; None for a template's
+    kernel, whose index the loops fused to it follow."""
+    from torch._inductor.codegen.simd import CantSplit, SIMDKernel
+    from torch._inductor.scheduler import SchedulerNode
+    from torch._inductor.utils import prefix_is_reduction
+    from torch._inductor.virtualized import V
+
+    nodes, hint = kernel.get_nodes(), V.graph.sizevars.optimization_hint
+    if not all(type(n) is SchedulerNode and not n.is_template() for n in nodes):
+        return None
+    if kernel not in _TILINGS:
+        _, (numel, reduced) = max(nodes, key=lambda n: int(n.is_reduction())).group
+        _TILINGS[kernel] = numel, reduced, kernel.get_tiling(numel, reduced)
+    numel, reduced, tiling = _TILINGS[kernel]
+    after = math.prod(int(hint(n)) for ns in body.sizes for n in ns) == int(hint(numel))
+    axes = [1 if after and prefix_is_reduction(p) else n for p, n in tiling.items()]
+    try:
+        ranges, loops = SIMDKernel._split_iteration_ranges(
+            axes, SIMDKernel.prepare_split_iteration_lengths(axes, body.sizes, reduced))
+    except CantSplit:
+        return None
+    parts = [[(sympy.Dummy(), int(hint(n))) for n in ns] for ns in ranges]
+    flat = [part for axis in parts for part, _ in axis]
+    along = {part: (v, int(hint(position.coeff(part)))) for vs, group in zip(body.vars, loops)
+             for v, loop in zip(vs, group) for position in [sympy.expand(loop(flat))] for part in position.free_symbols}
+    return [[(along[part][0], n, along[part][1]) for part, n in axis if part in along] for axis in parts]
+
+
+def _steps(body, index, sizes, bounds, taken):
+    """The Walk of `index` over the loops `sizes` {variable: size} along the kernel's axes `taken` (_taken), none where
+    the loops of one are not one run of steps; `bounds` {variable: (low, high)}, a load's masks, None for a store."""
     from torch.utils._sympy.functions import Identity
 
     index = sympy.expand(sympy.sympify(index).replace(Identity, lambda x: x))
-    axes, rest, live, steady = [], index, None, 0
-    for v, n in sizes.items():
-        step = index.coeff(v)
-        if not step.is_Integer:
+    steps = {v: index.coeff(v) for v in sizes}
+    if not all(step.is_Integer for step in steps.values()):
+        return Walk(None)
+    axes, rest, live, steady = [], index - sum(step * v for v, step in steps.items()), None, 0
+    for axis in taken:
+        loops = [(n, int(steps[v]) * each) for v, n, each in axis if n != 1]
+        if any(step != n * inner for (_, step), (n, inner) in zip(loops, loops[1:])):
             return Walk(None)
-        axes.append((n, int(step)))
-        rest -= step * v
-        if bounds is not None and step == 1 and n != 1:
-            low, high = bounds.get(v, (0, n))
-            live = max(low, 0), min(high, n)
+        size, step = math.prod(n for n, _ in loops), loops[-1][1] if loops else 0
+        axes.append((size, step))
+        if bounds is not None and step == 1:
+            masks = [bounds[v] for v, n, _ in axis if v in bounds and n != 1]
+            whole = len(loops) == 1 and any(n == sizes[v] for v, n, _ in axis if n != 1)
+            if whole or not masks:
+                low, high = masks[0] if masks else (0, size)
+                live = max(low, 0), min(high, size)
     for symbol in sorted(rest.free_symbols, key=str):
         step = rest.coeff(symbol)
         if not step.is_Integer or not _is_steady(body, symbol, sizes):
@@ -1027,7 +1073,7 @@ def _lane_steps(lengths):
     axes, out = [p for p, n in lengths.items() if n != 1], {}
     kept = [p for p in axes if not prefix_is_reduction(p)]
     for sub in node.get_nodes():
-        for name, walk in _walks(sub):
+        for name, walk in _walks(sub, node):
             name = real.get(name, name)
             loops = [(n, step) for n, step in walk.axes or () if n != 1]
             over = next((ps for ps in (axes, kept) if [n for n, _ in loops] == [lengths[p] for p in ps]), None)

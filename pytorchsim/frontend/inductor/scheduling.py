@@ -3,6 +3,7 @@ of nodes whose axes do not nest, and a buffer for what XLA fuses into no reader 
 NpuWrapperCodegen, no-op device overrides, the post-grad passes as custom pass."""
 
 import math
+import weakref
 
 import sympy
 import torch
@@ -16,15 +17,16 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
-from torch._inductor.loop_body import MemoryUsageType
-from torch._inductor.runtime.hints import TRITON_MAX_TENSOR_NUMEL, DeviceProperties
+from torch._inductor.loop_body import LoopBody, MemoryUsageType
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.virtualized import V
+from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor import memory_space_assignment, reduction_window
+from pytorchsim.frontend.inductor import halves, long_division, memory_space_assignment, reduction_window
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.wrapper import NpuWrapperCodegen
@@ -34,6 +36,75 @@ logger = config.setup_logger()
 FREE_OPS = frozenset(("load", "constant", "to_dtype", "index_expr"))
 
 EXPENSIVE_OPS = frozenset(("indirect_indexing", "load_seed", "sin", "cos", "tan"))
+
+INDEXING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, overload in (
+    ("index", "Tensor"), ("_unsafe_index", "Tensor"), ("gather", "default"), ("index_put", "default"),
+    ("_unsafe_index_put", "default"), ("index_put_", "default"), *((name + mode, overload) for name, overload in (
+        ("scatter", "src"), ("scatter", "value"), ("scatter_add", "default"), ("scatter_reduce", "two"))
+        for mode in ("", "_"))))
+
+DIVIDING_OPS = frozenset(("floordiv", "truncdiv", "mod", "remainder", "fmod"))
+
+DIVISIONS = tuple(getattr(torch.ops.aten, name) for name in ("div", "floor_divide", "fmod", "remainder"))
+
+GATHERING_OPS = INDEXING_OPS[:3]
+
+SLICING_OPS = tuple(getattr(getattr(torch.ops.aten, name), overload) for name, overload in (
+    ("slice", "Tensor"), ("select", "int"), ("split", "Tensor"), ("split_with_sizes", "default"), ("unbind", "int")))
+
+SCATTERS = (torch.ops.aten.index_put.default, torch.ops.aten.index_put_.default)
+
+RESHAPES = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, torch.ops.aten.reshape.default)
+class Alone(ir.Pointwise):
+    """What a kernel computes that nothing is fused with, as XLA's custom calls, gathers and clamps of their indices
+    are, and which every kernel reads from memory, even places or a constant, that Inductor would write into each."""
+
+    def num_reads(self):
+        """At least one: Inductor inlines a buffer whose kernel reads nothing."""
+        return max(1, super().num_reads())
+
+
+class HighHalf(Alone):
+    """The high 32 bits of each 64-bit element of a graph input."""
+
+
+def _is_long_divisor(value, dtype):
+    """Whether a division of `dtype` integers by the constant `value` is one XLA writes out bit by bit on a TPU, about
+    1,700 instructions: a 64-bit one by no power of two."""
+    return dtype == torch.int64 and isinstance(value, int) and abs(value).bit_count() != 1
+
+
+def _long_divisions(nodes):
+    """How many divisions of _is_long_divisor the loops of scheduler `nodes` compute, one for both halves of a value."""
+    made = {}
+    for node in nodes:
+        body = getattr(node, "_body", None)
+        if not isinstance(body, LoopBody):
+            continue
+        blocks = (body.root_block, *body.subblocks.values())
+        count = sum(n.target in DIVIDING_OPS and isinstance(n.args[-1], torch.fx.Node)
+                    and n.args[-1].target == "constant" and _is_long_divisor(*n.args[-1].args[-2:])
+                    for block in blocks for n in block.graph.nodes)
+        value = halves.value_of(node.node) or node
+        made[value] = max(count, made.get(value, 0))
+    return sum(made.values())
+
+
+def _are_halves(nodes):
+    """Whether scheduler `nodes` are the two loops that make the halves of one value of 64-bit integers."""
+    return len(nodes) == 2 and all(type(n) is SchedulerNode and not n.is_template() for n in nodes) and (
+        halves.of_one_value(*(n.node for n in nodes)))
+
+
+def _divides_long(node):
+    """Whether what FX node `node` computes inline, each step the one reader of the last, holds such a division."""
+    if node.op != "call_function" or torch.Tag.pointwise not in getattr(node.target, "tags", ()):
+        return False
+    if node.target.overloadpacket in DIVISIONS and len(node.args) > 1 and _is_long_divisor(
+            node.args[1], getattr(node.meta.get("val"), "dtype", None)):
+        return True
+    return any(len(x.users) == 1 and _divides_long(x) for x in node.all_input_nodes)
+
 
 
 def split(lengths, cores):
@@ -275,6 +346,89 @@ def _install_own_buffers():
 
     ir.StorageBox.should_realize_on_reuse = should_realize_on_reuse
     user_lowerings[convert] = convert_reduction
+def _put_in_rows(put, copied, x, indices, values, accumulate=False, is_slice=False):
+    """The index_put `put` into `x`, or a copy of it, made with the indexed dimensions outermost, as XLA lays the result
+    of a scatter; what reads it sees x's order, of a copy in place. None where they are, or x has a buffer, but for one slice (`is_slice`) of a
+    copy, which XLA turns there and back. `values`: what it writes, given what it writes into."""
+    from torch._inductor.lowering import clone, permute
+
+    sizes, at = x.get_size(), [d for d, index in enumerate(indices) if index is not None]
+    rest = [d for d in range(len(sizes)) if d not in at]
+    held = isinstance(x.data, ir.BaseView) or ir.IRNode.is_realized_node(x.data.data)
+    if held and not (is_slice and copied) or all(sizes[d] == 1 for d in rest if d < at[-1]) or any(
+            indices[d].get_dtype() in (torch.bool, torch.uint8) for d in at):
+        return None
+    x, order = clone(x) if copied else x, at + rest
+    rows = clone(permute(x, order))
+    rows.realize()
+    rows.data.freeze_layout()
+    rows.data.data.made_for = V.current_node, order
+    seen = permute(rows, [order.index(d) for d in range(len(sizes))])
+    put(seen, indices, values(seen, len(rest) > 1), accumulate)
+    if copied:
+        return seen
+    x.data.data = clone(seen).data.data
+    return x
+
+
+def _install_shared_values():
+    """Trace what several ops of a loop body read, and no buffer holds, once for each place: upstream traces it again
+    for each reader, twice as often with each step of a chain that reads its values twice."""
+    upstream, traced = ir.Pointwise.make_loader, weakref.WeakKeyDictionary()
+
+    def make_loader(self):
+        load = upstream(self)
+        if ir.get_device_type(self) != "npu":
+            return load
+
+        def load_once(index):
+            if not all(isinstance(at, (int, sympy.Expr)) for at in index):
+                return load(index)
+            values, key = traced.setdefault(V.ops, {}), (id(self), *index)
+            if key not in values:
+                values[key] = self, load(index)
+            return values[key][1]
+        return load_once
+
+    ir.Pointwise.make_loader = make_loader
+
+
+def _moves_halves(target):
+    """Whether the lowering of the op `target` may leave its 64-bit operands and results as halves: one that computes
+    element by element, or that moves, widens or gathers elements."""
+    if torch.Tag.pointwise in getattr(target, "tags", ()):
+        return True
+    aten = torch.ops.aten
+    return target in (*RESHAPES, *GATHERING_OPS, *SCATTERS, aten.clone.default, aten.expand.default,
+                      aten.permute.default, aten.unsqueeze.default, aten.squeeze.dim, aten.scatter_add.default,
+                      aten.topk.default, aten.sort.default, aten.sort.stable, halves.HALVES, halves.JOINED,
+                      torch.ops.prims.iota.default, torch.ops.prims.convert_element_type.default)
+
+
+def _install_halves():
+    """Hold 64-bit integers in halves (halves.py), a graph's inputs too: a kernel writes the low 32 bits of each element
+    of one and another the high ones (X64SplitLow, X64SplitHigh), and what reads the input reads those."""
+    from torch._inductor.graph import GraphLowering
+
+    halves.install(_moves_halves)
+    long_division.install()
+    upstream = GraphLowering.placeholder
+
+    def placeholder(self, target, args, kwargs):
+        """Upstream's, or its join; one that is written in place, or that the graph returns, stays the input itself."""
+        x, users = upstream(self, target, args, kwargs), self.current_node.users
+        if not (users and isinstance(x, ir.TensorBox) and ir.get_device_type(x) == "npu" and x.get_dtype() == torch.int64):
+            return x
+        if any(user.op == "output" or getattr(getattr(user.target, "_schema", None), "is_mutable", False) for user in users):
+            return x
+        read = ir.Pointwise.create(device=x.get_device(), dtype=x.get_dtype(), inner_fn=x.make_loader(),
+                                   ranges=x.get_size())
+        halves.store_halves(read.data, (Alone, HighHalf))
+        return read
+
+    GraphLowering.placeholder = placeholder
+
+
 
 
 def install():
@@ -286,6 +440,7 @@ def install():
     register_backend_for_device("npu", NpuScheduling, NpuWrapperCodegen, device_custom_pass=PASSES)
     register_device_op_overrides("npu", NoOpDeviceOpOverrides())
     _install_own_buffers()
+    _install_halves()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True

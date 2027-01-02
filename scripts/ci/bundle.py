@@ -404,6 +404,88 @@ def _llama(section, name, T, S):
     return _llama_layer(name, T, S) if section == "layer" else _llama_op(name, T)
 
 
+#: Llama 4 Maverick's decoder layers as validation/llama4_maverick measured them (tpu-perf-archive, after tpu-inference's
+#: models/jax/llama4.py): what one of 8 tensor-parallel chips computes, 5 query heads, 1 KV head, 16 whole experts of 128.
+MAV_HID, MAV_HQ, MAV_HKV, MAV_E, MAV_FF = 5120, 5, 1, 16, 8192
+#: layer: (features of its dense MLP, or of the expert every token takes, experts held, rotary embedding).
+MAV_LAYERS = {"dense": (2048, 0, True), "moe": (1024, MAV_E, True), "nope": (1024, MAV_E, False)}
+
+
+def _maverick_weights(layer):
+    """{name: shape} of the weights of `layer`'s matmuls: attention's, the experts', the MLP's."""
+    F, held, _ = MAV_LAYERS[layer]
+    W = {"q_proj": (MAV_HID, MAV_HQ * HEAD_DIM), "k_proj": (MAV_HID, MAV_HKV * HEAD_DIM),
+         "v_proj": (MAV_HID, MAV_HKV * HEAD_DIM), "o_proj": (MAV_HQ * HEAD_DIM, MAV_HID)}
+    if held:
+        W |= {"router": (MAV_HID, E), "gate": (held, MAV_HID, MAV_FF), "up": (held, MAV_HID, MAV_FF),
+              "down": (held, MAV_FF, MAV_HID)}
+    return W | {"gate_proj": (MAV_HID, F), "up_proj": (MAV_HID, F), "down_proj": (F, MAV_HID)}
+
+
+def _maverick_norm(x, scale):
+    var = x.float().square().mean(-1, keepdim=True).to(x.dtype)
+    return x * torch.rsqrt(var + 1e-5) * scale
+
+
+def _maverick_rope(x, pos, freq):
+    """x [T, H, 128] rotated to its positions, each pair of neighbours a complex number."""
+    a = (pos.float()[:, None] * freq)[:, None]
+    s, c = a.sin(), a.cos()
+    y = x.view(*x.shape[:-1], -1, 2)
+    return torch.stack([y[..., 0] * c - y[..., 1] * s, y[..., 1] * c + y[..., 0] * s], -1).view(x.shape).to(x.dtype)
+
+
+def _maverick_experts(x, router, gate, up, down):
+    """Every expert over every token, as vLLM TPU's dense backend: a token enters its one expert times its score, the
+    others times zero."""
+    w, i = torch.topk(x @ router, 1, dim=-1)
+    hot = (i.int()[..., None] == torch.arange(E, dtype=torch.int32, device=x.device)).to(x.dtype)
+    s = (hot * torch.sigmoid(w)[..., None]).sum(1)[:, :gate.shape[0]]
+    y = x[:, None].repeat(1, gate.shape[0], 1) * s[..., None]
+    act = torch.nn.functional.silu(torch.einsum("ted,edf->tef", y, gate))
+    return torch.einsum("tef,efd->ted", act * torch.einsum("ted,edf->tef", y, up), down).sum(1)
+
+
+def _maverick(section, name, T, S):
+    """Llama 4 Maverick's layer `name`, <layer>_<step>: a prompt of S tokens from an empty cache (prefill), or a step of T
+    whose first token is live, over S (decode)."""
+    layer, step = name.split("_")
+    shapes, rotary = _maverick_weights(layer), MAV_LAYERS[layer][2]
+
+    def attention(q, k, v, cache, lens, table):
+        if step == "decode":
+            out = rpa_decode(q[:1], k[:1], v[:1], cache, lens, table, HEAD_DIM ** -0.5, None, None)
+            return torch.slice_scatter(q, out, 0, 0, 1)
+        q = q.view(T, MAV_HKV, MAV_HQ // MAV_HKV, HEAD_DIM).permute(1, 0, 2, 3).contiguous()
+        kv = torch.cat([k, v], -1).view(T, 2 * MAV_HKV, HEAD_DIM)
+        return rpa_prefill(q, kv, cache, lens, table, HEAD_DIM ** -0.5).permute(1, 0, 2, 3)
+
+    def run(x, pos, cache, lens, table, freq, ln1, ln2, *rest):
+        W = dict(zip(shapes, rest))
+        h = _maverick_norm(x, ln1)
+        q = (h @ W["q_proj"]).view(T, MAV_HQ, HEAD_DIM)
+        k = (h @ W["k_proj"]).view(T, MAV_HKV, HEAD_DIM)
+        v = (h @ W["v_proj"]).view(T, MAV_HKV, HEAD_DIM)
+        if rotary:
+            q, k = _maverick_rope(q, pos, freq), _maverick_rope(k, pos, freq)
+        else:
+            q = q * (torch.log(torch.floor((pos.to(x.dtype) + 1.0) / 8192) + 1.0) * 0.1 + 1.0)[:, None, None]
+        x = attention(q, k, v, cache, lens, table).reshape(T, MAV_HQ * HEAD_DIM) @ W["o_proj"] + x
+        h = _maverick_norm(x, ln2)
+        y = (torch.nn.functional.silu(h @ W["gate_proj"]) * (h @ W["up_proj"])) @ W["down_proj"]
+        return (_maverick_experts(h, *(W[n] for n in ("router", "gate", "up", "down"))) + y if "gate" in W else y) + x
+
+    def make(g):
+        live, pages = 1 if step == "decode" else T, S // L70_PAGE
+        pos = torch.zeros(T, dtype=torch.int32)
+        pos[:live] = torch.arange(S - live, S, dtype=torch.int32)
+        x, cache = randn((T, MAV_HID), (pages, L70_PAGE, 2 * MAV_HKV, HEAD_DIM))(g)
+        freq = 1.0 / 5e5 ** (2 * torch.arange(0, HEAD_DIM // 2, dtype=torch.float32) / HEAD_DIM)
+        return [x, pos, cache, torch.tensor([S], dtype=torch.int32), torch.randperm(pages, generator=g).to(torch.int32),
+                freq] + [w + 1 for w in randn((MAV_HID,), (MAV_HID,), scale=0.1)(g)] + _unwritten(*shapes.values())
+    return run, make
+
+
 @functools.cache
 def _resnet50_model():
     """torchvision's ResNet-50 for inference in bf16, its weights drawn."""
@@ -471,6 +553,8 @@ SUITES = [
      lambda d: _dense_qwen_layer(**d)),
     ("llama31_70b", "tpu_v6e_llama31_70b_layer_jax.csv", ("section", "name", "T", "S"), None,
      lambda d: _llama(**d)),
+    ("llama4_maverick", "tpu_v6e_llama4_maverick_layer_jax.csv", ("section", "name", "T", "S"), None,
+     lambda d: _maverick(**d)),
     ("resnet50", "tpu_v6e_resnet50_jax.csv", ("images",), None,
      lambda d: _resnet50(**d)),
     ("quant", "tpu_v6e_w8a8_jax.csv", ("program", "M", "K", "N"), None,

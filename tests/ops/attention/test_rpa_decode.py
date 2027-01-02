@@ -1,8 +1,8 @@
 """torchsim::rpa_decode on the npu against its aten math on the CPU: vLLM TPU's decode step (quantize_kv on the new K
 and V, then ragged paged attention v3 writing them into the paged cache and attending over it), the output, the whole
 cache after the write (a new token within one code: Inductor divides by 0.75 as a product with 4/3 rounded to bf16, the
-CPU does not), and that the kernel took the call. Cases: bf16, e4m3, ragged (512 and 201 tokens),
-two_blocks (16384); [case ...] or all."""
+CPU does not), and that the kernel took the call. Cases: bf16, e4m3, ragged (512 and 201 tokens), two_blocks (16384),
+of 32 query and 8 KV heads, and one_kv_head (5 and 1, a chip's share of Llama 4's 40 and 8); [case ...] or all."""
 import os
 import sys
 
@@ -20,11 +20,13 @@ CASES = {
     "e4m3": ((256, 256), 256, torch.float8_e4m3fn, 0.5, 0.75),
     "ragged": ((512, 201), 512, torch.float8_e4m3fn, 0.5, 0.75),
     "two_blocks": ((16384,), 16384, torch.float8_e4m3fn, 1.0, 1.0),
+    "one_kv_head": ((256,), 256, torch.bfloat16, None, None),
 }
-HQ, HKV, D, PAGE = 32, 8, 128, 16
+HEADS = {"one_kv_head": (5, 1)}
+D, PAGE = 128, 16
 
 
-def _inputs(lens, held, kv, seed=0):
+def _inputs(lens, held, kv, HQ, HKV, seed=0):
     """q, the new k and v (bf16), the cache with its earlier tokens quantized as the new ones are, `held` tokens a
     sequence, lengths and a shuffled page table."""
     g = torch.Generator().manual_seed(seed)
@@ -53,7 +55,7 @@ def _step(kv, k_scale, v_scale):
 
 def run_case(name):
     lens, held, kv, k_scale, v_scale = CASES[name]
-    args = _inputs(lens, held, kv)
+    args = _inputs(lens, held, kv, *HEADS.get(name, (32, 8)))
     step = _step(kv, k_scale, v_scale)
     want_cache = args[3].clone()
     want = step(*args[:3], want_cache, *args[4:])

@@ -55,17 +55,17 @@ class RaggedPagedAttentionPrefill(NpuLowering):
         BQ, BQC, BKVC = _mixed_blocks(G, T, page_indices.numel() // N * PS, PS)
         if L % BQ or L % BKVC or BKVC % PS or not is_power_of_2(BKVC):
             return Decline(f"query blocks of {BQ} and KV blocks of {BKVC} over a prompt of {L}, pages of {PS}")
-        lanes = int(config.CONFIG_MACHINE.vector_lanes)
-        if not fits_scratchpad(_tiles(G, BQ, BQC, BKVC, D, HKV, lanes)):
+        lanes, GP = int(config.CONFIG_MACHINE.vector_lanes), next_power_of_2(G)
+        if not fits_scratchpad(_tiles(GP, BQ, BQC, BKVC, D, HKV, lanes)):
             return Decline(f"query blocks of {BQ} and KV blocks of {BKVC} overrun the scratchpad budget")
-        return {"BQ": BQ, "BQC": BQC, "BKVC": BKVC, "LANES": lanes}
+        return {"GP": GP, "BQ": BQ, "BQC": BQC, "BKVC": BKVC, "LANES": lanes}
 
     def impl(self, plan, q, kv, kv_cache, kv_lens, page_indices, sm_scale):
         N = kv_lens.shape[0]
         HKV, T, G, D = q.shape
         o = torch.empty_like(q)
         wrap_triton(_rpa_prefill_kernel)[(N, 1, 1)](
-            q, kv, kv_cache, kv_lens, page_indices, o, HKV, T, G, D, T // N, kv_cache.shape[1],
+            q, kv, kv_cache, kv_lens, page_indices, o, HKV, T, G, plan["GP"], D, T // N, kv_cache.shape[1],
             page_indices.numel() // N, plan["BQ"], plan["BQC"], plan["BKVC"], plan["LANES"], sm_scale)
         return o
 
@@ -93,7 +93,7 @@ def _refuse(q, kv, kv_cache, kv_lens, page_indices):
         return Decline(f"q {tuple(q.shape)}, kv {tuple(kv.shape)}, cache {tuple(kv_cache.shape)}")
     HKV, T, G, D = q.shape
     N = kv_lens.shape[0]
-    if kv.shape[1:] != kv_cache.shape[2:] or HKV % 2 or not is_power_of_2(G) or not is_power_of_2(D):
+    if kv.shape[1:] != kv_cache.shape[2:] or not is_power_of_2(D):
         return Decline(f"cache {tuple(kv_cache.shape)} for q {tuple(q.shape)}")
     if T % N or page_indices.numel() % N or page_indices.numel() // N * kv_cache.shape[1] < T // N:
         return Decline(f"{T} tokens and {page_indices.numel()} page indices for {N} sequences")
@@ -102,37 +102,49 @@ def _refuse(q, kv, kv_cache, kv_lens, page_indices):
     return None
 
 
-def _tiles(G, BQ, BQC, BKVC, D, HKV, LANES):
+def _tiles(GP, BQ, BQC, BKVC, D, HKV, LANES):
     """One query block's tiles: every head's q, the next block's, accumulator and output, its max, sum and decay; every
     head's K, V and live V and the next KV block's; and for the two heads in flight at once, each one's f32 scores, mask
     and probabilities."""
-    held = ([(BQC * G, D, 2)] * 4 + [(BQC * G, LANES, 2)] * 3) * (HKV * (BQ // BQC))
-    return held + [(BKVC, D, 2)] * 5 * HKV + ([(BQC * G, BKVC, 4)] * 4 + [(BKVC, D, 2)]) * 2
+    held = ([(BQC * GP, D, 2)] * 4 + [(BQC * GP, LANES, 2)] * 3) * (HKV * (BQ // BQC))
+    return held + [(BKVC, D, 2)] * 5 * HKV + ([(BQC * GP, BKVC, 4)] * 4 + [(BKVC, D, 2)]) * 2
 
 
 @triton.jit
-def _rpa_queries(q_ptr, first, HKV: tl.constexpr, T: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                 BQC: tl.constexpr, NC: tl.constexpr):
-    """The query rows of the block at token `first`, piece by piece and head by head."""
-    r, rd = tl.arange(0, BQC * G), tl.arange(0, D)
+def _rpa_queries(q_ptr, first, HKV: tl.constexpr, T: tl.constexpr, G: tl.constexpr, GP: tl.constexpr,
+                 D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr):
+    """The query rows of the block at token `first`, piece by piece and head by head: GP a token, those past G zero."""
+    r, rd = tl.arange(0, BQC * GP), tl.arange(0, D)
     qs = ()
     for c in tl.static_range(NC):
         for h in tl.static_range(HKV):
-            at = (h * T + first + c * BQC) * G + r
-            qs = qs + (tl.load(q_ptr + at[:, None] * D + rd[None, :]),)
+            if G == GP:
+                at = (h * T + first + c * BQC) * G + r
+                qs = qs + (tl.load(q_ptr + at[:, None] * D + rd[None, :]),)
+            else:
+                at, live = _rpa_heads_at(h * T + first + c * BQC, G, GP, D, BQC)
+                qs = qs + (tl.reshape(tl.load(q_ptr + at, mask=live, other=0.0), (BQC * GP, D)),)
     return qs
 
 
 @triton.jit
-def _rpa_empty(HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr,
+def _rpa_heads_at(token, G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr):
+    """The offsets (BQC, GP, D) of the heads of BQC tokens from `token` in a tensor of G heads a token, and which of
+    them are there."""
+    g = tl.arange(0, GP)[None, :, None]
+    return ((token + tl.arange(0, BQC)[:, None, None]) * G + g) * D + tl.arange(0, D)[None, None, :], g < G
+
+
+@triton.jit
+def _rpa_empty(HKV: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr,
                LANES: tl.constexpr):
     """A query block's state before its first KV block: (max, sum, accumulator) tuples. A row's max, sum and decay are
     LANES equal bf16 copies, as v3 keeps them."""
     ms, ls, accs = (), (), ()
     for i in tl.static_range(NC * HKV):
-        ms = ms + (tl.full((BQC * G, LANES), -1.0e30, dtype=tl.bfloat16),)
-        ls = ls + (tl.zeros((BQC * G, LANES), dtype=tl.bfloat16),)
-        accs = accs + (tl.zeros((BQC * G, D), dtype=tl.bfloat16),)
+        ms = ms + (tl.full((BQC * GP, LANES), -1.0e30, dtype=tl.bfloat16),)
+        ls = ls + (tl.zeros((BQC * GP, LANES), dtype=tl.bfloat16),)
+        accs = accs + (tl.zeros((BQC * GP, D), dtype=tl.bfloat16),)
     return ms, ls, accs
 
 
@@ -201,7 +213,7 @@ def _rpa_put1(t, at: tl.constexpr, x):
 
 
 @triton.jit
-def _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV: tl.constexpr, G: tl.constexpr,
+def _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV: tl.constexpr, GP: tl.constexpr,
                 BQC: tl.constexpr, NC: tl.constexpr, BKVC: tl.constexpr, SCALE: tl.constexpr):
     """v3's attention_loop: each head's scores, with the p @ V of the head before it issued beside them."""
     key = start + tl.arange(0, BKVC)
@@ -211,7 +223,7 @@ def _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV: tl.constexpr, G:
         vs = vs + (tl.where(key[:, None] < n, ws[h], 0.0),)
     lives = ()
     for c in tl.static_range(NC):
-        row = first + c * BQC + tl.arange(0, BQC * G) // G
+        row = first + c * BQC + tl.arange(0, BQC * GP) // GP
         lives = lives + ((row[:, None] >= key[None, :]) & (key[None, :] < n),)
     s = tl.dot(qs[0], kts[0], out_dtype=tl.float32)
     p, m, l, a = _rpa_softmax(s, lives[0], ms[0], ls[0], SCALE)
@@ -230,47 +242,52 @@ def _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV: tl.constexpr, G:
 
 
 @triton.jit
-def _rpa_put_block(o_ptr, first, ls, accs, HKV: tl.constexpr, T: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                   BQC: tl.constexpr, NC: tl.constexpr):
-    """The query block's output, accumulator over sum, stored at token `first`."""
-    r, rd = tl.arange(0, BQC * G), tl.arange(0, D)
+def _rpa_put_block(o_ptr, first, ls, accs, HKV: tl.constexpr, T: tl.constexpr, G: tl.constexpr, GP: tl.constexpr,
+                   D: tl.constexpr, BQC: tl.constexpr, NC: tl.constexpr):
+    """The query block's output, accumulator over sum, stored at token `first`, a token's G heads alone."""
+    r, rd = tl.arange(0, BQC * GP), tl.arange(0, D)
     for c in tl.static_range(NC):
         for h in tl.static_range(HKV):
-            at = (h * T + first + c * BQC) * G + r
             acc, l = accs[c * HKV + h].to(tl.float32), _rpa_broadcast_minor(ls[c * HKV + h], D).to(tl.float32)
-            tl.store(o_ptr + at[:, None] * D + rd[None, :], (acc / l).to(o_ptr.dtype.element_ty))
+            out = (acc / l).to(o_ptr.dtype.element_ty)
+            if G == GP:
+                at = (h * T + first + c * BQC) * G + r
+                tl.store(o_ptr + at[:, None] * D + rd[None, :], out)
+            else:
+                at, live = _rpa_heads_at(h * T + first + c * BQC, G, GP, D, BQC)
+                tl.store(o_ptr + at, tl.reshape(out, (BQC, GP, D)), mask=live)
 
 
 @triton.jit
 def _rpa_prefill_kernel(q_ptr, kv_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: tl.constexpr, T: tl.constexpr,
-                        G: tl.constexpr, D: tl.constexpr, L: tl.constexpr, PS: tl.constexpr, PPS: tl.constexpr,
-                        BQ: tl.constexpr, BQC: tl.constexpr, BKVC: tl.constexpr, LANES: tl.constexpr,
-                        SCALE: tl.constexpr):
+                        G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, L: tl.constexpr, PS: tl.constexpr,
+                        PPS: tl.constexpr, BQ: tl.constexpr, BQC: tl.constexpr, BKVC: tl.constexpr,
+                        LANES: tl.constexpr, SCALE: tl.constexpr):
     """Sequence pid's prompt of L tokens, its first kv_len live: v3's query blocks in order, each over the KV blocks up
     to it and both read one block ahead; the last one writes the prompt's K and V into the cache."""
     b = tl.program_id(0)
     n = tl.load(lens_ptr + b)
     NC: tl.constexpr = BQ // BQC
     LAST: tl.constexpr = L - BQ
-    qs = _rpa_queries(q_ptr, b * L, HKV, T, G, D, BQC, NC)
+    qs = _rpa_queries(q_ptr, b * L, HKV, T, G, GP, D, BQC, NC)
     kv0, ks, ws = _rpa_kv_block(kv_ptr, b * L, 0, HKV, D, BKVC), (), ()
     for h in tl.static_range(HKV):
         k0, w0 = tl.split(layout_constraint(kv0[h], lane_layout((1, 0, 2))))
         ks, ws = ks + (k0,), ws + (w0,)
     for first in range(0, LAST, BQ):
-        ms, ls, accs = _rpa_empty(HKV, G, D, BQC, NC, LANES)
-        q_next = _rpa_queries(q_ptr, b * L + first + BQ, HKV, T, G, D, BQC, NC)
+        ms, ls, accs = _rpa_empty(HKV, GP, D, BQC, NC, LANES)
+        q_next = _rpa_queries(q_ptr, b * L + first + BQ, HKV, T, G, GP, D, BQC, NC)
         for start in range(0, first + BQ, BKVC):
             after = tl.where(start + BKVC < first + BQ, start + BKVC, 0)
             kvs, k_next, w_next = _rpa_kv_block(kv_ptr, b * L, after, HKV, D, BKVC), (), ()
             for h in tl.static_range(HKV):
                 kb, wb = tl.split(layout_constraint(kvs[h], lane_layout((1, 0, 2))))
                 k_next, w_next = k_next + (kb,), w_next + (wb,)
-            ms, ls, accs = _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV, G, BQC, NC, BKVC, SCALE)
+            ms, ls, accs = _rpa_attend(qs, ks, ws, ms, ls, accs, first, start, n, HKV, GP, BQC, NC, BKVC, SCALE)
             ks, ws = k_next, w_next
-        _rpa_put_block(o_ptr, b * L + first, ls, accs, HKV, T, G, D, BQC, NC)
+        _rpa_put_block(o_ptr, b * L + first, ls, accs, HKV, T, G, GP, D, BQC, NC)
         qs = q_next
-    ml, ll, accl = _rpa_empty(HKV, G, D, BQC, NC, LANES)
+    ml, ll, accl = _rpa_empty(HKV, GP, D, BQC, NC, LANES)
     for start in range(0, L, BKVC):
         pg = tl.load(pages_ptr + b * PPS + start // PS + tl.arange(0, BKVC // PS))
         after = tl.where(start + BKVC < L, start + BKVC, 0)
@@ -279,6 +296,6 @@ def _rpa_prefill_kernel(q_ptr, kv_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: t
             kb, wb = tl.split(layout_constraint(kvs[h], lane_layout((1, 0, 2))))
             k_next, w_next = k_next + (kb,), w_next + (wb,)
         _rpa_write_block(c_ptr, pg, ks, ws, HKV, D, PS, BKVC)
-        ml, ll, accl = _rpa_attend(qs, ks, ws, ml, ll, accl, LAST, start, n, HKV, G, BQC, NC, BKVC, SCALE)
+        ml, ll, accl = _rpa_attend(qs, ks, ws, ml, ll, accl, LAST, start, n, HKV, GP, BQC, NC, BKVC, SCALE)
         ks, ws = k_next, w_next
-    _rpa_put_block(o_ptr, b * L + LAST, ll, accl, HKV, T, G, D, BQC, NC)
+    _rpa_put_block(o_ptr, b * L + LAST, ll, accl, HKV, T, G, GP, D, BQC, NC)

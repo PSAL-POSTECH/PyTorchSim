@@ -57,8 +57,8 @@ class RaggedPagedAttentionDecode(NpuLowering):
         return q, k, v, kv_cache, kv_lens, page_indices, sm_scale, k_scale, v_scale
 
     def plan(self, q, k, v, kv_cache, kv_lens, page_indices, sm_scale, k_scale, v_scale):
-        """v3's decode block over the sequence's pages, declined where it is not a power of two dividing them, the
-        KV heads are odd, or the block overruns the scratchpad budget."""
+        """v3's decode block over the sequence's pages, declined where it is not a power of two dividing them or the
+        block overruns the scratchpad budget."""
         why = _refuse(q, k, v, kv_cache, kv_lens, page_indices)
         if why is not None:
             return why
@@ -68,15 +68,12 @@ class RaggedPagedAttentionDecode(NpuLowering):
         BKV = _decode_block(kv_cache.dtype, HKV, D, PS, PPS * PS)
         if not is_power_of_2(BKV) or (PPS * PS) % BKV:
             return Decline(f"a block of {BKV} tokens over {PPS * PS}: not a power of two dividing it")
-        if HKV % 2:
-            return Decline(f"{HKV} KV heads: the kernel carries two at a time")
-        GP = next_power_of_2(HQ // HKV)
-        ahead = _pairs_ahead(BKV, D, kv_cache.dtype.itemsize)
+        GP, ahead = next_power_of_2(HQ // HKV), _pairs_ahead(BKV, D, kv_cache.dtype.itemsize)
         while ahead and not fits_scratchpad(_tiles(GP, BKV, D, q.dtype.itemsize, kv_cache.dtype.itemsize, HKV, ahead)):
             ahead -= 1
         if not fits_scratchpad(_tiles(GP, BKV, D, q.dtype.itemsize, kv_cache.dtype.itemsize, HKV, ahead)):
             return Decline(f"a block of {BKV} tokens overruns the scratchpad budget")
-        return {"BKV": BKV, "GP": GP, "PPS": PPS, "AHEAD": ahead}
+        return {"BKV": BKV, "GP": GP, "PPS": PPS, "AHEAD": ahead, "W": 1 if HKV % 2 else 2}
 
     def impl(self, plan, q, k, v, kv_cache, kv_lens, page_indices, sm_scale, k_scale, v_scale):
         B, HQ, D = q.shape
@@ -85,7 +82,7 @@ class RaggedPagedAttentionDecode(NpuLowering):
         wrap_triton(_rpa_decode_kernel)[(B, 1, 1)](
             q, k, v, kv_cache, kv_lens, page_indices, o, HKV, HQ // HKV, plan["GP"], D, PS, plan["PPS"], plan["BKV"],
             sm_scale * (1.0 if k_scale is None else k_scale), v_scale is not None,
-            1.0 if v_scale is None else v_scale, plan["AHEAD"])
+            1.0 if v_scale is None else v_scale, plan["AHEAD"], plan["W"])
         return o
 
 
@@ -130,14 +127,14 @@ def _refuse(q, k, v, kv_cache, kv_lens, page_indices):
 
 
 def _tiles(GP, BKV, D, qsize, kvsize, HKV, ahead):
-    """A sequence's tiles: every KV head's q and f32 accumulators; the K and V of the two heads computed and of
-    the `ahead` pairs read beyond the next; for the two heads computed at once, each one's bf16 V and its f32 scores and
-    probabilities; and the page rows of the blocks they come from."""
+    """A sequence's tiles: every KV head's q and f32 accumulators; the K and V of the two heads computed (one, of an
+    odd number) and of the `ahead` pairs read beyond the next; for the heads computed at once, each one's bf16 V and its
+    f32 scores and probabilities; and the page rows of the blocks they come from."""
     held = [(GP, D, qsize)] + [(GP, D, 4)] * 3
     kv = [(BKV, D, kvsize), (BKV, D, kvsize)]
     step = [(BKV, D, 2)] + [(GP, BKV, 4)] * 4
-    pairs = 2 + ahead
-    return held * HKV + kv * 2 * pairs + step * 2 + [(1, BKV, 4)] * 2 * pairs
+    pairs, W = 2 + ahead, 1 if HKV % 2 else 2
+    return held * HKV + kv * W * pairs + step * W + [(1, BKV, 4)] * W * pairs
 
 
 @triton.jit
@@ -198,26 +195,26 @@ def _rpa_block_kv(c_ptr, pg, h, HKV: tl.constexpr, D: tl.constexpr, PS: tl.const
 
 
 @triton.jit
-def _put2(t, at: tl.constexpr, x, y):
-    """The tuple `t` with x in place of its entry at `at` and y in place of the next."""
+def _put(t, at: tl.constexpr, xs):
+    """The tuple `t` with those of `xs` in place of its entries from `at` on."""
     out = ()
     for i in tl.static_range(len(t)):
-        if i == at:
-            out = out + (x,)
-        elif i == at + 1:
-            out = out + (y,)
+        if at <= i and i < at + len(xs):
+            out = out + (xs[i - at],)
         else:
             out = out + (t[i],)
     return out
 
 
 @triton.jit
-def _rpa_pair_kv(c_ptr, pages_ptr, b, it: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, PS: tl.constexpr,
-                 PPS: tl.constexpr, BKV: tl.constexpr):
-    """Item `it` of a sequence's blocks times head pairs: the K and V rows of its two heads in its block."""
-    pg = _rpa_pages(pages_ptr, b, (it // (HKV // 2)) * BKV, PPS, PS, BKV)
-    h: tl.constexpr = 2 * (it % (HKV // 2))
-    return _rpa_block_kv(c_ptr, pg, h, HKV, D, PS, BKV), _rpa_block_kv(c_ptr, pg, h + 1, HKV, D, PS, BKV)
+def _rpa_pair_kv(c_ptr, pages_ptr, b, it: tl.constexpr, HKV: tl.constexpr, W: tl.constexpr, D: tl.constexpr,
+                 PS: tl.constexpr, PPS: tl.constexpr, BKV: tl.constexpr):
+    """Item `it` of a sequence's blocks times groups of W heads: the K and V rows of its heads in its block."""
+    pg = _rpa_pages(pages_ptr, b, (it // (HKV // W)) * BKV, PPS, PS, BKV)
+    out = ()
+    for j in tl.static_range(W):
+        out = out + (_rpa_block_kv(c_ptr, pg, W * (it % (HKV // W)) + j, HKV, D, PS, BKV),)
+    return out
 
 
 @triton.jit
@@ -233,15 +230,15 @@ def _rest(t):
 def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, HKV: tl.constexpr,
                        G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, PS: tl.constexpr,
                        PPS: tl.constexpr, BKV: tl.constexpr, SCALE: tl.constexpr,
-                       HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr, AHEAD: tl.constexpr):
-    """Sequence pid, block by block as v3 runs a decode, two KV heads at a time: every head's query and new token
-    read first, each pair's K and V read AHEAD + 1 pairs before it is computed; then the new K and V stored at
-    token kv_len - 1. The score scaled by SCALE and p @ V by V_SCALE."""
+                       HAS_V_SCALE: tl.constexpr, V_SCALE: tl.constexpr, AHEAD: tl.constexpr, W: tl.constexpr):
+    """Sequence pid, block by block as v3 runs a decode, W KV heads at a time: every head's query and new token read
+    first, each group's K and V read AHEAD + 1 groups before it is computed; then the new K and V stored at token
+    kv_len - 1. The score scaled by SCALE and p @ V by V_SCALE."""
     b = tl.program_id(0)
     rd = tl.arange(0, D)
     rg = tl.arange(0, GP)
     rows = rg[:, None] < G
-    NP: tl.constexpr = HKV // 2
+    NP: tl.constexpr = HKV // W
     NI: tl.constexpr = PPS * PS // BKV * NP
     pos = tl.load(lens_ptr + b) - 1  # first: the first block computed needs it
     qs, kns, vns = (), (), ()
@@ -251,7 +248,7 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
     ahead = ()
     for k in tl.static_range(AHEAD + 1):
         if k < NI:
-            ahead = ahead + (_rpa_pair_kv(c_ptr, pages_ptr, b, k, HKV, D, PS, PPS, BKV),)
+            ahead = ahead + (_rpa_pair_kv(c_ptr, pages_ptr, b, k, HKV, W, D, PS, PPS, BKV),)
     slot = tl.load(pages_ptr + b * PPS + pos // PS) * PS + pos % PS
     ls, accs = (), ()
     for h in tl.static_range(HKV):
@@ -262,27 +259,32 @@ def _rpa_decode_kernel(q_ptr, k_ptr, v_ptr, c_ptr, lens_ptr, pages_ptr, o_ptr, H
         live = i * BKV + tl.arange(0, BKV) < pos
         for hp in tl.static_range(NP):
             if i * NP + hp + AHEAD + 1 < NI:
-                ahead = ahead + (_rpa_pair_kv(c_ptr, pages_ptr, b, i * NP + hp + AHEAD + 1, HKV, D, PS, PPS, BKV),)
-            kva, kvb = ahead[0]
+                ahead = ahead + (_rpa_pair_kv(c_ptr, pages_ptr, b, i * NP + hp + AHEAD + 1, HKV, W, D, PS, PPS, BKV),)
+            kvs = ahead[0]
             ahead = _rest(ahead)
-            kba, vba = tl.split(layout_constraint(tl.permute(kva, (0, 2, 1)), lane_layout((1, 0, 2))))
-            kbb, vbb = tl.split(layout_constraint(tl.permute(kvb, (0, 2, 1)), lane_layout((1, 0, 2))))
-            sa = _rpa_scores(qs[2 * hp], kba, live, SCALE)
-            sb = _rpa_scores(qs[2 * hp + 1], kbb, live, SCALE)
-            if i == 0:
-                ma = _rpa_new_score(qs[2 * hp], kns[2 * hp], SCALE)
-                mb = _rpa_new_score(qs[2 * hp + 1], kns[2 * hp + 1], SCALE)
-            else:
-                ma, mb = ms[2 * hp], ms[2 * hp + 1]
-            na = tl.maximum(ma, tl.max(sa, axis=1))
-            nb = tl.maximum(mb, tl.max(sb, axis=1))
-            aa, ab = tl.exp(ma - na), tl.exp(mb - nb)
-            pa, pb = tl.exp(sa - na[:, None]), tl.exp(sb - nb[:, None])
-            ls = _put2(ls, 2 * hp, ls[2 * hp] * aa + tl.sum(pa, axis=1), ls[2 * hp + 1] * ab + tl.sum(pb, axis=1))
-            ms = _put2(ms, 2 * hp, na, nb)
-            acca = _rpa_pv(pa, tl.where(live[:, None], vba, 0.0), accs[2 * hp], aa, HAS_V_SCALE, V_SCALE)
-            accb = _rpa_pv(pb, tl.where(live[:, None], vbb, 0.0), accs[2 * hp + 1], ab, HAS_V_SCALE, V_SCALE)
-            accs = _put2(accs, 2 * hp, acca, accb)
+            kbs, vbs, ss, mos, mns, als, ps, lns, acs = (), (), (), (), (), (), (), (), ()
+            for j in tl.static_range(W):
+                kb, vb = tl.split(layout_constraint(tl.permute(kvs[j], (0, 2, 1)), lane_layout((1, 0, 2))))
+                kbs, vbs = kbs + (kb,), vbs + (vb,)
+            for j in tl.static_range(W):
+                ss = ss + (_rpa_scores(qs[W * hp + j], kbs[j], live, SCALE),)
+            for j in tl.static_range(W):
+                if i == 0:
+                    mos = mos + (_rpa_new_score(qs[W * hp + j], kns[W * hp + j], SCALE),)
+                else:
+                    mos = mos + (ms[W * hp + j],)
+            for j in tl.static_range(W):
+                mns = mns + (tl.maximum(mos[j], tl.max(ss[j], axis=1)),)
+            for j in tl.static_range(W):
+                als = als + (tl.exp(mos[j] - mns[j]),)
+            for j in tl.static_range(W):
+                ps = ps + (tl.exp(ss[j] - mns[j][:, None]),)
+            for j in tl.static_range(W):
+                lns = lns + (ls[W * hp + j] * als[j] + tl.sum(ps[j], axis=1),)
+            for j in tl.static_range(W):
+                v0 = tl.where(live[:, None], vbs[j], 0.0)
+                acs = acs + (_rpa_pv(ps[j], v0, accs[W * hp + j], als[j], HAS_V_SCALE, V_SCALE),)
+            ls, ms, accs = _put(ls, W * hp, lns), _put(ms, W * hp, mns), _put(accs, W * hp, acs)
     for h in tl.static_range(HKV):
         tl.store(o_ptr + ((b * HKV + h) * G + rg[:, None]) * D + rd[None, :],
                  (accs[h] / ls[h][:, None]).to(o_ptr.dtype.element_ty), mask=rows)

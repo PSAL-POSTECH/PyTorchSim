@@ -48,12 +48,27 @@ OWN = ("inductor_realize_to_strides", "npu_own_kernel", "npu_read_from_memory")
 READ_AS_PARTS = {*DOT_OPERANDS, *PARTS, *LISTS, aten.convolution.default, aten._convolution.default}
 
 
+def _post_order(graph):
+    """The nodes of `graph` in the order XLA numbers a graph in: from the output, each behind what it reads."""
+    seen, order, left = set(), [], [(graph.output_node(), False)]
+    while left:
+        n, is_done = left.pop()
+        if is_done:
+            order.append(n)
+        elif n not in seen:
+            seen.add(n)
+            left += [(n, True), *((x, False) for x in reversed(n.all_input_nodes))]
+    return order
+
+
 def compute_dot_operands(graph):
     """Give each npu dot its own copy of the elementwise ops _stays_out leaves to it; those that stay out and are read
     by a copy become buffers, and those that follow a dot. XLA fuses the graph first and its dots after: a dot
     reads in memory what that leaves there (fusion_order). How many operands were copied and parts made."""
     from pytorchsim.frontend.inductor import fusion_order
 
+    for i, n in enumerate(_post_order(graph)):
+        n.meta["npu_place"] = i
     parts = _return_once(graph) + _own_parts(graph) + _own_joined(graph) + _parts_before_turns(graph) + _own_vectors(graph)
     taken = _dots_that_take_a_product(graph)
     for product in [n for n in graph.nodes if n not in taken]:

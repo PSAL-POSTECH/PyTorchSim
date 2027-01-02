@@ -24,13 +24,13 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel
 from torch._inductor.codegen.triton import PLAIN_REDUCTION_TYPES, FixedTritonConfig, TritonScheduling
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, WeakDep
 from torch._inductor.fx_utils import get_node_storage
 from torch._inductor.loop_body import LoopBody, MemoryUsageType
 from torch._inductor.runtime import hints
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
-from torch._inductor.scheduler import BaseSchedulerNode, Scheduler, SchedulerNode
+from torch._inductor.scheduler import BaseSchedulerNode, NopKernelSchedulerNode, Scheduler, SchedulerNode
 from torch._inductor.utils import convert_shape_to_inductor, prefix_is_reduction
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import statically_known_true
@@ -40,8 +40,8 @@ from triton._utils import TRITON_MAX_TENSOR_NUMEL
 from pytorchsim import config
 from pytorchsim.frontend.decomposition import gather_rows
 from pytorchsim.frontend.decomposition.softmax import ROW_MAX, joins_matmul, reads_rows, row_loop
-from pytorchsim.frontend.inductor import (
-    fusion_order, gather_window, halves, kernel_order, long_division, memory_space_assignment, reduction_window)
+from pytorchsim.frontend.inductor import (fusion_order, gather_window, halves, kernel_order, long_division,
+                                          memory_space_assignment, operand_order, reduction_window)
 from pytorchsim.frontend.inductor.backend_options import TemplateMeta
 from pytorchsim.frontend.inductor.kernel import NpuKernel
 from pytorchsim.frontend.inductor.templates import chained_mm, mm
@@ -51,7 +51,6 @@ from pytorchsim.frontend.postgrad.compute_dot_operands import _is_elementwise, i
 logger = config.setup_logger()
 
 FREE_OPS = frozenset(("load", "constant", "index_expr"))
-READER_SLICE = 128          # kUserSliceSize of XLA's MultiOutputFusion
 SIBLING_OPERANDS = 19       # xla_tpu_multioutput_fusion_max_operands
 
 EXPENSIVE_OPS = frozenset(("indirect_indexing", "load_seed", "sin", "cos", "tan"))
@@ -76,6 +75,9 @@ SCATTERS = (torch.ops.aten.index_put.default, torch.ops.aten.index_put_.default)
 JOINING_OPS = (torch.ops.aten.cat.default, torch.ops.aten.constant_pad_nd.default)
 
 RESHAPES = (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default, torch.ops.aten.reshape.default)
+COPIED_VIEWS = (*RESHAPES, torch.ops.aten.permute.default, torch.ops.aten.transpose.int, torch.ops.aten.t.default,
+                torch.ops.aten.unsqueeze.default, torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims)
+
 MATMULS = frozenset((torch.ops.aten.mm.default, torch.ops.aten.mm.dtype, torch.ops.aten.addmm.default))
 
 MOVES = memory_space_assignment.FREE_OPS | {"where", "ge", "gt", "le", "lt", "and_", "logical_and", "bitwise_and"}
@@ -1892,7 +1894,8 @@ def _siblings_last(scheduler, nodes, found):
         partner, lead = sorted(pair, key=place.get)
         shared = {dep.name for dep in lead.read_writes.reads} & {dep.name for dep in partner.read_writes.reads}
         sizes = {name: size(name) for name in sorted(shared)}
-        apart = all(listed(name)[lead] // READER_SLICE != listed(name)[partner] // READER_SLICE for name in sizes)
+        part = lambda name, n: listed(name)[n] // fusion_order.READER_SLICE
+        apart = all(part(name, lead) != part(name, partner) for name in sizes)
         return apart, -sum(sizes.values()), -place[lead], -listed(max(sizes, key=sizes.get))[partner]
 
     return [pair for pair in found if not _reads_beside(*pair)] + sorted(siblings, key=order)
@@ -2200,6 +2203,103 @@ def _install_halves():
     GraphLowering.placeholder = placeholder
 
 
+def _install_order():
+    """Order an npu graph's kernels as XLA's memory scheduler does (kernel_order.xla_order), upstream's aside, with the
+    graph's inputs."""
+    from torch._inductor import memory
+
+    upstream = memory.reorder_for_peak_memory
+
+    def reorder(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs):
+        """Upstream's order, or XLA's of a graph with npu kernels: its scheduler's, then the copies of graph inputs made
+        to be written in place first, the last first, as its copy insertion makes them anew right after the inputs. A
+        returned None has no buffer and is no value of the schedule."""
+        order = upstream(nodes, name_to_buf, name_to_fused_node, graph_inputs, graph_outputs)
+        if not any(node.get_device() is not None and node.get_device().type == "npu" for node in nodes):
+            return order
+        inputs = [name for name, x in V.graph.graph_inputs.items() if not isinstance(x, sympy.Expr)]
+        renames = V.graph.scheduler.mutation_renames
+        first = [node for node in nodes if memory_space_assignment.copied_to_write(node, nodes)]
+        places = [*inputs, *first, *(node for node in nodes if node not in first)]
+        at = {place: i for i, place in enumerate(places)}
+        makers = {name: node for node in nodes for name in node.get_buffer_names()}
+        outputs = [name for name in graph_outputs if V.graph.try_get_buffer(name) is not None]
+        returned = [renames.get(name, name) for name in (*outputs, *(name for name in inputs if name in renames))]
+        operands = operand_order.OperandOrder(nodes, V.graph.graph, _fused(V.graph))
+        copied = gather_window.copied(nodes)
+        read = {node: gather_window.visited(node, lambda name: at.get(makers.get(name, name), -1)) for node in copied}
+        steps = [_input_step(place) if place in inputs else
+                 _order_step(place, at, makers, read[place] if place in read else operands.of(place)) for place in places]
+        loops = {at[node]: (_loop_copies(parts, node, at, makers), sorted(at[makers[name]] for name in held))
+                 for node, (parts, held) in copied.items()}
+        copies = {at[dep.name]: (at[node], node.get_first_name()) for node in first for dep in node.read_writes.reads}
+        steps = kernel_order.with_loops(kernel_order.with_copies(steps, copies), loops)
+        steps = kernel_order.with_scalars(steps, *_scalars(nodes, at, makers))
+        highs = {name: at[node] for node in nodes if _is_high_half(node) for name in node.get_buffer_names()}
+        steps = kernel_order.with_numbers(steps, _numbers(nodes, at, makers, highs))
+        views = {(at[node], name): (at[makers.get(name, name)], shape) for node in nodes for name, shape in (
+            *_copied_view(node, makers, operands), *_turned_operands(node, at, makers, operands),
+            *_read_as_a_column(node, makers), *_read_from_the_start(node, makers))}
+        turned = [at[node] for node in nodes if _joins_lanes(node, operands)]
+        steps = kernel_order.with_shapes(kernel_order.with_views(steps, views, turned), *_shapes_read(
+            nodes, at, makers, operands))
+        parts = {at[node]: [(at[makers[name]], name) for name in _first_elements(node) if makers.get(name) not in (
+            None, node)] for node in nodes}
+        steps = kernel_order.with_parts(steps, parts)
+        steps = kernel_order.with_halves(steps, _high_halves(nodes))
+        returned = [half for name in returned for half in ((name, (name, "high")) if _is_long(name) else (name,))]
+        fills = {at[node] for node in nodes if _is_fill(node)}
+        offloaded = {at[node] for node in nodes if any(map(memory_space_assignment._is_offloaded, node.get_nodes()))}
+        free = offloaded | {at[node] for node in nodes if _is_broadcast(node) or _is_iota(node)} if offloaded else None
+        readers = _listed_readers(nodes, at, operands)
+        order = kernel_order.sink_fills(
+            steps, kernel_order.xla_order(steps, returned, _more(nodes), free, readers), fills)
+        ahead = 0
+        for i in order:
+            if i >= len(places):
+                ahead += i >= len(steps) or not kernel_order.copies_for_a_loop(steps[i])
+            elif not isinstance(places[i], str) and places[i] not in first:
+                places[i].steps_ahead, ahead = ahead, 0
+        order = [places[i] for i in order if i < len(places)]
+        order = [place for place in order if not isinstance(place, str)]
+        return first[::-1] + [node for node in order if node not in first]
+
+    memory.reorder_for_peak_memory = reorder
+
+
+def _listed_readers(nodes, at, operands):
+    """{a buffer, or the place in `at` of an input: the places of those of `nodes` that read it, as XLA lists them}."""
+    read = {dep.name for node in nodes for dep in node.read_writes.reads} | {*V.graph.get_output_names()}
+    held = {operands.computes[part]: at[node] for node in nodes for part in node.get_nodes()
+            if read.intersection(part.get_buffer_names()) and operands.computes[part] is not None}
+    real, loaded = V.graph.scheduler.mutation_real_name, {}
+    for part, value in operands.computes.items():
+        if value in held:
+            names = {name for dep in part.read_writes.reads for name in (dep.name, real.get(dep.name, dep.name))}
+            loaded.setdefault(value, set()).update(map(operands.sources.get, names))
+    listed = fusion_order.readers(V.graph.graph, held, loaded)
+    names = {name: value for name, value in operands.sources.items() if name in at or name in operands.makers}
+    return {at.get(name, name): [held[n] for n in listed[value] if n in held]
+            for name, value in names.items() if value in listed}
+
+
+def _tiled_size(buffer):
+    """The bytes XLA counts for `buffer`: those of the slot assign_layouts gave it, else of its dimensions in the order
+    that takes the fewest. A size of 1 is no dimension, but where picks_a_row."""
+    layout, slot = buffer.get_layout(), memory_space_assignment.assigned_slot(buffer)
+    word = max(4 // layout.dtype.itemsize, 1)
+    sizes = slot[0] if slot else [int(V.graph.sizevars.optimization_hint(n)) for n in layout.size]
+    sizes = [n for n in sizes if n != 1] or [1]
+    if picks_a_row(buffer):
+        held = kernel_order.tiled_elements((1, sizes[-1] if slot else sizes[0]), (2, 1), word)
+        held *= math.prod(sizes[:-1] if slot else sizes[1:])
+    elif slot:
+        held = kernel_order.tiled_elements(sizes, range(len(sizes), 0, -1), word)
+    else:
+        held = kernel_order.least_bytes(sizes, word)
+    return held * layout.dtype.itemsize
+
+
 def picks_a_row(buffer):
     """Whether `buffer` holds only what one index of the last dimension of a tensor of pairs picks, or an op makes of each
     element of that alone: XLA keeps that dimension, the rows of its tiles, with a size of 1."""
@@ -2217,6 +2317,500 @@ def picks_a_row(buffer):
     return dim % source.dim() == source.dim() - 1 and source.shape[-1] == 2 and source.dim() > 1
 
 
+def _input_step(name):
+    """The kernel_order.Step of a graph input."""
+    numel = V.graph.sizevars.optimization_hint(V.graph.get_numel(name))
+    return kernel_order.Step((), {}, frozenset(), int(numel) == 1)
+
+
+def _loop_copies(names, node, at, makers):
+    """(place of what makes it, buffer, bytes) of the buffers `names` that the loop of `node` takes copies of, in the
+    order they are made; `at` and `makers` as _order_step's."""
+    copies = [(at[makers.get(name, name)], name, _tiled_size(V.graph.get_buffer(name)))
+              for name in names if makers.get(name) is not node]
+    return sorted(copies)
+
+
+def _order_step(node, at, makers, operands):
+    """The kernel_order.Step of a scheduler node whose memory upstream has planned; `at` {node or graph input: place in
+    the graph}, `makers` {buffer: the node that makes it}, `operands` the buffers it reads first, behind one it only
+    writes a part of, the first operand of XLA's dynamic-update-slice. What it writes in place is a buffer of its own;
+    one no other kernel reads, an argument only read (uncounted_arguments) and the bytes of an empty one are not
+    counted. A buffer of 64-bit integers is two."""
+    hint, made, elements = V.graph.sizevars.optimization_hint, {}, 0
+    is_empty = isinstance(node, NopKernelSchedulerNode) and not node.read_writes.reads
+    only_read = memory_space_assignment.uncounted_arguments(node)
+    for buf in node.get_outputs():
+        name = buf.get_name()
+        real = V.graph.scheduler.mutation_real_name.get(name)
+        if real in only_read or not _is_read_outside(buf, node):
+            continue
+        made[name] = 0
+        if real is not None:
+            made[name] = _tiled_size(V.graph.get_buffer(real))
+        elif buf.mpi_buffer.size_free and not is_empty:
+            made[name] = _tiled_size(buf.node)
+            elements += int(hint(buf.node.get_numel()))
+    before = {makers[dep.name] for dep in node.unmet_dependencies if makers.get(dep.name) not in (None, node)}
+    before |= {dep.name for dep in node.read_writes.reads if dep.name in at}
+    used = {dep.name for dep in node.unmet_dependencies if not (isinstance(dep, WeakDep) and dep.is_fake)}
+    before = {at[place] for place in before}
+    first = [at[place] for place in (makers.get(name, name) for name in operands) if place in at]
+    real = V.graph.scheduler.mutation_real_name
+    written = {real[buf.get_name()] for buf in node.get_outputs() if buf.get_name() in real}
+    onto = {at[makers[name]] for name in used if real.get(name) in written and at.get(makers.get(name)) in before}
+    first = [*sorted(onto - {*first}), *first]
+    before = (*(place for place in dict.fromkeys(first) if place in before), *sorted(before - {*first}))
+    replaced = _replaced(node, made)
+    for name in [name for name in made if _is_long(name)]:
+        made[name, "high"] = made[name] // 2
+        made[name] -= made[name, "high"]
+    used |= {(name, "high") for name in used if _is_long(name)}
+    return kernel_order.Step(before, made, frozenset(used), elements == 1, replaced, reads=_read_by_result(node))
+
+
+def _read_by_result(node):
+    """{buffer that scheduler node `node` makes: the buffers of other kernels it is computed from}."""
+    read = {}
+    for sub in node.get_nodes():
+        names = {dep.name for dep in sub.read_writes.reads}
+        names = names.union(*(read[name] for name in names if name in read)) - read.keys()
+        read.update((name, frozenset(names)) for name in sub.get_buffer_names())
+    return read
+
+
+def _copied_view(node, makers, operands):
+    """[(buffer, shape)] of the view of another kernel's result that scheduler node `node` only copies, or []: one of
+    another shape, whose elements lie as the view's, as they do not where a dimension is cut or joined but by whole
+    tiles (_joins_lanes)."""
+    made = operands.computes.get(node)
+    if made is None or made.target is not torch.ops.aten.clone.default:
+        return []
+    view = source = made.args[0]
+    while source.target in COPIED_VIEWS:
+        source = source.args[0]
+    shape = lambda x: [n for n in x.meta["val"].shape if n != 1]
+    if view.meta["val"].shape == source.meta["val"].shape or (
+            view.target in RESHAPES and shape(view) != shape(view.args[0]) and not _joins_lanes(node, operands)):
+        return []
+    return [(dep.name, tuple(view.meta["val"].shape)) for dep in node.read_writes.reads
+            if makers.get(dep.name) not in (None, node) and operands.sources.get(dep.name) is source]
+
+
+def _turned_operands(node, at, makers, operands):
+    """[(buffer, shape)] of what the hand-written kernel of scheduler node `node` reads in other dimensions than those it
+    is made in; a copy to another layout that the graph turns back (assign_layouts) keeps those of what it copies."""
+    if not isinstance(getattr(node, "node", None), ir.UserDefinedTritonKernel):
+        return []
+    lies = lambda x: [(n, step) for n, step in zip(x.shape, x.stride()) if n != 1]
+    turn = lambda n, x: x.reshape(n.meta["val"].shape) if n.target in RESHAPES else n.target(x, *n.args[1:])
+    plain = lambda n: torch.empty(n.meta["val"].shape, device="meta")
+    origins, found = gather_window._origins(node), []
+    for name in {dep.name for dep in node.read_writes.reads}:
+        made = operands.sources.get(name)
+        if makers.get(name) is node or makers.get(name, name) not in at or not isinstance(
+                getattr(made, "meta", {}).get("val"), torch.Tensor):
+            continue
+        if made.target is torch.ops.aten.clone.default and made.args[0].target in COPIED_VIEWS and len(made.users) == 1:
+            view, (back, *_) = made.args[0], made.users
+            copied = plain(view.args[0])
+            if back.target in COPIED_VIEWS and lies(turn(back, turn(view, copied))) == lies(copied):
+                made = back
+        views = [(made, plain(made))]
+        for view, x in views:
+            views += [(n, turn(n, x)) for n in view.users if n.target in COPIED_VIEWS]
+        found += [(name, tuple(x.shape)) for view, x in views
+                  if lies(x) != lies(views[0][1]) and origins.intersection(view.users)]
+    return found
+
+
+def _read_as_a_column(node, makers):
+    """[(buffer, shape)] of what scheduler node `node` reads or makes as a column, as XLA's reduce-window of a vector is
+    over one (the attribute sums_a_column): its operand, each through a bitcast of its own, or its result, which a kernel
+    that repeats it reads through a bitcast apart from the others'."""
+    over = lambda n: memory_space_assignment._kernel_attribute(n, "sums_a_column", False)
+    written = {V.graph.scheduler.mutation_real_name.get(dep.name) for dep in node.read_writes.writes}
+    names = {dep.name for dep in node.read_writes.reads if makers.get(dep.name) not in (None, node)} - written
+    if over(node):
+        return [(name, ("column", node.get_name())) for name in names]
+    repeats = isinstance(getattr(node.node, "data", None), ir.Pointwise) and len(node.node.get_size()) > 1
+    return [(name, "repeated" if repeats else "vector") for name in names if over(makers[name])]
+
+
+def _read_from_the_start(node, makers):
+    """[(buffer, shape)] of what scheduler node `node` reads the first elements of where they lie, by an as_strided: a
+    bitcast to XLA, as any other part is a slice, a kernel of its own."""
+    found = []
+    for n in gather_window._origins(node):
+        if n.target is torch.ops.aten.as_strided.default and n.meta["val"].is_contiguous() and not (
+                n.meta["val"].storage_offset()):
+            source = n.args[0]
+            while source.target is torch.ops.torchsim.made_once.default:
+                source = source.args[0]
+            made = {dep.name: gather_window._origins(makers[dep.name]) for dep in node.read_writes.reads
+                    if makers.get(dep.name) not in (None, node)}
+            found += [(name, tuple(n.meta["val"].shape)) for name, of in made.items() if source in of and n not in of]
+    return found
+
+
+def _joins_lanes(node, operands):
+    """Whether scheduler node `node` only copies a reshape of its operand that cuts the last dimension into rows that
+    fill tiles and lanes that do, or joins such: XLA's copy to another layout between two bitcasts, no reshape."""
+    made = operands.computes.get(node)
+    if made is None or made.target is not torch.ops.aten.clone.default or made.args[0].target not in RESHAPES:
+        return False
+    after = view = made.args[0]
+    while view.target in RESHAPES:
+        view = view.args[0]
+    before, after = ([n for n in x.meta["val"].shape if n != 1] for x in (view, after))
+    if not before or not after or before[-1] == after[-1]:
+        return False
+    lanes, whole = sorted((before[-1], after[-1]))
+    return lanes % fusion_order.LANES == 0 and whole % lanes == 0 and (
+        after[-1] == whole or after[-2] % fusion_order.SUBLANES == 0)
+
+
+def _shapes_read(nodes, at, makers, operands):
+    """kernel_order.with_shapes' operands: of each buffer that kernels of `nodes`, copies aside, read in several shapes,
+    those each reads it in, a transpose or a unit dimension aside; and those of them whose maker, a loop that reduces
+    nothing, XLA computes again for a shape that lies as the other, one fusion of both then."""
+    shape = lambda n: tuple(size for size in n.meta["val"].shape if size != 1)
+    found, several, computed = {}, {}, set()
+    for node in nodes:
+        origins = gather_window._origins(node)
+        for name in {dep.name for dep in node.read_writes.reads}:
+            source, maker = operands.sources.get(name), makers.get(name, name)
+            value = getattr(source, "meta", {}).get("val")
+            if maker is node or maker not in at or not isinstance(value, torch.Tensor) or value.dtype == torch.int64:
+                continue
+            views, read = [(source, False)], []
+            for view, is_turned in views:
+                views += [(n, is_turned or n.target not in RESHAPES and shape(n) != shape(view)) for n in view.users
+                          if n.target in COPIED_VIEWS]
+                if not any(n in origins and n.target not in COPIED_VIEWS for n in view.users):
+                    continue
+                several.setdefault(name, set()).add(shape(view))
+                read.append(None if is_turned or shape(view) == shape(source) else shape(view))
+                if read[-1] and maker in nodes and _is_plain_loop(maker) and (
+                        fusion_order.placed(view.meta["val"]) == fusion_order.placed(value)):
+                    computed.add(name)
+            if any(read) and not _only_moves(node):
+                found[at[node], name] = (at[maker], [*dict.fromkeys(read)])
+    return {key: read for key, read in found.items() if len(several[key[1]]) > 1}, computed
+
+
+def _is_plain_loop(node):
+    """Whether scheduler node `node` is a loop kernel that computes something, no dot, and reduces nothing."""
+    return not _only_moves(node) and all(isinstance(getattr(part.node, "data", None), ir.Pointwise)
+                                         for part in node.get_nodes())
+
+
+def _more(nodes):
+    """How many instructions XLA's graph has beside kernel_order's steps of `nodes`: the constant of each fill, but not
+    even the fill where hand-written kernels only write to its buffer; those a hand-written kernel stands for; and the
+    bitcast of each single element that a kernel takes out of a tensor."""
+    def only_written(user, name):
+        if not isinstance(getattr(user, "node", None), ir.UserDefinedTritonKernel):
+            return False
+        written = {dep.name for dep in user.node.arg_accesses.read_writes.writes}
+        return all(param in written for param, arg in user.node.kernel_args.items()
+                   if isinstance(arg, ir.IRNode) and arg.get_name() == name)
+
+    hint = V.graph.sizevars.optimization_hint
+    more = sum(int(hint(V.graph.get_numel(buf.get_name()))) == 1 and bool(buf.users)
+               for node in nodes if _only_moves(node) for buf in node.get_outputs())
+    for node in nodes:
+        more += memory_space_assignment._kernel_attribute(node, "instructions", 1) - 1
+        made = getattr(node.node, "data", None)
+        if isinstance(made, ir.Pointwise) and not isinstance(made, ir.Scatter) and (
+                made.inner_fn_opcount().used_ops == {"constant"}):
+            users = [(user.node, buf.get_name()) for buf in node.get_outputs() for user in buf.users]
+            more += -1 if users and all(only_written(*user) for user in users) else 1
+    return more
+
+
+def _first_elements(node):
+    """The vectors scheduler node `node` reads whole but for their first elements, and whole but for as many last ones:
+    XLA reads a slice there, which is a bitcast of the vector where the two fill the same tiles."""
+    found, size = [], lambda name: int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name)))
+    reads = [dep for dep in node.read_writes.reads if isinstance(dep, MemoryDep)]
+    for name in sorted({dep.name for dep in reads}):
+        places = [(dep.index, int(dep.get_numel())) for dep in reads if dep.name == name]
+        behind = [int(a - b) for a, n in places for b, m in places
+                  if (a - b).is_Integer and a - b > 0 and min(n, m) >= size(name) - int(a - b)]
+        buf = V.graph.get_buffer(name)
+        if behind and buf.has_tensor_output() and size(name) in buf.get_size():
+            word = max(4 // V.graph.get_dtype(name).itemsize, 1)
+            held = {kernel_order.tiled_elements((n,), (1,), word) for n in (size(name), size(name) - max(behind))}
+            found += [name] * (len(held) == 1)
+    return found
+
+
+def _is_fill(node):
+    """Whether scheduler node `node` fills a tensor with a constant, all of it, not some places of it as a scatter does,
+    which reads the tensor it writes to, nor a single element without a dimension; or only repeats the elements of an
+    input of the graph, in the dimensions it has then: with a reshape behind it that is a fusion to XLA, which stays
+    where it is."""
+    made, hint = getattr(node.node, "data", None), V.graph.sizevars.optimization_hint
+    if not isinstance(made, ir.Pointwise) or isinstance(made, ir.Scatter):
+        return False
+    ops, size, read = made.inner_fn_opcount().used_ops, int(hint(node.node.get_numel())), node.read_writes.reads
+    if ops != {"load"}:
+        return ops == {"constant"} and bool(node.node.get_layout().size)
+    sizes = {tuple(k for k in n.meta["val"].shape if k != 1) for n in gather_window._origins(node)
+             if n.target is torch.ops.aten.expand.default}
+    return len(read) == 1 and sizes <= _made_sizes(node) and all(dep.name in V.graph.graph_inputs and int(hint(
+        V.graph.graph_inputs[dep.name].get_numel())) < size for dep in read)
+
+
+def _is_broadcast(node):
+    """Whether scheduler node `node` only repeats the elements of a tensor, XLA's broadcast: a reshape behind it that
+    leaves the last dimension as it is, is a bitcast, another a fusion with it."""
+    made, origins = getattr(node.node, "data", None), gather_window._origins(node)
+    repeats = [n for n in origins if n.target is torch.ops.aten.expand.default]
+    if not isinstance(made, ir.Pointwise) or isinstance(made, ir.Scatter) or not repeats or (
+            made.inner_fn_opcount().used_ops != {"load"} or len(node.read_writes.reads) != 1):
+        return False
+    last = lambda sizes: next((n for n in reversed(sizes) if n != 1), 1)
+    return all(last(n.meta["val"].shape) == last(sizes) for n in repeats for sizes in _made_sizes(node))
+
+
+def _is_iota(node):
+    """Whether scheduler node `node` only counts the places of a tensor from zero, XLA's iota; from another number, or
+    by more than one, it is a fusion."""
+    made, counts = getattr(node.node, "data", None), [
+        n for n in gather_window._origins(node) if n.target is torch.ops.prims.iota.default]
+    return isinstance(made, ir.Pointwise) and not isinstance(made, ir.Scatter) and not node.read_writes.reads and (
+        made.inner_fn_opcount().used_ops == {"index_expr"}) and bool(counts) and all(
+        (n.kwargs.get("start", 0), n.kwargs.get("step", 1)) == (0, 1) for n in counts)
+
+
+def _scalars(nodes, at, makers):
+    """The ops on single elements that the kernels of `nodes` compute inside, as kernel_order.with_scalars takes them:
+    XLA fuses none into a kernel. A mean is its reduction and a multiply; `at` and `makers` as _order_step's."""
+    graph, hint = V.graph.graph, V.graph.sizevars.optimization_hint
+    position = {n: i for i, n in enumerate(graph.nodes)}
+    mean, convert = torch.ops.aten.mean.dim, torch.ops.prims.convert_element_type.default
+    negation = torch.ops.aten.logical_not.default
+    anys = (torch.ops.aten.any.default, torch.ops.aten.any.dim, torch.ops.aten.any.dims)
+    views = (*COPIED_VIEWS, torch.ops.aten.clone.default, torch.ops.aten.expand.default,
+             torch.ops.torchsim.made_once.default)
+    computed_from_inputs = set()
+    for n in graph.nodes:
+        if n.op == "placeholder" or computed_from_inputs.intersection(n.all_input_nodes):
+            computed_from_inputs.add(n)
+
+    def is_view(n):
+        """A convert right behind a reduction is part of it, as XLA fuses it; so is the last not of an `all`, which
+        PyTorch computes as not any not and the v6e's program as one reduction by and."""
+        if n.target is negation:
+            made = source(n.args[0])
+            return made.target in anys and source(made.args[0]).target is negation
+        if n.target is convert:
+            made = source(n.args[0]).target
+            return made is not mean and torch.Tag.reduction in getattr(made, "tags", ())
+        return n.target in views
+
+    def source(n):
+        while is_view(n):
+            n = n.args[0]
+        return n
+
+    def users(n):
+        for user in n.users:
+            yield from users(user) if is_view(user) else (user,)
+
+    def count(n):
+        """XLA's instructions on single elements that compute `n`; those on 64-bit integers are with_numbers'."""
+        value = n.meta.get("val")
+        if n not in computed_from_inputs or is_view(n) or not isinstance(value, torch.Tensor) or (
+                int(hint(value.numel())) != 1):
+            return 0
+        if any(x.meta["val"].dtype in (torch.int64, halves.HALF) for x in (n, *n.all_input_nodes)
+               if isinstance(x.meta.get("val"), torch.Tensor)):
+            return 0
+        if n.target is torch.ops.aten.sigmoid.default:
+            return 4
+        return int(n.target is mean or torch.Tag.pointwise in getattr(n.target, "tags", ()))
+
+    kernels = [node for node in nodes if not isinstance(node, NopKernelSchedulerNode)]
+    held = {n.target: n for n in graph.find_nodes(op="placeholder")}
+    made = {}
+    for node in kernels:
+        for sub in (sub for sub in node.get_nodes() if isinstance(sub.node, ir.ComputedBuffer)):
+            name, origins = sub.node.get_name(), [n for n in sub.node.get_origins() if n in position]
+            if origins and int(hint(V.graph.get_numel(name))) == 1:
+                held[name] = source(max(origins, key=position.get))
+                if not sub.is_reduction() and count(held[name]):
+                    made[held[name]] = (at[node], name)
+    ops, readers = {}, {}
+    for node in kernels:
+        origins = {n for sub in node.get_nodes() if isinstance(sub.node, ir.ComputedBuffer)
+                   for n in sub.node.get_origins() if n in position}
+        reads = {held[dep.name]: (at[makers.get(dep.name, dep.name)], dep.name) for dep in node.read_writes.reads
+                 if dep.name in held and makers.get(dep.name) is not node
+                 and int(hint(V.graph.get_numel(dep.name))) == 1}
+        if not reads:
+            continue
+        found, computed = dict(reads), []
+        for n in sorted(origins, key=position.get):
+            operands = [found[x] for x in map(source, n.all_input_nodes) if x in found]
+            if n in reads:
+                operands = [reads[n]] if n.target is mean else []
+            if not operands or not count(n) or made.get(n, (None,))[0] == at[node]:
+                continue
+            computed.append(n)
+            if n in made:
+                found[n] = made[n]
+                continue
+            for i in range(count(n)):
+                size = kernel_order.tiled_bytes((1,), (1,), n.meta["val"].dtype.itemsize)
+                ops.setdefault((n, i), (operands, size))
+                operands = [(n, i)]
+            found[n] = operands[0]
+
+        def read(n):
+            """Whether the kernel computes more on `n` than single elements."""
+            rest = {user for user in users(n) if user in origins}
+            return not rest or not rest.issubset(computed)
+
+        own = [found[n] for n in computed if read(n)]
+        dropped = [taken for n, taken in reads.items() if n in computed or not read(n)]
+        if computed:
+            readers[at[node]] = (own, dropped)
+    return ops, readers
+
+
+def _high_halves(nodes):
+    """{buffer of the high half of a 64-bit number: that of its low one} where one of scheduler `nodes` makes both."""
+    made = [[buf.node for buf in node.get_outputs() if isinstance(buf.node, ir.ComputedBuffer)] for node in nodes]
+    return {high.get_name(): low.get_name() for buffers in made for low, high in itertools.combinations(buffers, 2)
+            if halves.of_one_value(low, high)}
+
+
+def _is_high_half(node):
+    """Whether scheduler node `node` makes the high half of a single 64-bit number that other kernels read."""
+    if not isinstance(getattr(node.node, "data", None), HighHalf):
+        return False
+    return int(V.graph.sizevars.optimization_hint(node.node.get_numel())) == 1
+
+
+def _numbers(nodes, at, makers, highs):
+    """{(the step of the low 32 bits of a 64-bit number, of its high): {step of a node that reads it: its uses}}, as
+    with_numbers takes; `highs`: {buffer of high 32 bits: its step}. XLA reads a number as a vector of one element, in a
+    kernel that does not convert it, through a reshape."""
+    found, graph = {}, V.graph.graph
+    source_of = lambda name: next(iter(makers[name].read_writes.reads)).name
+    sources = {source_of(high): high for high in highs}
+    read = {name: {dep.name for dep in node.read_writes.reads} for name, node in makers.items()
+            if name not in highs and V.graph.get_dtype(name) == halves.HALF}
+    lows = {sources[source_of(name)]: name for name, names in read.items()
+            if len(names) == 1 and names <= sources.keys()}
+    for node in nodes:
+        for sub in node.get_nodes():
+            body = getattr(sub, "_body", None)
+            for high, low, values in _numbers_read(body, lows) if body else ():
+                uses = found.setdefault((at[makers[low]], highs[high]), {}).setdefault(at[node], set())
+                uses |= _uses_of(values, high)
+                number, = (n for n in graph.find_nodes(op="placeholder") if n.target == source_of(low))
+                parts = [part for user in number.users if user.target is halves.HALVES for part in user.users]
+                vectors = {user for n in (number, *parts) for user in n.users
+                           if isinstance(held := user.meta.get("val"), torch.Tensor)
+                           and held.numel() == 1 and held.dim() != number.meta["val"].dim()}
+                if "itself" in uses and vectors & set(sub.node.get_origins()):
+                    uses.add("reshaped")
+    return found
+
+
+def _numbers_read(body, lows):
+    """(the buffer of its high half, of its low one, its values) for each 64-bit number LoopBody `body` reads of `lows`,
+    {high: low}: the number joined of both, or the halves where it computes on those."""
+    graph, joined = body.root_block.graph, set()
+    for value in graph.find_nodes(op="call_method", target="bitwise_or"):
+        high, low = (_loaded(half) for half in value.args[1:3])
+        if high in lows and lows[high] == low:
+            joined.add(high)
+            yield high, low, {value}
+    loads = [n for n in graph.find_nodes(op="call_method", target="load")]
+    for high, low in lows.items():
+        values = {n for n in loads if n.args[1] in (high, low)}
+        if high not in joined and values:
+            yield high, low, values
+
+
+def _uses_of(values, high):
+    """What becomes of the 64-bit number that is `values` of a loop body, itself or its halves, as with_numbers names it:
+    "index" where it, wrapped or moved by constants alone, is the place of a load or store; "moved" where a constant is
+    added to it, and where its halves are read for that alone, its carry too; "sum" where something else is added; what
+    is added to its half in buffer `high` is the carry of that."""
+    def steady(value):
+        """Whether `value` is the same in each element: a constant, or made of the number and constants alone."""
+        return not isinstance(value, torch.fx.Node) or value.op == "placeholder" or value in values or (
+            value.op == "call_method" and value.target not in ("load", "get_index") and all(map(steady, value.all_input_nodes)))
+
+    def adds_constant(value):
+        """Whether a constant is added to what is made of `value`, a half, and constants alone."""
+        return any(steady(user) and (adds_constant(user) or user.target == "add" and not any(
+            n.target == "constant" and n.args[1] == 0 for n in user.args[1:])) for user in value.users if user.users)
+
+    moves = all(value.target == "load" for value in values) and any(
+        adds_constant(value) for value in values if value.args[1] != high)
+
+    def uses(value):
+        found = set()
+        for user in value.users:
+            if user.op == "call_module" and str(user.target).startswith("set_indirect"):
+                found.add("index")
+            elif user.target == "to_dtype" and user.args[2] == torch.float32 and value in values:
+                found.add("float")
+            else:
+                beyond = uses(user) if user.users and steady(user) else {"itself"}
+                if moves and user.users and steady(user) and "itself" in beyond:
+                    beyond = beyond - {"itself"} | {"moved"}
+                carries = value.target == "load" and value.args[1] == high
+                adds = user.target == "add" and not carries and beyond != {"index"} and not all(
+                    n is value or n.target == "constant" and n.args[1] == 0 for n in user.args[1:])
+                found |= {"moved"} if adds and steady(user) and value in values else beyond | ({"sum"} if adds else set())
+        return found
+
+    return set().union(*map(uses, values))
+
+
+def _loaded(value):
+    """The buffer that `value` of a loop body is an element of, through conversions, shifts and masks, or None."""
+    while isinstance(value, torch.fx.Node) and value.target != "load":
+        value = value.args[1] if value.op == "call_method" and len(value.args) > 1 else None
+    return value.args[1] if isinstance(value, torch.fx.Node) else None
+
+
+def _is_long(name):
+    """Whether the buffer `name` holds 64-bit integers, which XLA has as two results of 32 bits."""
+    return V.graph.get_dtype(V.graph.scheduler.mutation_real_name.get(name, name)) == torch.int64
+
+
+def _replaced(node, made):
+    """The buffers whose place a result of `node`, one of `made`, may take as XLA's buffers do: it is computed from them
+    element by element, whatever else goes into it, and is of their type."""
+    dtype = V.graph.get_dtype
+
+    @functools.cache
+    def kept(name):
+        """Whether each element of the buffer `name` is read for the same element of a result alone."""
+        for part in node.get_nodes():
+            reads = [dep for dep in part.read_writes.reads if dep.name == name]
+            if not reads:
+                continue
+            writes = list(part.read_writes.writes)
+            if part.is_reduction() or part.is_template() or [len(reads), len(writes)] != [1, 1] or not all(
+                    isinstance(dep, MemoryDep) for dep in (*reads, *writes)):
+                return False
+            read, write = reads[0].normalize(), writes[0].normalize()
+            if (read.index, read.size) != (write.index, write.size) or write.name not in made and not kept(write.name):
+                return False
+        return True
+
+    results = {dtype(name) for name in made}
+    return frozenset(dep.name for dep in node.read_writes.reads if dtype(dep.name) in results and kept(dep.name))
 
 
 def install():
@@ -2240,6 +2834,7 @@ def install():
     _install_loops()
     _install_shared_values()
     _install_halves()
+    _install_order()
     inductor_config.triton.prefer_nd_tiling = True
     inductor_config.triton.max_tiles = 3
     inductor_config.triton.tile_reductions = True

@@ -27,6 +27,7 @@ from pytorchsim.frontend.postgrad.compute_dot_operands import _source
 aten = torch.ops.aten
 ALU_SLOTS = 4
 SUBLANES, LANES = 8, 128
+READER_SLICE = 128          # kUserSliceSize of XLA's MultiOutputFusion
 COSTS = {CONVERT: 0, aten.div.Tensor: 10, aten.reciprocal.default: 10, aten.erf.default: 42, aten.sigmoid.default: 4}
 REDUCE_COST = BROADCAST_COST = 4
 TRUTHS = {"eq", "ne", "lt", "ge", "gt", "not"}
@@ -505,6 +506,113 @@ def operands(graph, ran):
         inputs = dict(zip(body.find_nodes(op="placeholder"), map(source, n.args[1:])))
         found[n] = [*dict.fromkeys([*(inputs[x] for x in _inputs(body) if x in inputs), *inputs.values()])]
     return found
+
+
+def readers(graph, held, read):
+    """{node: what reads it, in the order of its users in XLA once the post-grad `graph` is fused into the kernels
+    that leave in memory the values `held`, {value: its kernel}}. A new user goes last, and the last takes the place
+    of one that leaves. Inputs stay. What has one reader goes into it first, then what several read is computed in
+    each, the last reader first; then a kernel into those readers alone that do not `read` it from memory, {value:
+    what its kernel reads}, the kernel made last first. Siblings join then (_join). A dot's own copies of what it
+    computes count as the nodes they were copied from (compute_dot_operands)."""
+    reads, stands, at, place = {}, {}, {}, -1
+    alive = {(n.meta.get("npu_place"), n.target): n for n in graph.nodes}
+
+    def add(key, place, read):
+        if key not in reads:
+            reads[key], at[key] = [*dict.fromkeys(read)], place
+
+    for n in graph.nodes:
+        if n.op == "output" or source(n) is not n:
+            continue
+        place = n.meta.get("npu_place", place)
+        if n.target is not invoke_quant:
+            add(n, place, [stands.get(x, x) for x in map(source, n.all_input_nodes)])
+            continue
+        body = getattr(graph.owning_module, n.args[0].target).graph
+        inner = dict(zip(body.find_nodes(op="placeholder"), (stands.get(x, x) for x in map(source, n.args[1:]))))
+        for x in (x for x in body.nodes if x.op == "call_function"):
+            mine = [inner[source(y)] for y in x.all_input_nodes]
+            if "npu_place" not in x.meta or source(x) is not x:
+                inner[x] = mine[0]
+                continue
+            mark = x.meta["npu_place"], x.target
+            inner[x] = alive.get(mark, mark)
+            add(inner[x], mark[0], mine)
+        stands[n] = inner[source(body.output_node().args[0])]
+    users, order = collections.defaultdict(list), sorted(reads, key=at.get)
+    for key in order:
+        for x in reads[key]:
+            users[x].append(key)
+
+    def leave(x, key):
+        last = users[x].pop()
+        if last != key:
+            users[x][users[x].index(key)] = last
+
+    def take(key, reader):
+        made.setdefault(reader, len(order) + len(made))
+        reads[reader].remove(key)
+        for x in reads[key]:
+            if x not in reads[reader]:
+                reads[reader].append(x)
+                users[x].append(reader)
+
+    stay = {*held, *graph.find_nodes(op="placeholder")}
+    made, left = {}, [key for key in reversed(order) if key not in stay and users[key]]
+    while left:
+        key = next((key for key in left if len(users[key]) == 1), left[0])
+        left.remove(key)
+        for reader in users[key][::-1]:
+            take(key, reader)
+        for x in reads[key]:
+            leave(x, key)
+        users[key] = []
+    ids = {key: made.get(key, i) for i, key in enumerate(order)}
+    for key in sorted(filter(held.__contains__, order), key=ids.get, reverse=True):
+        for reader in [reader for reader in users[key][::-1] if reader in read and key not in read[reader]]:
+            take(key, reader)
+            leave(key, reader)
+    _join(users, reads, {key: held[key] for key in order if key in held}, ids, leave)
+    return users
+
+
+def _join(users, reads, held, ids, leave):
+    """Join the values of each kernel of `held`, in the graph's order, in the lists `users` as XLA's sibling fusion
+    does: from the last of the graph on, each takes those of one READER_SLICE of a list with it, the last listed first;
+    what is left of a kernel then goes into the one with the lowest of `ids`, of those that have taken others if any."""
+    listed = {x: {key: i for i, key in enumerate(after)} for x, after in users.items() if len(after) > 1}
+    parts = collections.defaultdict(list)
+    for key, kernel in reversed(held.items()):
+        parts[kernel].append(key)
+
+    def beside(lead, key):
+        """The place of `key` in a list that has it in one slice with `lead`, or None."""
+        return next((listed[x][key] for x in reads[key] if x in listed and lead in listed[x]
+                     and listed[x][lead] // READER_SLICE == listed[x][key] // READER_SLICE), None)
+
+    def join(lead, key):
+        for x in reads[key]:
+            if x not in reads[lead]:
+                reads[lead].append(x)
+                users[x].append(lead)
+            leave(x, key)
+
+    leads, takers = collections.defaultdict(list), set()
+    for lead, kernel in reversed(held.items()):
+        if lead not in parts[kernel]:
+            continue
+        parts[kernel].remove(lead)
+        leads[kernel].append(lead)
+        places = {key: at for key in parts[kernel] if (at := beside(lead, key)) is not None}
+        for key in sorted(places, key=places.get, reverse=True):
+            parts[kernel].remove(key)
+            takers.add(lead)
+            join(lead, key)
+    for left in leads.values():
+        first, *others = sorted(left, key=lambda key: (key not in takers, ids[key]))
+        for key in others:
+            join(first, key)
 
 
 def _inputs(graph):

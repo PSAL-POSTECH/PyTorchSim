@@ -14,7 +14,8 @@ from typing import NamedTuple
 import sympy
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor.kernel_order import element_bytes, picked_bytes, slice_bytes, tiled_bytes
+from pytorchsim.frontend.inductor.kernel_order import (element_bytes, keeps_rows, picked_bytes,
+                                                       slice_bytes, tiled_bytes)
 
 logger = config.setup_logger()
 
@@ -1304,14 +1305,87 @@ def _only_copies(node, but=frozenset()):
     from torch._inductor.loop_body import LoopBody
 
 
-def _linear_over(axes, width):
-    """Whether the inner `width` positions of a prologue walk take one constant step. A template
-    flattens them to one index. A change of stride inside it turns the load into a gather."""
-    span, next_step = 1, None
-    for size, step in reversed(axes):
-        if span >= width:
-            break
-        if size == 1:
+
+def uncounted_arguments(node):
+    """The buffers, as the graph first names them, whose bytes XLA leaves out of the cost of the hand-written kernel of
+    `node` and which that only reads, by its Triton function's `uncounted_args`: the weight of a ragged dot."""
+    from torch._inductor.virtualized import V
+
+    names = (node.node.kwargs[param].get_name() for param in _kernel_attribute(node, "uncounted_args", ()))
+    return sorted(V.graph.scheduler.mutation_real_name.get(name, name) for name in names)
+
+
+def operand_arguments(node):
+    """The buffers the hand-written kernel of `node` reads, as its dependencies name them, in the order XLA's fusion has
+    these operands, by its Triton function's `operand_args`."""
+    from torch._inductor.virtualized import V
+
+    real = V.graph.scheduler.mutation_real_name
+    read = {real.get(dep.name, dep.name): dep.name for dep in node.read_writes.reads}
+    names = (node.node.kwargs[param].get_name() for param in _kernel_attribute(node, "operand_args", ()))
+    return [read[name] for name in names if name in read]
+
+
+def _picked_arguments(node):
+    """The buffers the hand-written kernel of `node` reads a row of a step, by its Triton function's `picked_args`: XLA
+    counts nothing for them, and so no copy brings them on chip, as none does a mask in the v6e's program."""
+    from torch._inductor.virtualized import V
+
+    for param in _kernel_attribute(node, "picked_args", ()):
+        name = node.node.kwargs[param].get_name()
+        yield V.graph.scheduler.mutation_real_name.get(name, name)
+
+
+def copied_to_write(node, nodes):
+    """Whether `node` copies a graph input as it is for one of `nodes` to write in place, as XLA's copy insertion does:
+    where XLA lays the input out row by row (keeps_rows) and a run of it is written; else its copy changes the layout."""
+    from torch._inductor.loop_body import LoopBody, MemoryUsageType
+    from torch._inductor.virtualized import V
+
+    body, real = getattr(node, "_body", None), V.graph.scheduler.mutation_real_name
+    if not isinstance(body, LoopBody):
+        return False
+    loads, stores = (body.memory_usage[kind] for kind in (MemoryUsageType.LOAD, MemoryUsageType.STORE))
+    if (len(loads) != 1 or len(stores) != 1 or loads[0].buffer_name not in V.graph.graph_inputs
+            or {n.target for n in body.root_block.graph.nodes if n.op == "call_method"} != {"load", "store"}
+            or body.indexing_exprs[loads[0].index_name] != body.indexing_exprs[stores[0].index_name]):
+        return False
+    source, made = (V.graph.get_buffer(each[0].buffer_name).get_layout() for each in (loads, stores))
+    hint, name = V.graph.sizevars.optimization_hint, stores[0].buffer_name
+    sizes, strides = ([int(hint(n)) for n in each] for each in (source.size, source.stride))
+    outer = [st for n, st in zip(sizes, strides) if n != 1]
+    if (list(source.size), list(source.stride)) != (list(made.size), list(made.stride)) \
+            or outer != sorted(outer, reverse=True) or not keeps_rows(sizes):
+        return False
+    writers = [sub for each in nodes for sub in each.get_nodes()
+               if any(real.get(dep.name) == name for dep in sub.read_writes.writes)]
+    written = [walk for sub in writers for b, walk in _walks(sub) if real.get(b, b) == name]
+    return bool(written) and all(map(_is_run, written))
+
+
+def _is_run(walk):
+    """Whether what `walk` goes over lies in a run of the tensor."""
+    steps = sorted((step, n) for n, step in walk.axes or () if n != 1)
+    return walk.axes is not None and all(step == math.prod(n for _, n in steps[:d]) for d, (step, _) in enumerate(steps))
+
+
+def _taken_from_slots(kernel):
+    """The buffers the hand-written `kernel` takes from their slots, by its _argument_walks."""
+    return {name for name, walk in _argument_walks(kernel)
+            if walk.offset == 0 and sees_slot(walk, slot_layout(name), whole=True)}
+
+
+def _argument_walks(kernel):
+    """(buffer, Walk) of each argument the hand-written `kernel` may take from its slot, those its Triton function's
+    `scratchpad_args` names: walked by its own sizes, as a template's are."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    if not isinstance(kernel, ir.UserDefinedTritonKernel):
+        return
+    hint, real = V.graph.sizevars.optimization_hint, V.graph.scheduler.mutation_real_name
+    for param in getattr(kernel.get_kernel_and_metadata()[0], "scratchpad_args", ()):
+        if kernel.kwargs.get(param) is None:
             continue
         if next_step is not None and step != next_step:
             return False

@@ -21,7 +21,7 @@ from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_a
 from pytorchsim.frontend.inductor.matmul_window import matmul_of  # noqa: E402
 from pytorchsim.frontend.inductor.memory_space_assignment import (
     Kernel, Machine, Value, Walk, _leaves_a_run, _mask_bounds, _merged, _slot_shapes, assign, is_view, sees_slot)
-from pytorchsim.frontend.inductor.memory_space_assignment import Prefetch, _linear_over
+from pytorchsim.frontend.inductor.memory_space_assignment import Prefetch
 from pytorchsim_triton_compiler.contract.scratchpad import scratchpad_layout
 
 MIB = 1 << 20
@@ -156,10 +156,6 @@ def test_a_repeated_column_group_is_not_a_lane_view():
         indexing_exprs={"index0": row, "index1": column, "index2": 448 * row + column})
     bounds = _mask_bounds(body, "buf", "index2")
 
-def test_a_prologue_only_needs_to_be_linear_within_the_template_axis():
-    assert _linear_over([(8, 1024), (4, 128), (128, 1)], 512)
-    assert _linear_over([(8, 128), (4, 1024), (128, 1)], 128)
-    assert not _linear_over([(8, 128), (4, 1024), (128, 1)], 512)
 
 def test_an_operand_without_all_rows_leaves_the_dots_output_its_lanes():
     """The output of a dot has its 4608 rows over the lanes, also where an operand before it holds 512 of them."""

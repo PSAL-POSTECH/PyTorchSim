@@ -96,6 +96,9 @@ class Value(NamedTuple):
     is_output: bool = False
     is_weight: bool = False
     is_scalar: bool = False
+    @property
+    def size(self):
+        return self.tiled or self.bytes
 
 
 class Allocation:
@@ -883,6 +886,7 @@ def _walks(node):
     its indices; a Walk of no axes for one no such steps say (an index that is no sum of the loops' positions, an
     indirect one but a row chosen once for the whole kernel)."""
     from torch._inductor.loop_body import LoopBody, MemoryUsageType
+    from torch._inductor.scheduler import NopKernelSchedulerNode
     from torch._inductor.virtualized import V
 
     hint = V.graph.sizevars.optimization_hint

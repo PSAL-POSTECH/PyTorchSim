@@ -11,11 +11,12 @@ def install():
     from torch._inductor import config
 
     from pytorchsim.backend import launcher
-    from pytorchsim.frontend.inductor import extern, scheduling, templates, triton_kernels, weight_layout
+    from pytorchsim.frontend.inductor import complex_input, extern, scheduling, templates, triton_kernels, weight_layout
 
     scheduling.install()
     launcher.install()
     extern.install()
+    complex_input.install()
     triton_kernels.install()
     templates.install()
     weight_layout.install()

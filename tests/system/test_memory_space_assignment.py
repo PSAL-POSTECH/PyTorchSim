@@ -14,11 +14,12 @@ import sympy  # noqa: E402
 import torch  # noqa: E402
 from torch._inductor import config as inductor_config
 from torch._inductor.virtualized import V  # noqa: E402
+from torch._subclasses.fake_tensor import FakeTensorMode  # noqa: E402
+from torch.fx.experimental.proxy_tensor import make_fx  # noqa: E402
 
 from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_assignment
 from pytorchsim.frontend.inductor.memory_space_assignment import (
     Kernel, Machine, Value, Walk, _leaves_a_run, _mask_bounds, _merged, _slot_shapes, assign, is_view, sees_slot)
-from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 from pytorchsim.frontend.inductor.memory_space_assignment import Prefetch, _linear_over
 from pytorchsim_triton_compiler.contract.scratchpad import scratchpad_layout
 
@@ -71,6 +72,18 @@ def test_the_largest_weight_is_resident_and_its_reader_finds_it_on_chip():
     vs = [value("x", 1, is_input=True), value("w", 8, is_input=True, is_weight=True), value("o", 1, is_output=True)]
     plan = assign(ks, vs, MACHINE)
     assert plan.cross_program_prefetch == "w" and plan.reads == {0: {"w"}} and not plan.writes, plan
+def test_a_view_stays_behind_a_scale_of_what_it_cannot_sink_into():
+    layouts = sys.modules["pytorchsim.frontend.postgrad.assign_layouts"]
+
+    def scaled(x, total):
+        return (x.view(64, 6) / total * 1.5).view(-1)
+
+    for total, shape in ((lambda x: x.view(64, 6).sum(-1, True), (64, 6)), (lambda x: 3.0, (384,))):
+        with FakeTensorMode():
+            graph = make_fx(lambda x: scaled(x, total(x)))(torch.empty(384)).graph
+        layouts._sink_views(graph)
+        scale, = (n for n in graph.nodes if n.target is torch.ops.aten.mul.Tensor)
+        assert tuple(scale.meta["val"].shape) == shape, graph
 
 
 def test_a_view_of_a_slot_walks_the_last_dimension_from_lane_0():
@@ -219,10 +232,10 @@ def test_rows_a_tile_passes_use_dram():
         assert uses == {("out", memory), ("in", memory)}, (rows, specs)
 
 
-def test_halves_of_rows_swapped_as_a_rotary_embedding_does():
-    def fn(x, w, cos, sin):
-        q = (x @ w).view(1, -1, 8, 128).transpose(1, 2)
-        return apply_rotary_pos_emb(q, q, cos, sin)[0] + 1
+def test_a_product_of_one_matrix_computes_its_operand():
+    """In one kernel, as the last step of a decode's softmax and its product with the values."""
+    def fn(x, w):
+        return torch.ops.torchsim.rows_mm(x.exp(), w)
 
     g = torch.Generator().manual_seed(0)
     for rows, memory in [(1, "scratchpad"), (28, "dram"), (32, "dram")]:

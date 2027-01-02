@@ -163,13 +163,40 @@ def test_cat_5d(device, dim=0):
     cpu_out = torch.cat([x.cpu(), y.cpu()], dim=dim)
     _test_result("cat.5d.dim0", out, cpu_out, rtol=1e-4, atol=1e-4)
 
+def test_cat_mixed_dtype(device):
+    """Parts of different dtypes, read apart by slices, keep the dtype of the cat."""
+    def fn(a, b):
+        joined = torch.cat([a, b], dim=1)
+        head, tail = joined[:, :128], joined[:, 128:]
+        return head * head, tail * 2
+
+    torch.manual_seed(0)
+    a, b = torch.full((8, 128), 300.0, dtype=torch.float16), torch.randn(8, 128)
+    torch._dynamo.reset()
+    for x, expected in zip(torch.compile(dynamic=False)(fn)(a.to(device), b.to(device)), fn(a.float(), b)):
+        assert x.dtype == torch.float32, x.dtype
+        _test_result("cat of mixed dtypes, slices", x, expected, rtol=1e-4, atol=1e-3)
+
+
+def test_cat_mixed_dtype_sum(device):
+    """A sum over such a cat adds its parts in the dtype of the cat: this one's narrow part is past f16."""
+    def fn(a, b):
+        return torch.cat([a, b], dim=1).sum(1)
+
+    torch.manual_seed(0)
+    a, b = torch.full((8, 400), 300.0, dtype=torch.float16), torch.randn(8, 4)
+    torch._dynamo.reset()
+    out = torch.compile(dynamic=False)(fn)(a.to(device), b.to(device))
+    _test_result("cat of mixed dtypes, sum", out, fn(a.float(), b), rtol=1e-4, atol=1e-3)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run cat simulation tests")
     parser.add_argument(
         "--case",
         choices=[
             "default", "out", "4d_dim0", "4d_dim1", "4d_dim2", "4d_dim3", "5d"
-            "three_inputs", "four_inputs", "4d_three_inputs", "all"
+            "three_inputs", "four_inputs", "4d_three_inputs", "mixed_dtype", "all"
         ],
         default="all",
         help="Which cat case to run",
@@ -198,3 +225,6 @@ if __name__ == "__main__":
         test_cat_4d_three_inputs(device)
     if args.case in ("5d", "all"):
         test_cat_5d(device)
+    if args.case in ("mixed_dtype", "all"):
+        test_cat_mixed_dtype(device)
+        test_cat_mixed_dtype_sum(device)

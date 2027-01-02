@@ -9,6 +9,13 @@ def _tile(n, least, most):
     return most if n > most else max(least, 1 << (n - 1).bit_length())
 
 
+def tiled_bytes(sizes, strides, itemsize):
+    """The bytes a v6e tensor takes: its last two dimensions fill tiles of 8 rows by 128 lanes, one alone of 1024, a
+    shorter side the next power of two (the T(8,128), T(2,128), T(1024) and T(128) of its HLO layouts), but no fewer
+    rows than fill a word of 32 bits in each lane."""
+    return tiled_elements(sizes, strides, max(4 // itemsize, 1)) * itemsize
+
+
 def tiled_elements(sizes, strides, word=1):
     """The elements tiled_bytes counts, `word` of them to a word of a lane."""
     dims = [n for _, n in sorted((stride, n) for n, stride in zip(sizes, strides) if n != 1)] or [1]

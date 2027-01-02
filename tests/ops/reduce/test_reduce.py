@@ -67,6 +67,16 @@ def test_reduce_joined(device):
         check_result(f"ReduceJoined {name}", x, expected)
     assert torch._dynamo.utils.counters["inductor"]["npu_reduced_parts"] - before == 4
 
+def test_sum_of_broadcast_by_viewed(device):
+    """A sum of a product whose viewed factor has fewer dimensions than the product."""
+    def fn(v, w):
+        return (v.expand(2, 16, 8, 4) * w.view(8, 4, 16).permute(2, 0, 1)).sum(-3)
+    torch.manual_seed(0)
+    v, w = torch.randn(8, 4), torch.randn(32, 16)
+    torch._dynamo.reset()
+    out = torch.compile(dynamic=False)(fn)(v.to(device), w.to(device))
+    check_result("SumOfBroadcastByViewed", out, fn(v, w))
+
 if __name__ == "__main__":
     import argparse
 
@@ -84,3 +94,4 @@ if __name__ == "__main__":
     test_sum(device)
     test_reduce_gather_bias(device)
     test_reduce_joined(device)
+    test_sum_of_broadcast_by_viewed(device)

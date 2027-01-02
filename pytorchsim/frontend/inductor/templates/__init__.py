@@ -9,7 +9,7 @@ from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.select_algorithm import ExternKernelCaller, add_preprocessing_fn
 
 from pytorchsim import config
-from pytorchsim.frontend.inductor.templates import conv, epilogue_loads, mm, offer, strips_conv2d
+from pytorchsim.frontend.inductor.templates import conv, epilogue_loads, mm, offer, pick_mm, strips_conv2d
 from pytorchsim.frontend.inductor.templates.common import tog_takes_masked_rows
 
 
@@ -44,6 +44,7 @@ def install():
     from torch._inductor import utils
 
     mm.install()
+    pick_mm.install()
     strips_conv2d.install()
     epilogue_loads.install()
     offer.install()

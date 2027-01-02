@@ -13,6 +13,7 @@ from torch._inductor.heuristics.template.triton import BaseConfigHeuristic, MMTe
 from torch._inductor.heuristics.template.triton_addmm import AddMMConfigMixin
 from torch._inductor.kernel.bmm import bmm_template
 from torch._inductor.kernel.mm import mm_template
+from torch._inductor.kernel_inputs import MMKernelInputs
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.utils import sympy_dot
 from torch._inductor.virtualized import V
@@ -91,6 +92,32 @@ class NPUAddmmTemplateConfigHeuristic(AddMMConfigMixin, NPUMMTemplateConfigHeuri
     """addmm and baddbmm: the same tiles with the bias tile counted."""
 
     bias = True
+
+
+class RowsMMKernelInputs(MMKernelInputs):
+    """A rows_mm's, M all the rows of a matrix."""
+
+    def mnk_symbolic(self):
+        _, m, n, k = gemm_of(*(x.get_size() for x in self.nodes()))
+        return m, n, k
+
+
+def gemm_of(a, b):
+    """(matrices, M, N, K) of the product of tensors of sizes `a`, whose rows may have several dimensions, and `b`."""
+    return math.prod(b[:-2]), math.prod(a[len(b) - 2:-1]), b[-1], a[-1]
+
+
+def _in_parts(window, rows, some=None):
+    """The constants of ROWS_MM for a `window` (M, N, K, matrices or None) of a product with (parts, rows of each)
+    `rows`: `some` (parts, rows of each); or whole parts, or rows of one part where the window has fewer."""
+    (m, n, k, matrices), (parts, part) = window, rows
+    taken, each = some or (min(max(m // part, 1), parts), min(m, part))
+    steps = dict(WINDOW_M=taken, WINDOW_R=each, WINDOW_N=n, WINDOW_K=k)
+    blocks = {name.replace("WINDOW", "BLOCK"): next_power_of_2(step) for name, step in steps.items()}
+    blocks["BLOCK_M"] *= blocks["BLOCK_R"]
+    if matrices:
+        steps, blocks = {**steps, "WINDOW_Q": matrices}, {**blocks, "BLOCK_Q": next_power_of_2(matrices)}
+    return {**steps, **blocks, "M": parts * part, "PART_M": part}
 
 
 def reduced_parts(nodes):

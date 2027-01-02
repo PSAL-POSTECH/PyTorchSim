@@ -19,17 +19,19 @@
 from pytorchsim.frontend import GraphModulePasses
 from pytorchsim.frontend.postgrad import should_reinplace_scatter
 from pytorchsim.frontend.postgrad.attention_in_parts import attention_in_parts
+from pytorchsim.frontend.postgrad.assign_layouts import assign_layouts, sort_whole_rows
 from pytorchsim.frontend.postgrad.complex_to_real import complex_to_real
 from pytorchsim.frontend.postgrad.compute_dot_operands import compute_dot_operands
 from pytorchsim.frontend.postgrad.divide_once import divide_once
 from pytorchsim.frontend.postgrad.int8_matmul import int8_matmul
+from pytorchsim.frontend.postgrad.move_conversions import move_conversions
 from pytorchsim.frontend.postgrad.narrow_convolution import narrow_convolution, write_folded
 from pytorchsim.frontend.postgrad.split_int64 import split_int64
 from pytorchsim.frontend.postgrad.strided_pointwise_conv import strided_pointwise_conv
 from pytorchsim.frontend.postgrad.subtract_once import subtract_once
 
 PASSES = GraphModulePasses(
-    __file__, [complex_to_real, divide_once, subtract_once, int8_matmul, narrow_convolution, strided_pointwise_conv, attention_in_parts, split_int64, write_folded, compute_dot_operands],
+    __file__, [complex_to_real, divide_once, subtract_once, move_conversions, int8_matmul, narrow_convolution, strided_pointwise_conv, attention_in_parts, sort_whole_rows, split_int64, assign_layouts, write_folded, compute_dot_operands],
     cleanup=True)
 
 

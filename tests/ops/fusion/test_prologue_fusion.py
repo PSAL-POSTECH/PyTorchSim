@@ -110,6 +110,20 @@ def test_ops_between_two_matmuls(device):
     assert left == 1, f"{left} products are left as summed, not 1"
     check_result("Ops Between Two Matmuls", res, layer(*(x.float() for x in inputs)), rtol=5e-2, atol=5e-2)
 
+def test_product_viewed_as_its_factor(device):
+    """A product a matmul reads in rows of chunks, its factor read in the same by the matmul, by others, or by none."""
+    chunks = lambda x: x.reshape(128, 64, x.shape[-1])
+    beside = lambda k, b, c: chunks(k) @ chunks(k * b).transpose(1, 2)
+    turned = lambda k, b, c: (c.transpose(1, 2) @ chunks(k * b), chunks(k) @ c.transpose(1, 2))
+    alone = lambda k, b, c: c.transpose(1, 2) @ chunks(k * b)
+    torch.manual_seed(0)
+    inputs = [torch.randn(n, dtype=torch.bfloat16) * 0.1 for n in ((8, 1024, 128), (8, 1024, 1), (128, 64, 128))]
+    for layer in (beside, turned, alone):
+        res = torch.compile(dynamic=False)(layer)(*(x.to(device=device) for x in inputs))
+        want = layer(*(x.float() for x in inputs))
+        res, want = (x[0] if isinstance(x, tuple) else x for x in (res, want))
+        check_result("Product Viewed as Its Factor", res, want, rtol=5e-2, atol=5e-2)
+
 if __name__ == "__main__":
     device = torch.device("npu:0")
     test_operand_of_several_matmuls(device)

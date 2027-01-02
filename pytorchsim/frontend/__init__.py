@@ -68,11 +68,17 @@ class GraphPasses(CustomGraphPass):
 
 class GraphModulePasses(GraphPasses, CustomGraphModulePass):
     """GraphPasses in a slot that hands over the GraphModule, as a device's custom pass does; first the values the graph
-    computes twice are made one, as XLA does and AOTAutograd does for training alone."""
+    computes twice are made one, as XLA does and AOTAutograd does for training alone, then `opens` puts the ops of a call
+    in its place: what those compute twice is what XLA's fusion computes in each of its readers, after that."""
+
+    def __init__(self, package_file, passes, opens, cleanup=False):
+        super().__init__(package_file, passes, cleanup)
+        self.opens = opens
 
     def __call__(self, gm):
         _share_constants(gm)
         gm.graph = fx_graph_cse(gm.graph)
+        self.opens(gm.graph)
         super().__call__(gm.graph)
 
 

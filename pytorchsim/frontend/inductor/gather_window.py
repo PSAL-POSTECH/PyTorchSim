@@ -253,6 +253,34 @@ def _find_loop(pick):
                 (tuple(gathers[1:]), tuple(reads[1:]) if both else (total,)), (end, last) if both else (end,))
 
 
+def loop_of_reduction(total, find=loop_of):
+    """The Loop whose gather the reduction `total`, an FX node, folds, or None; `find` it in a graph that still changes."""
+    node = total.args[0]
+    while not is_row_pick(node):
+        size = node.meta["val"].numel() if _is_computed(node) else 0
+        node = next((x for x in node.all_input_nodes if isinstance(x.meta.get("val"), torch.Tensor)
+                     and x.meta["val"].numel() == size), None)
+        if node is None:
+            return None
+    loop = find(node)
+    return loop if loop is not None and loop.total is total else None
+
+
+def reshapes_in_loop(total):
+    """Whether XLA folds the reduction `total`, an FX node, in a loop over the gather it folds, each trip of which takes
+    the rows it gathered to the shape the reduction reads."""
+    loop = loop_of_reduction(total, _find_loop) if total.target in SUMS else None
+    return loop is not None and loop.rows > 0
+
+
+def made_in_loops(graph):
+    """What XLA's loops over the gathers of `graph`, which still changes, compute behind each gather, but for a fusion
+    with a dot, an operand of it or what it is added to, whose result XLA copies in a kernel of its own."""
+    found = [(pick, loop) for pick in filter(is_row_pick, graph.nodes) if (loop := _find_loop(pick)) and loop.rows]
+    return {n for pick, loop in found for fusion, first, end in zip(loop.fusions, [pick, *loop.ends], loop.ends)
+            if _operands(end, first, loop.total)[2] is None for n in (*fusion, end)}
+
+
 def _picks(node):
     """The gathers, FX nodes that are is_row_pick, that the kernel of scheduler node `node` computes: it loads by an index
     it loaded, as the kernel that only makes the index, of the same FX node, does not."""

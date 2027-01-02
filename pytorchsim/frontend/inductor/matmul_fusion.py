@@ -239,3 +239,15 @@ def takes_product(m, h, i, biased, before, product):
         keys["first"] = first.cycles() + loop - kernel(one + made, both).cycles(first)
     del keys["before"]
     return max(keys, key=lambda name: (keys[name], name != "second"))   # of equals the newer id: a fusion's
+
+
+def joins_a_sum_first(m, k, n, pack=2):
+    """Whether the queue fuses the matmul [m, k] @ [k, n] into the loop that reads it, as its sum with a reduction's
+    result, before it fuses a tensor of its size with `pack` elements a word, as the rounding of that result or the
+    product of the matmul's in f32, which that saves writing and reading."""
+    columns = lanes_last(m, k), lanes_last(n, k), lanes_last(m, n)
+    kernel = lambda *behind: Product(m, k, n, columns, Operand((Read("x"),)), Operand((Read("w"),)),
+                                     Operand(*behind, True), pack, behind != ((), ()))
+    bare, summed = kernel((), ()), kernel((Read("sum", pack),), (("add", 1),))
+    saved = bare.cycles() + _loop_cycles(m, n, (pack, pack), pack) - summed.cycles(bare)
+    return saved > m * n * 8 / pack / 32 * GRANULE_COST

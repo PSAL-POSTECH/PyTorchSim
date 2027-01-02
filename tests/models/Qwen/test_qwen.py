@@ -32,6 +32,9 @@ WHAT EACH VERSION ADDS, and why it needs its own preset:
              ``norm_topk_prob`` True.  The counterpart to 2-moe -- the pair is
              what makes the shared-expert path a tested difference rather than
              an assumed one.
+  * 3-moe-235b  Qwen3-235B-A22B: 3-moe's block at twice its widths, each KV
+             head repeated 16 times.  Its layer alone is 5 GB in bfloat16: run
+             it with ``--part layer``.
 
 WHAT IS ABSENT, and what was measured about each rather than assumed:
 
@@ -119,6 +122,13 @@ _PRESETS = {
                   rope_theta=1000000.0, rms_norm_eps=1e-6, tie_word_embeddings=False,
                   moe_intermediate_size=768, num_experts=128, num_experts_per_tok=8, norm_topk_prob=True,
                   decoder_sparse_step=1, mlp_only_layers=[]),
+
+    # Qwen/Qwen3-235B-A22B: 64 x 128 = 8192 against 4096 hidden, n_rep = 16.
+    "3-moe-235b": dict(family="qwen3_moe", vocab_size=151936, hidden_size=4096, intermediate_size=12288,
+                       num_attention_heads=64, num_key_value_heads=4, head_dim=128, max_position_embeddings=40960,
+                       rope_theta=1000000.0, rms_norm_eps=1e-6, tie_word_embeddings=False,
+                       moe_intermediate_size=1536, num_experts=128, num_experts_per_tok=8, norm_topk_prob=True,
+                       decoder_sparse_step=1, mlp_only_layers=[]),
 }
 
 # (rtol, atol) per dtype; the bf16 atol is 3x the worst bf16 eager-vs-Inductor CPU diff at S = 128.
@@ -251,7 +261,7 @@ def _assert_character(preset, cfg, model):
         assert cfg.hidden_size == 4096 and head_dim == 128 and cfg.intermediate_size == 12288, \
             "3-8b preset must run at the real Qwen3-8B width"
 
-    if preset in ("3-0.6b", "3-moe"):
+    if preset in ("3-0.6b", "3-moe", "3-moe-235b"):
         assert cfg.num_attention_heads * head_dim != cfg.hidden_size, \
             ("this preset exists to decouple head_dim from hidden_size; "
              f"heads*head_dim == hidden ({cfg.hidden_size}) means it proves nothing new")
@@ -380,6 +390,7 @@ def run_qwen(
 # What the gate therefore does NOT hold, and a command holds instead:
 #   --preset 2.5-7b   n_rep=7 at the real 7B width
 #   --preset 3-moe    Qwen3-MoE's no-shared-expert block
+#   --preset 3-moe-235b --part layer    the same block at the 235B's widths
 #   --preset 3-0.6b   head_dim decoupled from hidden_size
 # Adding them would lengthen the entry for coverage that moves with the same
 # block the gate already runs.

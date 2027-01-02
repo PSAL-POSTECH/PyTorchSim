@@ -18,6 +18,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode  # noqa: E402
 from torch.fx.experimental.proxy_tensor import make_fx  # noqa: E402
 
 from pytorchsim.frontend.inductor import backend_options, kernel, memory_space_assignment
+from pytorchsim.frontend.inductor.matmul_window import matmul_of  # noqa: E402
 from pytorchsim.frontend.inductor.memory_space_assignment import (
     Kernel, Machine, Value, Walk, _leaves_a_run, _mask_bounds, _merged, _slot_shapes, assign, is_view, sees_slot)
 from pytorchsim.frontend.inductor.memory_space_assignment import Prefetch, _linear_over
@@ -160,6 +161,22 @@ def test_a_prologue_only_needs_to_be_linear_within_the_template_axis():
     assert _linear_over([(8, 128), (4, 1024), (128, 1)], 128)
     assert not _linear_over([(8, 128), (4, 1024), (128, 1)], 512)
 
+def test_an_operand_without_all_rows_leaves_the_dots_output_its_lanes():
+    """The output of a dot has its 4608 rows over the lanes, also where an operand before it holds 512 of them."""
+    slots = {"rows": ([512, 3072], [3072, 1], False), "out": ([3072, 4608], [1, 3072], True),
+             "weights": ([3072, 4608], [4608, 1], False)}
+    sides = {"mk": ([("rows", True, True, True, False, False)], []), "mn": ([], []),
+             "kn": ([("weights", False, True, True, True, False)], [])}
+    graph = SimpleNamespace(
+        get_dtype=lambda name: torch.bfloat16, get_numel=lambda name: 3072 * 4608,
+        sizevars=SimpleNamespace(optimization_hint=lambda n: n), scheduler=SimpleNamespace(mutation_real_name={}))
+    made = SimpleNamespace(
+        read_writes=SimpleNamespace(writes=[]), is_template=lambda: False, is_reduction=lambda: False)
+    walks = [("rows", Walk([(512, 3072), (3072, 1)])), ("out", Walk([(4608, 3072), (3072, 1)]))]
+    with V.set_graph_handler(graph), mock.patch.multiple(
+            memory_space_assignment, template_sides=lambda *_: (sides, [("out", True)]),
+            _kernel_walks=lambda *_: iter(walks), shape_in=lambda name, on_chip: slots[name]):
+        assert matmul_of(None, 4608, 3072, 3072, nodes=[made]).lanes == "kkm"
 
 def _compile(fn, *inputs):
     """The compiled result of `fn` on the npu and the specs of its final schedule's kernels."""

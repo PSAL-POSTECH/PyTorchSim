@@ -31,3 +31,28 @@ def _in_tiles(dims, word):
     """The elements in the tiles of a tensor of `dims`, the innermost first."""
     rows = dims[1] if len(dims) > 1 else 1
     return _up(dims[0], 128) * _up(rows, _tile(rows, word, 8)) * math.prod(dims[2:])
+
+
+def slice_bytes(sizes, strides, itemsize):
+    """The bytes XLA counts of a slice: tiled_bytes', but a dimension it takes one index of stays one of its tiles', as in
+    bf16[1024,128,32,1]{0,3,2,1:T(2,128)(2,1)}, the first elements of 32 pairs."""
+    word = max(4 // itemsize, 1)
+    return (_in_tiles([n for _, n in sorted(zip(strides, sizes))], word) if len(sizes) > 1
+            else tiled_elements(sizes, strides, word)) * itemsize
+
+
+def picked_bytes(rows, sizes, strides, at, itemsize):
+    """The bytes XLA counts of a table whose dimension `at` an index picks `rows`, a list of sizes, of: the result's, in
+    whole tiles, and where a tile holds several rows of the table one of 8 rows for each. None for picked elements."""
+    order = [d for _, d in sorted((stride, d) for d, stride in enumerate(strides) if sizes[d] != 1)]
+    place = order.index(at)
+    if not place:
+        return None
+    result = [*(sizes[d] for d in order[:place]), *reversed(rows), *(sizes[d] for d in order[place + 1:])]
+    return tiled_bytes(result, range(1, len(result) + 1), itemsize) * (8 if place == 1 else 1)
+
+
+def element_bytes(sizes, itemsize):
+    """The bytes XLA counts of a table of which an index picks, or writes, each element of a tensor of `sizes`: a tile
+    of 8 by 128 for each, those that pad the tensor too."""
+    return tiled_bytes(sizes, range(len(sizes), 0, -1), itemsize) * 1024

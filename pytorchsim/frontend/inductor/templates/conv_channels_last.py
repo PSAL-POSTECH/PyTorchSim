@@ -314,21 +314,20 @@ def tap_tiles(c, out, kh, kw, size):
     oh, strips, oc = out
     if kh * kw + 1 > MAX_LOADS:
         return []
-    bw, priced = next_power_of_2(ow), []
-    for rows in dict.fromkeys((kh, 1)):
-        taps, dots = next_power_of_2(rows * kw), kh // rows
-        for bh in (1 << i for i in range(next_power_of_2(oh).bit_length())):
-            m = bh * bw
-            for bn in _channel_blocks(oc, lanes):
-                tiles = [*[(taps * c, bn, size), (m, taps * c, size)] * dots, (m, bn, 4), (m, bn, size),
-                         *[(m, 1, 4)] * INDEX_VECTORS, *[(m, bn, 4)] * NORM_VECTORS, (m, bn, size)]
-                if (m < max(MIN_ROWS, min(lanes, next_power_of_2(oh) * bw)) or not fits_scratchpad(tiles)
-                        or taps * c * max(m, bn) > TRITON_MAX_TENSOR_NUMEL):
-                    continue
-                down, across = _cdiv(oh, bh), _cdiv(oc, bn)
-                priced.append((((across * m * down + down * bn * across) * kh * kw * c, dots), dict(
-                    BLOCK_H=bh, BLOCK_W=bw, BLOCK_M=m, BLOCK_N=bn, SLOT=c, ROWS=rows, LAST_ROWS=rows, TAPS=taps,
-                    INNER_FROM=0, INNER_TO=ow, BORDER=0, BORDER_BLOCK=0)))
+    slot, priced = max(next_power_of_2(c), lanes), []
+    bs, k = next_power_of_2(strips), ceildiv(c, lanes) * lanes
+    width = lanes * int(config.CONFIG_MACHINE.cp.get("tpu_mxu_registers", 1))
+    for bh in (1 << i for i in range(next_power_of_2(oh).bit_length())):
+        m, down = bs * bh * sublanes, ceildiv(oh, bh)
+        for bn in _channel_blocks(oc, lanes):
+            tiles = [*[(k, bn, size), (m, k, size)] * min(kh * kw, 2), (m, bn, 4), (m, bn, size),
+                     *[(m, 1, 4)] * INDEX_VECTORS, *[(m, bn, 4)] * NORM_VECTORS, (m, bn, size)]
+            if (m < min(lanes, next_power_of_2(oh) * bs * sublanes) or not fits_scratchpad(tiles)
+                    or slot * max(m, bn) > TRITON_MAX_TENSOR_NUMEL):
+                continue
+            across = ceildiv(oc, bn)
+            priced.append(((across * ceildiv(bn, width) * (oh * strips * sublanes + down * k), down * across, m), dict(
+                BLOCK_H=bh, BLOCK_S=bs, BLOCK_M=m, BLOCK_N=bn, SLOT=slot, STRIPS=strips, TILES_H=down, BORDER=0)))
     return [tile for _, tile in sorted(priced, key=lambda p: p[0])]
 
 
@@ -377,7 +376,3 @@ def _channel_blocks(channels, lanes):
 def _ints(values):
     """`values` as ints; a TypeError for one that is symbolic."""
     return [int(v) for v in values]
-
-
-def _cdiv(a, b):
-    return -(-a // b)

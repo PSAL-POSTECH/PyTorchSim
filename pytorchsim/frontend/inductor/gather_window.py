@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import torch
 from torch._inductor.loop_body import LoopBody, MemoryUsageType
-from torch._inductor.runtime.runtime_utils import ceildiv, last_power_of_2, next_power_of_2
+from torch._inductor.runtime.runtime_utils import ceildiv, next_power_of_2
 from torch._inductor.virtualized import V
 from triton._utils import TRITON_MAX_TENSOR_NUMEL
 
@@ -115,6 +115,13 @@ def _bytes(node):
 
 def _is_view(node):
     return getattr(node.target, "is_view", False)
+
+
+def viewed(node):
+    """What `node` is a view of, through every view, or itself."""
+    while _is_view(node):
+        node = node.args[0]
+    return node
 
 
 def _is_computed(node):
@@ -253,6 +260,24 @@ def _find_loop(pick):
                 (tuple(gathers[1:]), tuple(reads[1:]) if both else (total,)), (end, last) if both else (end,))
 
 
+def held_by(pick):
+    """What XLA's loop over the gather `pick` holds in the scratchpad for all its trips, a copy made first
+    (*_vmem_stage): the table it gathers from and a matrix its dot multiplies by, where they stay there (_is_held), and
+    a mask of its rows; {what is read of each: its readers}."""
+    loop, held = loop_of(pick), {}
+    if loop is None or not loop.rows:
+        return held
+    found = {pick.args[0]: [(pick, pick.args[0])]}
+    for first, end in zip([pick, *loop.ends], loop.ends):
+        by_rows, whole, _ = _operands(end, first, loop.total)
+        masks = {x: reads for x, reads in by_rows.items() if x.meta["val"].dtype == torch.bool}
+        for x, reads in (*whole.items(), *masks.items()):
+            found.setdefault(x, []).extend(reads)
+    for reader, read in (pair for x, reads in found.items() if _is_held(_bytes(x)) for pair in reads):
+        held.setdefault(read, []).append(reader)
+    return held
+
+
 def loop_of_reduction(total, find=loop_of):
     """The Loop whose gather the reduction `total`, an FX node, folds, or None; `find` it in a graph that still changes."""
     node = total.args[0]
@@ -293,6 +318,105 @@ def loops(node):
     return [loop for loop in map(loop_of, _picks(node)) if loop is not None]
 
 
+def gathered_in_loops(node):
+    """The bytes of each gather that the kernel of scheduler node `node` computes in a loop."""
+    return [_bytes(pick) for pick in _picks(node) if (loop := loop_of(pick)) is not None and loop.rows]
+
+
+def trip_bytes(node):
+    """(The bytes that the loops in which the kernel of scheduler node `node` gathers hold on chip for a trip, the indices
+    of its rows and those rows, their picks padded to the sublanes where a reduction reads them; those rows alone)."""
+    held = gathered = 0
+    for pick in _picks(node):
+        if (loop := loop_of(pick)) is not None and loop.rows:
+            rows = _bytes(pick) * loop.rows // loop.outer
+            picks = ceildiv(loop.picks, SUBLANES) * SUBLANES if loop.picks > 1 else 1
+            held += loop.rows * loop.picks * INDEX_BYTES + rows * picks // loop.picks
+            gathered += rows
+    return held, gathered
+
+
+def rows_in_loop(node):
+    """The rows a trip of the loop that the kernel of scheduler node `node`, which reads a reduction, runs in, or 0."""
+    return next((loop.rows for loop in loops(node) if loop.with_reader), 0)
+
+
+def goes_through(node, name):
+    """Whether the kernel of scheduler node `node` runs in a loop over the rows of the buffer `name`: XLA's loops slice
+    what they read, and update what they leave, in HBM."""
+    return any(loop.rows for loop in loops(node)) and _real(name) in read_by_rows(node) | {
+        _real(made) for made in node.get_buffer_names()}
+
+
+def _real(name):
+    """The buffer `name` is a later state of, or `name`."""
+    return V.graph.scheduler.mutation_real_name.get(name, name)
+
+
+def read_by_rows(node):
+    """The buffers of which a loop over the rows that the kernel of scheduler node `node` makes reads a few rows a trip:
+    those its parts read along their first axis, but no matrix that a dot multiplies by, nor what computes one."""
+    rows, held = set(), set()
+    for sub in reversed(node.get_nodes()):
+        if isinstance(body := getattr(sub, "_body", None), LoopBody):
+            first = next((v for v, n in zip(body.iter_vars, body.sizes[0]) if n != 1), None)
+            loads = {(load.buffer_name, body.indexing_exprs[load.index_name]) for load in body.memory_usage[
+                MemoryUsageType.LOAD]}
+            if held.isdisjoint(sub.get_buffer_names()):
+                rows |= {name for name, index in loads if first in index.free_symbols}
+            else:
+                held |= {name for name, _ in loads}
+        elif sub.is_template():
+            a, b = (x.get_name() for x in sub.node.inputs[:2])
+            rows.add(a)
+            held.add(b)
+    return {_real(name) for name in rows - held if staged_from(name) is None}
+
+
+def visited(node, place):
+    """The buffers the kernel of scheduler node `node`, which runs in a loop, reads in the order XLA visits them: back
+    from its last part, through what the kernel makes itself first, a dot's operands in their order, others as they are
+    made (`place`); the indices of the rows and the table last."""
+    from pytorchsim.frontend.inductor import memory_space_assignment
+
+    parts = node.get_nodes()
+    makers = {name: sub for sub in parts for name in sub.get_buffer_names()}
+    read, rows, tables, done = [], set(), set(), set()
+
+    def visit(sub):
+        if sub in done:
+            return
+        done.add(sub)
+        names = sorted({dep.name for dep in sub.read_writes.reads}, key=lambda name: (name not in makers, place(name)))
+        if sub.is_template():
+            operands = [x.get_name() for x in sub.node.inputs]
+            names.sort(key=lambda name: operands.index(name) if name in operands else len(operands))
+        for name in names:
+            if makers.get(name, sub) is sub:
+                read.append(name)
+            else:
+                visit(makers[name])
+        if indices := _indices_of(sub).intersection(names):
+            rows.update(indices)
+            tables.update(memory_space_assignment.gathered_from(sub))
+
+    for sub in reversed(parts):
+        visit(sub)
+    return [*dict.fromkeys(sorted(read, key=lambda name: (name in rows) + 2 * (name in tables)))]
+
+
+def _indices_of(sub):
+    """The buffers a loop loads the indices of its other accesses from."""
+    body = getattr(sub, "_body", None)
+    left = [n for n in body.get_nodes() if str(n.target).startswith("set_indirect")] if isinstance(body, LoopBody) else []
+    found = set()
+    while left:
+        n = left.pop()
+        found |= {n.args[1]} if n.target == "load" else set()
+        left += n.all_input_nodes if n.target != "load" else []
+    return found
+
+
 def staged_from(name):
     """What the kernel that makes the buffer `name`, a copy a loop holds, reads; None for another buffer."""
     made = V.graph.name_to_buffer.get(name)
@@ -300,6 +424,37 @@ def staged_from(name):
     if node is None or STAGED not in node.meta:
         return None
     return {dep.name for dep in made.get_read_writes().reads}
+
+
+def run_in_loops(nodes):
+    """{scheduler node of `nodes`, in the graph's order: the loops its kernel runs in}. A fusion's kernel is the first
+    that computes a part of it."""
+    origins = {node: _origins(node) for node in nodes}
+    found = {id(loop): loop for node in nodes for loop in map(loop_of, filter(is_row_pick, origins[node]))
+             if loop is not None and loop.rows}
+    kernels = {}
+    for loop in found.values():
+        for fusion in loop.fusions:
+            node = next((node for node in nodes if not origins[node].isdisjoint(fusion)), None)
+            if node is not None:
+                kernels.setdefault(node, []).append(loop)
+    return kernels
+
+
+def copied(nodes):
+    """{scheduler node of `nodes` whose kernel runs in a loop: (the buffers it takes a few rows a trip, those held)}."""
+    out = {}
+    for node in run_in_loops(nodes):
+        reads = sorted({dep.name for dep in node.read_writes.reads})
+        by_rows = read_by_rows(node)
+        parts = [name for name in reads if _real(name) in by_rows]
+        out[node] = parts, [name for name in reads if staged_from(name) is not None]
+    return out
+
+
+def _origins(node):
+    """The FX nodes that the kernel of scheduler node `node` computes something of."""
+    return {o for sub in node.get_nodes() if sub.node is not None for o in sub.node.get_origins()}
 
 
 def _axes_of(body, sizes, axes):
@@ -347,6 +502,6 @@ def plans(features, lengths):
             outer = picking[0]
             tile = next((loop.rows for loop in loops(sub) if loop.rows and loop.outer == lengths[outer]), whole[outer])
             most = TRITON_MAX_TENSOR_NUMEL * whole[outer] // math.prod(whole.values())
-            tile = last_power_of_2(min(tile, most))
+            tile = min(tile, most)  # the loop steps by the exact rows, in a block of the next power of two
             return [{**whole, outer: tile >> i} for i in range(3) if tile >> i]
     return []

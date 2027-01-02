@@ -8,6 +8,7 @@ import itertools
 import math
 import operator
 import sys
+import unittest.mock
 import weakref
 
 import sympy
@@ -80,6 +81,9 @@ MATMULS = frozenset((torch.ops.aten.mm.default, torch.ops.aten.mm.dtype, torch.o
 MOVES = memory_space_assignment.FREE_OPS | {"where", "ge", "gt", "le", "lt", "and_", "logical_and", "bitwise_and"}
 
 TILE_AXES = 4
+"""The most axes a Triton tile of a loop kernel has."""
+
+
 def is_whole_tiles(x, whole):
     """Whether the slice `x` is the first elements of `whole` and fills as many tiles on the v6e: XLA makes
     a bitcast of it, no kernel."""
@@ -210,18 +214,29 @@ def _most_elements(lengths):
 def blocks(lengths, lane, lanes, halve=True):
     """{prefix: block} of the axes `lengths`, outermost first, as PTB places them: the axes inside the lane axis (the
     outermost of length above one; those outside it 1) filled innermost-out within one lane's `lane` elements, a
-    power of two over each or the largest left, which it loops over; the lane axis over `lanes` with what is left."""
-    prefixes = list(lengths)
+    power of two over each or the largest left, which it loops over; the lane axis over `lanes` with what is left.
+    Where that does not divide the lane axis, `halve` halves the pointwise axes inside instead, outermost first, until
+    it is whole: PTB cuts a whole block to the axis's length, and computes the end of a last block in vain."""
+    prefixes, most = list(lengths), _most_elements(lengths)
     at = next((i for i, p in enumerate(prefixes) if lengths[p] != 1), 0)
-    out, budget = {}, max(min(lane, TRITON_MAX_TENSOR_NUMEL), 1)
+    out, budget = {}, max(min(lane, most), 1)
     for prefix in reversed(prefixes[at + 1:]):
         n = lengths[prefix]
         out[prefix] = min(next_power_of_2(n) if isinstance(n, int) else budget, last_power_of_2(budget))
         budget //= out[prefix]
     inner = math.prod(out.values())
-    room = max(min(lane // inner * lanes, TRITON_MAX_TENSOR_NUMEL // inner), 1)
+    room = max(min(lane // inner * lanes, most // inner), 1)
     n = lengths[prefixes[at]]
     out[prefixes[at]] = min(next_power_of_2(n) if isinstance(n, int) else room, last_power_of_2(room))
+    if halve and isinstance(n, int) and n % out[prefixes[at]]:
+        short, cut = next_power_of_2(n) // out[prefixes[at]], {}
+        for prefix in prefixes[at + 1:]:
+            if not prefix_is_reduction(prefix) and lengths[prefix] == out[prefix]:
+                cut[prefix] = min(short, out[prefix])
+                short //= cut[prefix]
+        if short == 1:
+            out = {p: b // cut.get(p, 1) for p, b in out.items()}
+            out[prefixes[at]] = next_power_of_2(n)
     return {**dict.fromkeys(prefixes[:at], 1), **out}
 
 
@@ -230,18 +245,20 @@ def minor_axis(nodes, lengths, lanes, slots=()):
     the dimension over the lanes of the widest read, where that is one of `slots`, else the one the read steps by least
     in memory (row-major, a reduced axis no exception), of at least lanes / 4 elements; or None."""
     axes = [p for p, n in lengths.items() if n != 1]
-    widest, minor = 0, None
+    widest, minor, real = 0, None, V.graph.scheduler.mutation_real_name
     for body in (n._body.merge_loops() for n in nodes):
         loops = [(v, n) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns) if n != 1]
         if [n for _, n in loops] != [lengths[p] for p in axes] or not all(isinstance(lengths[p], int) for p in axes):
             continue
-        for index in body.get_read_exprs():
-            strides = V.graph.sizevars.stride_vars(index, [v for v, _ in loops])
+        for entry in body.memory_usage[MemoryUsageType.LOAD]:
+            name = real.get(entry.buffer_name, entry.buffer_name)
+            strides = V.graph.sizevars.stride_vars(body.indexing_exprs[entry.index_name], [v for v, _ in loops])
             read = [(s, p) for s, p in zip(strides, axes) if s != 0]
             width = math.prod(lengths[p] for _, p in read)
             if width > widest and all(s.is_Integer for s, _ in read):
-                widest = width
-                minor = next((p for _, p in sorted(read) if lengths[p] * 4 >= lanes), None)
+                at, widest = memory_space_assignment.slot_layout(name) if name in slots else None, width
+                over = [p for s, p in read if at and (s, lengths[p]) == (at.step, at.columns)]
+                minor = next((p for p in over or [p for _, p in sorted(read)] if lengths[p] * 4 >= lanes), None)
     return minor
 
 
@@ -250,7 +267,7 @@ def minor_blocks(lengths, minor, lane, lanes):
     partials are folded once), any other axis one element a lane; every other axis innermost-out within one lane; then
     what is left to `minor`."""
     whole = next_power_of_2(lengths[minor])
-    room = last_power_of_2(max(min(lane * lanes, TRITON_MAX_TENSOR_NUMEL), 1))
+    room = last_power_of_2(max(min(lane * lanes, _most_elements(lengths)), 1))
     out = {minor: min(whole, room if prefix_is_reduction(minor) else lanes)}
     budget = max(min(lane * lanes // max(out[minor], lanes), room // out[minor]), 1)
     for prefix in reversed([p for p in lengths if p != minor]):
@@ -531,13 +548,15 @@ class NpuScheduling(TritonScheduling):
         return int(not node2.is_template())
 
     def _converts_reduction(self, node):
-        """Whether node's whole body is one load of a reduction's result, its to_dtype and one store."""
+        """Whether node's whole body is one load of a reduction's result, its to_dtype or its logical_not, by which
+        Inductor writes an all as an any, and one store."""
         if type(node) is not SchedulerNode or node.is_template() or node.is_reduction():
             return False
         body = node._body
         loads = body.memory_usage[MemoryUsageType.LOAD]
         if not (len(loads) == 1 and len(body.memory_usage[MemoryUsageType.STORE]) == 1 and len(body.submodules) == 1
-                and body.has_op("to_dtype") and body.root_block.contains_only_ops(("load", "to_dtype", "store"))):
+                and (body.has_op("to_dtype") or body.has_op("logical_not"))
+                and body.root_block.contains_only_ops(("load", "to_dtype", "logical_not", "store"))):
             return False
         source = self.scheduler.name_to_buf.get(loads[0].buffer_name)
         return source is not None and _is_reduction(source.defining_op)
@@ -553,10 +572,28 @@ class NpuScheduling(TritonScheduling):
         used = made.inner_fn_opcount().used_ops
         return not FREE_OPS.issuperset(used) if broadcast else not EXPENSIVE_OPS.isdisjoint(used)
 
-    def _codegen_single_template(self, kernel, *args, **kwargs):
-        """Upstream's, the kernel's triton_meta preset so PTB's options join it when its decorator renders."""
-        kernel.triton_meta = TemplateMeta(kernel)
-        return super()._codegen_single_template(kernel, *args, **kwargs)
+    def codegen_template(self, template_node, epilogue_nodes, prologue_nodes, **kwargs):
+        """Upstream's; the kernel of two matmuls is the last one's, what makes its A no prologue of it: the loops that
+        compute a tensor either reads are, and the rest goes with its epilogue (NpuTemplateKernel tells them apart)."""
+        inner, outer = memory_space_assignment.made_inside([*prologue_nodes, template_node, *epilogue_nodes])
+        if inner:
+            first, last = (next(i for i, n in enumerate(nodes) if n.is_template()) for nodes in (inner, outer))
+            template_node, prologue_nodes = outer[last], [*inner[:first], *outer[:last]]
+            epilogue_nodes = [*inner[first:], *outer[last + 1:]]
+        return super().codegen_template(template_node, epilogue_nodes, prologue_nodes, **kwargs)
+
+    def _codegen_single_template(self, kernel, render, template_node, epilogue_nodes, prologue_nodes, **kwargs):
+        """Upstream's, at a tile that fits what is fused, and the kernel's triton_meta preset so PTB's options join it
+        when its decorator renders. A kernel of two matmuls reads the tensors of both."""
+        node = V.graph.scheduler.current_node
+        matmuls = [template_node, *(n for n in epilogue_nodes if n.is_template())]
+        render = chained_mm.fit(kernel, node) if len(matmuls) > 1 else mm.fit(kernel, render, node)
+        kernel.triton_meta = TemplateMeta(
+            kernel, {name for n in epilogue_nodes for made in n.get_outputs() for name in made.get_mutations()})
+        read = set().union(*(n.used_buffer_names() for n in matmuls))
+        with unittest.mock.patch.object(template_node, "used_buffer_names", lambda: read):
+            return super()._codegen_single_template(
+                kernel, render, template_node, epilogue_nodes, prologue_nodes, **kwargs)
 
     def create_kernel_choices(self, kernel_features, kernel_args, kernel_kwargs):
         """One kernel, planned here as a fixed config: its pointwise axes split over the cores, and XLA's window
@@ -567,6 +604,7 @@ class NpuScheduling(TritonScheduling):
         lengths = {p: max(int(n), 1) if isinstance(n, (int, sympy.Integer)) else n
                    for p, n in kernel_args[0].items()
                    if kernel_features.is_reduction() or not prefix_is_reduction(p)}
+        lengths = self._loops_apart(kernel_features, lengths)
         cores = DeviceProperties.create(V.graph.get_current_device_or_throw()).multi_processor_count
         self.kernel_type.apply_feature_required_overrides(kernel_features, kernel_kwargs)
         cut = split({p: n for p, n in lengths.items() if not prefix_is_reduction(p)}, cores)
@@ -582,13 +620,25 @@ class NpuScheduling(TritonScheduling):
             kwargs = {**kernel_kwargs, "npu_split": npu_split, "npu_steps": steps, "npu_past": past}
             if kernel_features.is_reduction():
                 persistent = kwargs.setdefault("override_persistent_reduction", all(
-                    isinstance(n, int) and block[p] >= n for p, n in lengths.items() if prefix_is_reduction(p)))
+                    isinstance(n, int) and steps[p] >= n
+                    for p, n in lengths.items() if prefix_is_reduction(p)))
                 if persistent:
                     block = {p: b for p, b in block.items() if not prefix_is_reduction(p)}
             kwargs["fixed_config"] = FixedTritonConfig({f"{p.upper()}BLOCK": b for p, b in block.items()})
-            kernels += super().create_kernel_choices(kernel_features, kernel_args, kwargs)
+            tiling = {p: sympy.sympify(n) for p, n in lengths.items()}
+            kernels += super().create_kernel_choices(kernel_features, [tiling, *kernel_args[1:]], kwargs)
         kernels[0].smaller = kernels[1:]
         return kernels[:1]
+
+    def _loops_apart(self, features, lengths):
+        """The kernel axes `lengths`, or, where a loop of the kernel has one more than upstream makes axes and the others
+        go over the same, an axis for each of its loops."""
+        nodes = [] if features.is_reduction() else [*features.scheduler_nodes()]
+        most = max((n.get_ranges()[0] for n in nodes), key=len, default=())
+        if len(most) != TILE_AXES or not all(isinstance(size, (int, sympy.Integer)) for size in most) or not all(
+                self.kernel_type.is_compatible(most, n.get_ranges()) for n in nodes):
+            return lengths
+        return dict(zip("wzyx", map(int, most)))
 
     @staticmethod
     def _windows(features, lengths):
@@ -2148,6 +2198,23 @@ def _install_halves():
         return read
 
     GraphLowering.placeholder = placeholder
+
+
+def picks_a_row(buffer):
+    """Whether `buffer` holds only what one index of the last dimension of a tensor of pairs picks, or an op makes of each
+    element of that alone: XLA keeps that dimension, the rows of its tiles, with a size of 1."""
+    made = getattr(buffer, "origin_node", None)
+    rank = len(buffer.get_size()) if made is not None else 0
+    while made is not None and len(made.all_input_nodes) == 1 and (
+            made.target is torch.ops.aten.unsqueeze.default and rank < made.meta["val"].dim() or
+            made.target in (torch.ops.torchsim.made_once.default, torch.ops.aten.slice.Tensor,
+                            torch.ops.aten.permute.default, torch.ops.aten.clone.default)
+            or torch.Tag.pointwise in getattr(made.target, "tags", ())):
+        made = made.all_input_nodes[0]
+    if made is None or made.target is not torch.ops.aten.select.int:
+        return False
+    source, dim = made.args[0].meta["val"], made.args[1]
+    return dim % source.dim() == source.dim() - 1 and source.shape[-1] == 2 and source.dim() > 1
 
 
 

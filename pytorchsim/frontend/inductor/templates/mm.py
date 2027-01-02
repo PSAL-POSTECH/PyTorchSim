@@ -1,35 +1,41 @@
 """The config mm, bmm, addmm and baddbmm templates are offered on npu: this machine's first of gemm_tiles, none when no
 tile is a legal block. Registered with Inductor's template heuristics; `fit` settles the tile at codegen."""
 
+import functools
 import itertools
 import logging
 import math
 
 import sympy
+import torch
 from torch._inductor import ir
+from torch._inductor.dependencies import MemoryDep, extract_read_writes
 from torch._inductor.heuristics.template.registry import register_template_heuristic
 from torch._inductor.heuristics.template.triton import BaseConfigHeuristic, MMTemplateConfigMixin
 from torch._inductor.heuristics.template.triton_addmm import AddMMConfigMixin
 from torch._inductor.kernel.bmm import bmm_template
 from torch._inductor.kernel.mm import mm_template
+from torch._inductor.kernel.mm_common import mm_args, use_native_matmul
 from torch._inductor.kernel_inputs import MMKernelInputs
+from torch._inductor.lowering import user_lowerings
 from torch._inductor.runtime.runtime_utils import next_power_of_2
-from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate
-from torch._inductor.utils import sympy_dot
+from torch._inductor.select_algorithm import SymbolicGridFn, TritonTemplate, autotune_select_algorithm
+from torch._inductor.utils import ModularIndexing, sympy_dot
 from torch._inductor.virtualized import V
+from torch.utils._sympy.functions import FloorDiv
 
 from pytorchsim import config
 from pytorchsim.frontend.decomposition.matmul import folded
 from pytorchsim.frontend.decomposition.softmax import reads_rows
-from pytorchsim.frontend.inductor import memory_space_assignment
-from pytorchsim.frontend.inductor.gemm_tiles import batches_a_tile, fitting_tiles, gemm_tiles
-from pytorchsim.frontend.inductor.matmul_window import Load, Matmul, Side
-from pytorchsim.frontend.postgrad.assign_layouts import ORDERS, VIEWS
+from pytorchsim.frontend.inductor import gather_window, memory_space_assignment
+from pytorchsim.frontend.inductor.gemm_tiles import batches_a_tile, fits, fitting_tiles, gemm_tiles
+from pytorchsim.frontend.inductor.kernel import NpuTemplateKernel
+from pytorchsim.frontend.inductor.matmul_window import Load, Matmul, Side, matmul_of, window_bytes
+from pytorchsim.frontend.postgrad.assign_layouts import ORDERS, VIEWS, stored_order
 from pytorchsim.frontend.postgrad.compute_dot_operands import DOT_OPERANDS
-from torch._inductor.runtime.runtime_utils import ceildiv
-from pytorchsim.frontend.inductor.backend_options import options, tensor_arg
 
 log = logging.getLogger(__name__)
+logger = config.setup_logger()
 
 BATCHED_BMM = r"""
 {{def_kernel("A", "B")}}
@@ -413,6 +419,9 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
     """mm and bmm: the tile of this machine for operands where the scratchpad will have them."""
 
     bias = False
+    a_on_chip = False
+    batch = 1
+
     def _get_template_configs_impl(self, kernel_inputs, op_name, **kwargs):
         """Upstream's, for the tiles of a GEMM whose A is where memory_space_assignment will have it: one another kernel
         makes, of no more bytes than the scratchpad gives a graph, is on chip; an input of the graph is read from DRAM."""
@@ -442,27 +451,23 @@ class NPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, BaseConfigHeuristic):
 
         return configs
 
-    def get_extra_kwargs(self, kernel_inputs, op_name):
-        """Upstream's, and with several tiles the options a choice is compiled and timed with before its final
-        kernel exists: the inputs' and output's spans, and the largest grid of the tiles (the final kernel's own
-        options replace them)."""
-        kwargs = super().get_extra_kwargs(kernel_inputs, op_name)
-        hint = V.graph.sizevars.optimization_hint
-        m, n, k = [int(hint(s)) for s in kernel_inputs.mnk_symbolic()]
-        tiles = self._tiles(m, n, k, kernel_inputs.dtype().itemsize)
-        if len(tiles) < 2:
-            return kwargs
-        out = kernel_inputs.output_layout()
-        args = [tensor_arg("in", node.get_layout()) for node in kernel_inputs.nodes()] + [tensor_arg("out", out)]
-        batch = int(hint(out.size[0])) if len(out.size) == 3 else 1
-        grid = [max(ceildiv(m, t.block_m) * ceildiv(n, t.block_n) for t in tiles), batch, 1]
-        return {**kwargs, "triton_meta": {"backend_options": options(args, grid, ["z", "y", "x"], True)}}
-
 
 class NPUAddmmTemplateConfigHeuristic(AddMMConfigMixin, NPUMMTemplateConfigHeuristic):
     """addmm and baddbmm: the same tiles with the bias tile counted."""
 
     bias = True
+
+
+class NPUBatchedBMMTemplateConfigHeuristic(NPUMMTemplateConfigHeuristic):
+    """bmm of several matrices: the tiles of XLA's window over the batch too, BLOCK_Q matrices of it."""
+
+    def _get_template_configs_impl(self, kernel_inputs, op_name, **kwargs):
+        hint = V.graph.sizevars.optimization_hint
+        self.batch, *gemm = (int(hint(s)) for s in (kernel_inputs.output_layout().size[0], *kernel_inputs.mnk_symbolic()))
+        for choice in super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs):
+            tile, size = (choice["BLOCK_M"], choice["BLOCK_N"], choice["BLOCK_K"]), kernel_inputs.dtype().itemsize
+            if self.batch > 1:
+                yield {**choice, "BLOCK_Q": batches_a_tile(self._matmul(*gemm, size), tile, gemm, size, self.bias)}
 
 
 class NPURowsMMTemplateConfigHeuristic(NPUMMTemplateConfigHeuristic):
@@ -501,6 +506,103 @@ def _in_parts(window, rows, some=None):
     if matrices:
         steps, blocks = {**steps, "WINDOW_Q": matrices}, {**blocks, "BLOCK_Q": next_power_of_2(matrices)}
     return {**steps, **blocks, "M": parts * part, "PART_M": part}
+
+
+class NPUBatchedBaddbmmTemplateConfigHeuristic(AddMMConfigMixin, NPUBatchedBMMTemplateConfigHeuristic):
+    """baddbmm of several matrices."""
+
+    bias = True
+
+
+def _freeze_buffers_read(x):
+    """Fix, in their dimensions' own order, the layouts still open of the buffers that `x`, a view of a whole computed
+    matrix, is computed from, where the view has strides in them in that order and none in the one Inductor would
+    choose."""
+    view = x.data if isinstance(x, ir.TensorBox) else x
+    made = view.unwrap_view().data if isinstance(view, ir.ReinterpretView) else None
+    if not isinstance(made, ir.ComputedBuffer) or not isinstance(made.data, ir.Pointwise) or \
+            made.get_numel() != view.get_numel():
+        return
+    size, load = view.get_size(), made.data.make_loader()
+    reindex = ir.View.dynamic_reshape_indexer(made.get_size(), size)
+
+    def has_strides(buffer, layout):
+        """Whether the view's index into `buffer` laid out as `layout` is a sum of strides."""
+        flexible, allowed = buffer.layout, ir.FlexibleLayout.allow_indexing
+        buffer.layout, ir.FlexibleLayout.allow_indexing = layout, True
+        try:
+            reads = extract_read_writes(lambda at: load(reindex(at)), size).reads
+        finally:
+            buffer.layout, ir.FlexibleLayout.allow_indexing = flexible, allowed
+        return not any(dep.simplify_with_ranges().index.has(FloorDiv, ModularIndexing) for dep in reads
+                       if dep.name == buffer.get_name() and isinstance(dep, MemoryDep))
+
+    for buffer in map(V.graph.get_buffer, made.get_read_names()):
+        order = buffer.get_fill_order() if isinstance(buffer.get_layout(), ir.FlexibleLayout) else None
+        if order and not has_strides(buffer, buffer.layout.as_fill_order(order)) and has_strides(
+                buffer, buffer.layout.get_fixed_layout_without_freezing()):
+            buffer.freeze_layout()
+
+
+def _batched_bmm(name, mat1, mat2, *bias, scalars=None, out_dtype=None, layout=None):
+    """bmm or baddbmm of several matrices by batched_bmm_template on npu, which computes its operands too; None, for
+    Inductor's own, of one."""
+    if ir.get_device_type(mat1) != "npu" or use_native_matmul(mat1, mat2):
+        return None
+    order = stored_order(V.current_node) if layout is None else None
+    _, _, _, layout, mat1, mat2, *bias = mm_args(mat1, mat2, *bias, layout=layout, out_dtype=out_dtype)
+    if order:
+        layout = ir.FixedLayout(layout.device, layout.dtype, layout.size,
+                                ir.FlexibleLayout.stride_ordered(layout.size, order[::-1]))
+    for x in (mat1, mat2):
+        _freeze_buffers_read(x)
+    kernel_inputs = MMKernelInputs([*bias, mat1, mat2], scalars=scalars, out_dtype=out_dtype)
+    if order:
+        kernel_inputs.output_layout = lambda flexible=True: layout
+    choices = V.choices.get_template_configs(kernel_inputs, [batched_bmm_template], name)
+    return autotune_select_algorithm(name, choices, kernel_inputs.nodes(), layout)[0] if choices else None
+
+
+def _lower_bmm(mat1, mat2, out_dtype=None, *, layout=None):
+    return _batched_bmm("bmm", mat1, mat2, out_dtype=out_dtype, layout=layout)
+
+
+def _lower_rows_mm(mat1, mat2):
+    """torchsim.rows_mm by rows_mm_template on npu, whose tensors have a dimension of matrices, if several, and two of
+    rows, stored in the order stored_order gives; for any other by the bmm of its matrices, in their own order, or the
+    mm of its one, whose kernel computes its operands."""
+    from torch._inductor.lowering import lowerings
+
+    view = lambda x, size: lowerings[torch.ops.aten.view.default](x, list(size))
+    (*_, k), (*batch, _, n) = mat1.get_size(), mat2.get_size()
+    shape, batch = [*mat1.get_size()[:-1], n], [d for d in batch if d != 1]
+    rows, choices = [d for d in mat1.get_size()[len(mat2.get_size()) - 2:-1] if d != 1], None
+    if len(rows) == 2 and len(batch) < 2 and ir.get_device_type(mat1) == "npu":
+        a, b, size = view(mat1, [*batch, *rows, k]), view(mat2, [*batch, k, n]), [*batch, *rows, n]
+        held = [d for d in stored_order(V.current_node) or range(len(shape)) if shape[d] != 1]
+        strides = ir.FlexibleLayout.fill_ordered(size, [sorted(held).index(d) for d in reversed(held)])
+        layout = ir.FixedLayout(mat1.get_device_or_error(), mat1.get_dtype(), size, strides)
+        _, _, _, layout, a, b = mm_args(a, b, layout=layout)
+        for x in (a, b):
+            _freeze_buffers_read(x)
+        inputs = RowsMMKernelInputs([a, b])
+        inputs.output_layout = lambda flexible=True: layout
+        choices = V.choices.get_template_configs(inputs, [rows_mm_template], "rows_mm")
+    if choices:
+        made, _ = autotune_select_algorithm("rows_mm", choices, inputs.nodes(), layout)
+    else:
+        sizes = folded(mat1.get_size(), mat2.get_size())
+        one = sizes[0][0] == 1
+        a, b = (view(x, size[1:] if one else size) for x, size in zip((mat1, mat2), sizes))
+        plain = ir.FlexibleLayout(mat1.get_device_or_error(), mat1.get_dtype(), [*a.get_size()[:-1], n])
+        made = (lowerings[torch.ops.aten.mm.default](a, b, layout=plain) if one else
+                _lower_bmm(a, b, layout=plain) or lowerings[torch.ops.aten.bmm.default](a, b))
+    made.data.data.origin_node = V.current_node
+    return view(made, shape)
+
+
+def _lower_baddbmm(inp, mat1, mat2, *, beta=1, alpha=1, layout=None):
+    return _batched_bmm("baddbmm", mat1, mat2, inp, scalars=dict(alpha=alpha, beta=beta), layout=layout)
 
 
 def reduces(nodes):
@@ -653,11 +755,188 @@ def _tiles_it_takes(nodes, template, m, n):
     return lambda tile: tile[1] >= n or steps and all(tile[1] % part == 0 for part in parts)
 
 
+def _window_of(matmul, size, bias, held, takes, whole, loops=False):
+    """The WINDOW_M, _N, _K and _Q (matrices) that XLA's window of `matmul` steps by, its last ones masked: a block where
+    it is all of the dimension; for some columns of some heads WINDOW_H heads of PART_N columns, for some rows of some parts of
+    them WINDOW_M parts of PART_M rows, WINDOW_R of each, with all of K, but for a template that `loops` over it, and not of
+    a kernel that reduces or loops over rows (`whole`). None where none fits by `held` and `takes` takes it."""
+    flat, lanes = matmul.flat, int(config.CONFIG_MACHINE.vector_lanes)
+    if (window := matmul.window(window_bytes())) is None:
+        return None
+    parts, gemm = {}, (flat.m, flat.n, flat.k)
+    (m, n, k, count), (*window, matrices) = window, matmul.flat_window(window)
+    if matmul.shared == "a" and n < matmul.n and (count > 1 or matmul.n % n):
+        parts = dict(WINDOW_N=n, WINDOW_H=count, PART_N=matmul.n)
+    elif matmul.shared == "b":
+        some, rows, part = (m, count, matmul.batch) if matmul.beside else (count, m, matmul.m)
+        if rows < part and (some > 1 or part % rows):
+            parts = dict(WINDOW_M=some, WINDOW_R=rows, PART_M=part)
+            window[0] = next_power_of_2(some) * next_power_of_2(rows)
+    steps = tuple(next_power_of_2(max(d, 8)) if w >= d else max(w, lanes) for w, d in zip(window, gemm))
+    steps += (next_power_of_2(flat.batch) if 1 < flat.batch <= matrices else matrices,)
+    if not fits(steps, gemm, size, bias, held) or not takes(steps) or parts and (whole or k < matmul.k and not loops):
+        return None
+    return {**dict(zip(("WINDOW_M", "WINDOW_N", "WINDOW_K", "WINDOW_Q"), steps)), **parts}
+
+
 MM_TEMPLATES = mm_template.template, bmm_template.template, batched_bmm_template.template, rows_mm_template.template
 
 
+def restate(kernel, blocks):
+    """Give template kernel `kernel` the constants `blocks`, new ones or in place of its own."""
+    for name, value in blocks.items():
+        line = f"{name} : tl.constexpr = {value}\n"
+        if name in kernel.meta:
+            kernel.defines = kernel.defines.replace(f"{name} : tl.constexpr = {kernel.meta[name]}\n", line)
+        else:
+            kernel.defines += line
+    kernel.meta = {**kernel.meta, **blocks}
+
+
+def fit(kernel, render, node):
+    """`render` of the template kernel of scheduler node `node`, now that it is fused and placed: an mm's at XLA's
+    window (_window_of), stepped through in one program (windowed_mm_template) where it must be or where XLA runs it in a
+    gather's loop (gather_window), one of some columns of several heads, or some rows of several parts, through both (parted_mm_template). One that reduces
+    nothing and whose window has all of K and a part of the rows holds B's for every window of rows as the v6e's does
+    (held_mm_template). A bmm's that folds its batch steps through the matrices (folded_bmm_template); any other batched
+    bmm through the matrices of its window."""
+    template, meta = render.args
+    if template not in MM_TEMPLATES:
+        return render
+    *bias, a, b = kernel.input_nodes
+    hint, in_parts = lambda size: int(V.graph.sizevars.optimization_hint(size)), template == rows_mm_template.template
+    matrices, m, n, k = (hint(s) for s in gemm_of(a.get_size(), b.get_size()))
+    rows = gather_window.rows_in_loop(node) if template == mm_template.template else 0
+    gemm, size = (rows or m, n, k), a.get_dtype().itemsize
+    tile = meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"]
+    batched = template == batched_bmm_template.template or in_parts and matrices > 1
+    held = memory_space_assignment.template_tiles(node, casts=batched or in_parts)
+    batch = kernel.folds_batch = folds_batch(node.get_nodes())
+    whole = _has_row_maxima(node.get_nodes()) or reduces(node.get_nodes()) and not batch
+    if held is None and not whole and not batch:
+        return render
+    counted = (gemm[0], _held_columns(node.get_nodes(), n), k)
+    folds_columns = whole and reduces_columns(node.get_nodes())
+    takes = _tiles_it_takes(node.get_nodes(), template, m, n)
+    fitting = [t for t in fitting_tiles(*counted, size, bool(bias), held) if takes(t)]
+    if whole and not fitting:
+        raise RuntimeError(f"{node.get_name()} reduces an output of {m} by {n}, and no tile of it whole fits beside {held}")
+    if not batch and not fitting:
+        return render
+    matmul = matmul_of(node, m, n, k, matrices, rows) or Matmul(m, n, k, batch=matrices)
+    steps = (batch or template != bmm_template.template) and not folds_columns and _window_of(
+        matmul, size, bool(bias), held, takes, not in_parts and (whole or rows), in_parts)
+    if not steps:
+        best = gemm_tiles(*gemm, size, bool(bias), matmul, held, fitting.__contains__, 1 if batch else None)[0]
+        steps = dict(WINDOW_M=best.block_m, WINDOW_N=best.block_n, WINDOW_K=best.block_k)
+        if batch:
+            steps["WINDOW_Q"] = 1
+        elif batched:
+            steps["WINDOW_Q"] = batches_a_tile(matmul, tuple(steps.values()), counted, size, bool(bias), held)
+    if in_parts:
+        sizes = [hint(size) for size in a.get_size()[-3:-1]]
+        window = *(steps[f"WINDOW_{d}"] for d in "MNK"), steps["WINDOW_Q"] if batched else None
+        steps = _in_parts(window, sizes, (steps["WINDOW_M"], steps["WINDOW_R"]) if "PART_M" in steps else None)
+        logger.info("[mm tile] %s: %s, not %s, beside %s", node.get_name(), steps, tile, held)
+        restate(kernel, steps)
+        return functools.partial(kernel.render, template, kernel.meta)
+    sides = "MNKQ" if batched or batch else "MNK"
+    blocks = {f"BLOCK_{d}": next_power_of_2(steps[f"WINDOW_{d}"]) for d in sides}
+    for d, side in ("H", "N"), ("R", "M"):
+        if f"WINDOW_{d}" in steps:
+            steps[f"BLOCK_{d}"] = next_power_of_2(steps[f"WINDOW_{d}"])
+            blocks[f"BLOCK_{side}"] *= steps[f"BLOCK_{d}"]
+    blocks["EVEN_K"] = blocks["BLOCK_K"] == steps["WINDOW_K"] and k % steps["WINDOW_K"] == 0
+    parted = "PART_M" in steps or "PART_N" in steps
+    stepped = parted or any(steps[f"WINDOW_{d}"] != blocks[f"BLOCK_{d}"] for d in sides)
+    windowed = not batch and (rows or stepped or template != bmm_template.template and blocks.get("BLOCK_N", n) < n
+                              and not folds_columns and (whole or not batched and n % blocks["BLOCK_N"] != 0))
+    holds = template == mm_template.template and not (whole or rows or parted) and (
+        steps["WINDOW_K"] >= k and steps["WINDOW_M"] < m)
+    if not windowed and not holds and not batch and all(meta.get(name) == value for name, value in blocks.items()):
+        return render
+    if holds:
+        template, kernel.grid_fn = held_mm_template.template, held_mm_grid
+    elif windowed or batch:
+        template = (folded_bmm_template if batch else parted_mm_template if parted else windowed_mm_template).template
+        kernel.grid_fn = folded_bmm_grid if batch else windowed_bmm_grid if batched else windowed_mm_grid
+        part_m, part_n = steps.get("PART_M", 1), steps.get("PART_N", n)
+        sizes = dict(M=m // part_m, R=part_m, N=part_n, H=n // part_n, K=k, Q=matrices)
+        block = {**blocks, "BLOCK_N": blocks["BLOCK_N"] // steps.get("BLOCK_H", 1),
+                 "BLOCK_M": blocks["BLOCK_M"] // steps.get("BLOCK_R", 1), **steps}
+        meta = {**meta, "PADDED": [d.lower() for d in sizes if steps.get(f"WINDOW_{d}", 1) != block.get(f"BLOCK_{d}", 1)],
+                "CUT": [d.lower() for d, size in sizes.items() if size % steps.get(f"WINDOW_{d}", 1)]}
+        if rows:
+            meta = {**meta, "ROWS_IN_LOOP": True}
+    if holds or windowed or batch:
+        blocks.update(steps)
+    logger.info("[mm tile] %s: %s, not %s, beside %s", node.get_name(), blocks, tile, held)
+    kernel.meta = meta
+    restate(kernel, blocks)
+    return functools.partial(kernel.render, template, kernel.meta)
+
+
+def _lower_addmm(bias, mat1, mat2, *, beta=1, alpha=1, layout=None):
+    """The matmul in f32 and a loop that adds the bias and rounds, as XLA has them, so either may be fused elsewhere;
+    the bias it broadcasts widened to f32 in a buffer of its own: XLA fuses nothing into a broadcast. None, for
+    upstream's lowering, where the bias is f32 or no broadcast."""
+    from torch._inductor.lowering import lowerings, to_dtype
+
+    size = [mat1.get_size()[0], mat2.get_size()[1]]
+    if ir.get_device_type(bias) != "npu" or bias.get_dtype().itemsize >= 4 or list(bias.get_size()) == size or (
+            use_native_matmul(mat1, mat2)):
+        return None
+    _, _, _, wide_layout, mat1, mat2 = mm_args(mat1, mat2, out_dtype=torch.float32)
+    kernel_inputs = MMKernelInputs([mat1, mat2], out_dtype=torch.float32)
+    choices = V.choices.get_template_configs(kernel_inputs, [mm_template], "mm")
+    if not choices:
+        return None
+    product, _ = autotune_select_algorithm("mm", choices, kernel_inputs.nodes(), wide_layout)
+    wide = to_dtype(bias, torch.float32)
+    wide.realize()
+    aten, dtype = torch.ops.aten, mat1.get_dtype()
+    scaled = lambda x, by: x if by == 1 else lowerings[aten.mul](x, by)
+    out = to_dtype(lowerings[aten.add](scaled(product, alpha), scaled(wide, beta)), dtype)
+    out.realize()
+    return out
+
+
+def _first_of(before, lowering):
+    """`lowering`, asked only where `before`, the one registered first (a gather loop's, scheduling), gives None."""
+    if before is None:
+        return lowering
+
+    def lower(*args, **kwargs):
+        out = before(*args, **kwargs)
+        return lowering(*args, **kwargs) if out is None else out
+    return lower
+
+
+def _lower_mm_dtype(mat1, mat2, out_dtype=None, *, layout=None):
+    """mm with its sums in `out_dtype` by mm_template on npu, which Inductor's own lowering refuses; else None."""
+    if ir.get_device_type(mat1) != "npu":
+        return None
+    _, _, _, layout, mat1, mat2 = mm_args(mat1, mat2, layout=layout, out_dtype=out_dtype)
+    kernel_inputs = MMKernelInputs([mat1, mat2], out_dtype=out_dtype)
+    choices = V.choices.get_template_configs(kernel_inputs, [mm_template], "mm")
+    return autotune_select_algorithm("mm", choices, kernel_inputs.nodes(), layout)[0]
+
+
 def install():
-    """Register both for npu, under mm and bmm's templates and their addmm forms."""
+    """Register both for npu, under mm and bmm's templates and their addmm forms, whose kernels are NpuTemplateKernels,
+    and the batched bmm's, whose lowerings Inductor asks before its own."""
+    for template in (mm_template, bmm_template, batched_bmm_template, rows_mm_template):
+        template.kernel_type = NpuTemplateKernel
+    register_template_heuristic(batched_bmm_template.uid, "npu")(NPUBatchedBMMTemplateConfigHeuristic)
+    register_template_heuristic(rows_mm_template.uid, "npu")(NPURowsMMTemplateConfigHeuristic)
+    register_template_heuristic(batched_bmm_template.uid, "npu", op_name="baddbmm")(
+        NPUBatchedBaddbmmTemplateConfigHeuristic)
+    addmm = torch.ops.aten.addmm.default
+    user_lowerings[addmm] = _first_of(user_lowerings.get(addmm), _lower_addmm)
+    user_lowerings[torch.ops.aten.mm.dtype] = _lower_mm_dtype
+    user_lowerings[torch.ops.aten.bmm.default] = user_lowerings[torch.ops.aten.bmm.dtype] = _lower_bmm
+    user_lowerings[torch.ops.aten.baddbmm.default] = _lower_baddbmm
+    user_lowerings[torch.ops.torchsim.rows_mm.default] = _lower_rows_mm
     register_template_heuristic(mm_template.uid, "npu")(NPUMMTemplateConfigHeuristic)
     register_template_heuristic(bmm_template.uid, "npu")(NPUMMTemplateConfigHeuristic)
     register_template_heuristic(mm_template.uid, "npu", op_name="addmm")(NPUAddmmTemplateConfigHeuristic)

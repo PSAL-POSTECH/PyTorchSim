@@ -87,6 +87,7 @@ if __name__ == "__main__":
     test_addmm(device, 128, 256, 512)
     test_addmm(device, 128, 256, 512, bias_rank=2)
     test_addmm(device, 129, 61, 56)
+    test_addmm(device, 1024, 1280, 3840)
     test_addmm2(device, 129, 61, 56)
     test_addmm(device, 129*4, 61*4, 56*4)
     test_addmm2(device, 129*4, 61*4, 56*4)

@@ -27,13 +27,15 @@ logger = config.setup_logger()
 
 GRANULE_BYTES = 32
 CHUNK = 128
+CHUNK_BYTES = GRANULE_BYTES * CHUNK
 DEFAULT_SCOPED_BYTES = 32 << 20
 RESERVED_BYTES = 512 << 10
 DRAM_BYTES_PER_SECOND = 1.638e12
 DMA_LATENCY_SECONDS = 1200e-9
 CLOCK_HZ = 1.75e9
 SPAD_BYTES_PER_CYCLE = 2 * 4096
-LOOP_CYCLES = 16
+LOOP_CYCLES, PERMUTE_CYCLES, SUMS_LATENCY = 16, 100, 2100
+LANE_REDUCE_CYCLES = 2
 CHUNKS_IN_FLIGHT, CHUNKS_IN_FLIGHT_MANY, MANY_PARAMETERS = 1024, 128, 13
 UPDATE_CHUNKS = 64
 MAX_BOUND_CHUNKS, MAX_PERMUTED_CHUNKS = 1024, 768
@@ -42,8 +44,8 @@ WINDOWED_REDUCE_SHARE = 0.75
 MOST_POINTWISE_AXES = 4
 
 ALU = {"load": 0, "store": 0, "store_reduction": 0, "get_index": 0, "constant": 0, "to_dtype": 0, "neg": 0, "sqrt": 0,
-       "reduction": 2, "exp": 2, "tanh": 2, "rsqrt": 2, "truediv": 3, "div": 3, "log": 3, "pow": 3, "floor": 3,
-       "ceil": 3, "round": 3, "sigmoid": 5, "erf": 21}
+       "pad": 2, "reduction": 2, "exp": 2, "tanh": 2, "rsqrt": 2, "truediv": 3, "div": 3, "log": 3, "pow": 3,
+       "floor": 3, "ceil": 3, "round": 3, "sigmoid": 5, "erf": 21, "cos": 129, "sin": 129}
 ADJUSTED = {"reduction", "exp", "tanh", "rsqrt", "log", "pow", "floor", "ceil", "round", "sigmoid"}
 MOVE_CYCLES = 2
 MOST_INSTRUCTIONS = 1000
@@ -118,62 +120,169 @@ class Fusion:
 
     def cost(self, window):
         """(estimated cycles, granules of scratchpad at two copies) of `window`, in chunks an axis; where no output is
-        as wide as the f32 accumulator, a window of 4-byte elements more holds it."""
+        as wide as the f32 accumulator, a window of 4-byte elements more holds it. A reduce of several results takes a
+        cycle an element it keeps, and a granule there, and one back where it goes on in the next trip; one whose result
+        is too large to stay in the scratchpad, a cycle a granule it writes."""
+        if self.permutes:
+            return self._permuted_cost(window)
+        if self.row_maximum:
+            return self._row_maximum_cost(window)
         chunks, last = math.prod(window), len(window) - 1
         trips = [ceildiv(c, w) for c, w in zip(self.counts, window)]
         moved = compute = held = 0
-        for (_, axes), (pack, on_chip) in self.loads.items():
-            own = chunks
-            if len(axes) == len(window):
-                compute += chunks // 4
-                held += 2 * (chunks * CHUNK // pack)
-            else:
-                own, over = self._own_chunks(window, axes), math.prod(window[a] for a in axes)
-                compute += over * (1 if axes[-1] == last else 8)
+        for read in self.reads:
+            kind, own, pack = self._kind(read), chunks, read.pack * read.short
+            if kind == "broadcast":
+                own = self._own_chunks(window, read)
+                over = math.prod(self._taken(window, read, a)[0] for a in read.axes)
+                compute += over * (1 if read.axes[-1] == last else 16 if read.integer else 8)
                 held += CHUNK * over + 2 * (CHUNK // pack) * own
-            if own == chunks:
-                read = chunks * CHUNK // pack
-                moved += max(1, round(read * self.bytes_per_cycle / SPAD_BYTES_PER_CYCLE / pack)) if on_chip else read
+                taken = own * CHUNK // pack if own == chunks else 0
+            else:
+                own = chunks if kind == "whole" else self._own_chunks(window, read)
+                taken = own * CHUNK // pack
+                if kind == "copy" and read.on_chip:
+                    taken = 0
+                held += 2 * taken
+                if kind != "copy" or not read.on_chip or read.axes[-2:] != (last - 1, last):
+                    compute += (own if kind == "part" else chunks) // 4 * self._strided(window, read, kind)
+            if taken:
+                moved += max(1, round(taken * self.bytes_per_cycle / SPAD_BYTES_PER_CYCLE / read.pack)) \
+                    if read.on_chip else taken
         alu = sum(a * (min(1, math.prod(window[x] for x in axes) / chunks) if axes else 1) for a, axes in self.ops)
-        compute += int(alu * chunks) // 4
-        for pack in self.outputs:
+        compute += 0 if self.alone else int(alu * chunks) // 4
+        for pack, short, on_chip in self.outputs:
             compute += pack * (chunks // 4)
-            moved += chunks * CHUNK // pack
-            held += 2 * (chunks * CHUNK // pack)
-        if 1 not in self.outputs:
+            moved += 0 if on_chip else chunks * CHUNK // (pack * short)
+            held += 2 * (chunks * CHUNK // (pack * short))
+        if all(pack * short != 1 for pack, short, _ in self.outputs):
             moved += chunks * CHUNK
             held += chunks * CHUNK
-        held += self.reduces * CHUNK * math.prod(1 if r else w for w, r in zip(window, self.reduced))
-        padded = sum(max(0, min(w, w * n - c)) * (chunks // w) for w, n, c in zip(window, trips, self.counts))
-        compute += self.reduces * padded
+        kept = math.prod(1 if r else w for w, r in zip(window, self.reduced))
+        held += sum(self.reduces) * CHUNK * kept
+        single = self.reduces.count(1)
+        if self.windowed:
+            written = single * CHUNK * self._kept_chunks(window)
+            compute += written
+            moved += written
+        if self.sublane_tiles:
+            compute = max(compute, LANE_REDUCE_CYCLES * single * chunks // window[-1])
+        padded = (max(0, min(w, w * n - c)) * (chunks // w) for w, n, c in zip(window, trips, self.counts))
+        compute += len(self.reduces) * sum(padded)
+        for _ in range(len(self.reduces) - single):
+            elements = kept * math.prod(u for u, r in zip(self.units, self.reduced) if not r)
+            compute += elements
+            moved += elements * (2 if math.prod(trips) > 1 else 1)
+        compute = int(compute)
         transfer = int(self.latency + moved * GRANULE_BYTES / self.bytes_per_cycle) if moved else 0
         bound = max(transfer, compute)
-        most = CHUNKS_IN_FLIGHT_MANY if len(self.loads) >= MANY_PARAMETERS else CHUNKS_IN_FLIGHT
-        if chunks > most:
-            bound = bound * chunks // most
+        if chunks > self.most:
+            bound = bound * chunks // self.most
         n = math.prod(trips)
         return transfer + compute + LOOP_CYCLES * n + (n - 1) * bound, held
 
-    def _own_chunks(self, window, axes):
-        """The chunks a broadcast operand's window takes in the operand's own shape."""
-        own = [1024] if len(axes) == 1 else [1] * (len(axes) - 2) + [8, 128]
+    def _strided(self, window, read, kind):
+        """How many times the cycles of a copy inside a fusion those of one in order are, where its rows are another
+        axis in the tensor: it reads 8 rows' tiles at once, of `window` only as many as that has in chunks."""
+        copies = kind == "copy" and not self.alone and not self.staged and len(window) > 1
+        return 8 / min(8, window[-2]) if copies and read.axes[-2] != len(window) - 2 else 1
+
+    def _row_maximum_cost(self, window):
+        """`cost` of a kernel with a row_max and a reduce: XLA's output fusion of a reduce-window (CWN-28). Between two trips
+        its f32 sums are moved where no output on chip can hold them; it holds what it reads and writes of a tensor but one
+        on chip in whole chunks, a part of an output twice, and the reduce's result, of which fewer than 8 chunks wait."""
+        chunks, trips = math.prod(window), math.prod(map(ceildiv, self.counts, window))
+        full = [read for read in self.reads if self._kind(read) != "broadcast"]
+        compute = (len(full) + sum(pack for pack, *_ in self.outputs)) * (chunks // 4)
+        compute += int(sum(a for a, _ in self.ops) * chunks) // 4
+        compute += sum(math.prod(self._taken(window, read, a)[0] for a in read.axes)
+                       for read in self.reads if read not in full)
+        if self.sublane_tiles:
+            compute = max(compute, LANE_REDUCE_CYCLES * chunks // window[-1])
+        else:
+            kept = math.prod(w for w, r in zip(window, self.reduced) if not r)
+            compute += (chunks // kept - 1) * max(0, 8 - kept) // 4
+        own = lambda pack, short: chunks * CHUNK // (pack * short)
+        cycles = lambda granules: int(SUMS_LATENCY + granules * GRANULE_BYTES / self.bytes_per_cycle) if granules else 0
+        read = sum(own(r.pack, r.short) for r in full if not r.on_chip)
+        written = sum(own(pack, short) for pack, short, on_chip in self.outputs if not on_chip)
+        if all(pack * short != 1 for pack, short, _ in self.outputs):
+            written += chunks * CHUNK
+        held = sum(chunks * CHUNK for r in full if r.short > 1 or not r.on_chip)
+        held += sum(own(pack, short) for pack, short, on_chip in self.outputs
+                    if short > 1 or not on_chip) * (1 if trips == 1 else 2)
+        held += sum(self.reduces) * CHUNK * self._kept_chunks(self.counts)
+        return cycles(CHUNK // full[0].pack) + cycles(read) + compute + (trips - 1) * max(
+            compute, cycles(read + written)), held
+
+    def _permuted_cost(self, window):
+        """(estimated cycles, granules) of `window` of a copy that has another axis over the lanes, None for one that
+        ends inside a chunk of the tensor it reads."""
+        [read], sizes = self.reads, self.sizes
+        elements = [min(w * u, n) for w, u, n in zip(window, self.units, sizes)]
+        taken = 1
+        for a, unit in zip(read.axes, units(len(read.axes))):
+            if elements[a] < sizes[a] and elements[a] % unit:
+                return None
+            taken *= ceildiv(elements[a], unit)
+        made = math.prod(window)
+        if made > MAX_BOUND_CHUNKS or taken > MAX_BOUND_CHUNKS:
+            return None
+        cycles = PERMUTE_CYCLES
+        for chunks, on_chip in ((made, self.outputs[0][-1]), (taken, read.on_chip)):
+            cycles += 0 if on_chip else int(self.latency + chunks * CHUNK_BYTES / self.bytes_per_cycle)
+        return cycles * math.prod(ceildiv(c, w) for c, w in zip(self.counts, window)), (made + taken) * CHUNK
+
+    def _taken(self, window, read, axis):
+        """(chunks of `window`, chunks, elements) of `axis` as `read` has it: of a folded one maybe the outer part."""
+        inner = self.fold[1] if read.outer and axis == self.fold[0] else 1
+        return max(1, window[axis] // inner), self.counts[axis] // inner, self.sizes[axis] // inner
+
+    def _own_chunks(self, window, read):
+        """The chunks of the tensor that `window` of the fusion takes of what `read` reads."""
         out = 1
-        for a, unit in zip(axes, own):
-            elements, mine = window[a] * self.units[a], self.units[a]
-            pad = 0 if window[a] == self.counts[a] or elements % unit == 0 else max(0, unit - mine)
-            out *= max(1, ceildiv(elements + pad, unit))
+        for a, unit in zip(read.axes, units(len(read.axes))):
+            taken, count, size = self._taken(window, read, a)
+            elements, mine, whole = taken * self.units[a], self.units[a], taken == count
+            if a in read.parts:
+                length, first, before = read.parts[a]
+                base, start = ceildiv(length, unit), first or before
+                taken = min(ceildiv(elements, unit), ceildiv(self.sizes[a], unit))
+                skipped = ceildiv(before, unit) if before else -(first // unit)
+                apart = start % unit and (before or start % unit + self.sizes[a] > unit)
+                if apart and taken < base + skipped:
+                    taken += 1
+                else:
+                    skipped = int(math.fmod(skipped, taken))
+                own = min(taken, max(1, base + skipped))
+                out *= 1 if own > 1 and base == 1 and skipped > 0 else own
+            else:
+                pad = 0 if whole or elements % unit == 0 else max(0, unit - mine)
+                out *= max(1, ceildiv(min(elements, size) if whole else elements + pad, unit))
         return out
+
+    def _kept_chunks(self, window):
+        """The chunks of a reduce's result that `window` makes."""
+        kept = [min(w * u, n) for w, u, n, r in zip(window, self.units, self.sizes, self.reduced) if not r]
+        return math.prod(map(ceildiv, kept, units(len(kept))))
 
     def _bounds(self, axis):
         """The window bounds of an axis: the least chunks of each trip count, whole tiles of 16 where a reduce over the
-        lanes keeps the rows."""
+        lanes keeps the rows, all of them with a row_max; every one of a copy to other lanes; of a folded axis all or a
+        power of two, that is a window of the two it is made of."""
         count, out = self.counts[axis], []
-        for w in range(1, min(count, MAX_BOUND_CHUNKS) + 1):
+        if axis in self.whole or self.row_maximum and self.sublane_tiles and axis == len(self.counts) - 2:
+            return [count]
+        for w in range(1, (count if self.row_maximum else min(count, MAX_BOUND_CHUNKS)) + 1):
             if self.sublane_tiles and axis == len(self.counts) - 2:
                 if w != count and (w % 16 and 16 % w or ceildiv(ceildiv(count, 16) * 16, ceildiv(count, w)) != w):
                     continue
-            elif ceildiv(count, ceildiv(count, w)) != w:
+            elif not self.permutes and ceildiv(count, ceildiv(count, w)) != w:
                 continue
+            if self.fold and axis == self.fold[0] and w != count:
+                inner = self.fold[1]
+                if w & (w - 1) or (inner % w if w < inner else w % inner or count // inner % (w // inner)):
+                    continue
             out.append(w)
         return out
 
@@ -260,11 +369,7 @@ def _axes(nodes, lengths):
     own = _boundaries(lengths.values())
     ends = set(own)
     for node in nodes:
-        body = node._body.merge_loops()
-        sizes = [int(s) for part in body.sizes for s in part]
-        if [s for s in sizes if s != 1] != whole:
-            if node.is_reduction() or math.prod(sizes) == math.prod(whole):
-                return None
+        if node.is_reduction() != folds or not folds and not _leaves(node, nodes):
             continue
         kept, folded = ([int(n) for n in part] for part in getattr(node._body, "dimensions", node._body.sizes))
         if math.prod(kept) * math.prod(folded) != whole:
@@ -410,11 +515,25 @@ def _operator(node):
     return made[-1] if made else node.get_name()
 
 
+def _is_a_pad(node):
+    """Whether the loop `node` is one pad, which XLA has as an instruction without ALU, whatever fills its padding."""
+    from pytorchsim.frontend.postgrad.assign_layouts import KEPT
+
+    return {fx.target for fx in node.node.get_origins()} - KEPT == {torch.ops.aten.constant_pad_nd.default}
+
+
+def _only_adds_units(view):
+    """Whether the reshape `view` only adds or removes dimensions of size 1, which XLA fuses as a bitcast with the slice
+    or pad it reads."""
+    before, after = (get_fake(x, None).shape for x in (view.args[0], view))
+    return before != after and [n for n in before if n != 1] == [n for n in after if n != 1]
+
+
 def _reshapes_a_part(node):
-    """Whether XLA fuses a bitcast with a slice of the loop `node`, and so searches the window of a fusion: the part it
-    takes of a tensor is given another shape or order of dimensions, or is of a view or transpose of what is computed
-    element by element, through such operations too, which XLA does after the slice."""
-    from pytorchsim.frontend.postgrad.assign_layouts import ORDERS, SPLITS, VIEWS
+    """Whether XLA fuses a bitcast with the slice or pad of the loop `node`, which it otherwise leaves unfused: the part
+    is reshaped or reordered by the loop, or by a later reshape that only adds units, or is of a view or transpose of
+    what is computed element by element, through such operations too, which XLA does after the slice."""
+    from pytorchsim.frontend.postgrad.assign_layouts import KEPT, ORDERS, SPLITS, VIEWS
 
     made = node.node.get_origins()
     parts = {fx for fx in made if fx.target in (*SPLITS, torch.ops.aten.slice.Tensor, torch.ops.aten.select.int)}
@@ -441,6 +560,13 @@ def _reshapes_a_part(node):
             if reorders(fx):
                 return True
             parts.add(fx)
+    readers = [user for fx in made for user in fx.users if user not in made]
+    while readers:
+        fx = readers.pop()
+        if fx.op == "call_function" and fx.target in KEPT:
+            readers += fx.users
+        elif fx.op == "call_function" and fx.target in VIEWS and _only_adds_units(fx):
+            return True
     return False
 
 
@@ -676,12 +802,11 @@ def _fusion(nodes, axes):
              for r in loops.reads.values()]
     ops = [(cost, tuple(sorted({place[d] for d in over})) if over else None) for cost, over in loops.ops]
     reduces = tuple(collections.Counter(_operator(n) for n in nodes if n.is_reduction()).values())
-    alone = len(nodes) == 1 and not reduces and len(reads) <= 1 and all(
-        op == (MOVE_CYCLES, None) for op in ops) and not any(
-        before for r in reads for _, _, before in r.parts.values()) and not (
+    alone = len(nodes) == 1 and not reduces and len(reads) <= 1 and (
+        all(op == (MOVE_CYCLES, None) for op in ops) or _is_a_pad(nodes[0])) and not (
         any(r.parts for r in reads) and _reshapes_a_part(nodes[0]))
     staged = alone and any(gather_window.staged_from(name) is not None for name in nodes[0].get_buffer_names())
-    ops = [(MOVE_CYCLES, None)] if staged else ops
+    ops = [(MOVE_CYCLES, None)] if staged or alone and _is_a_pad(nodes[0]) else ops
     ops += [(MOVE_CYCLES, None) for r in reads if not r.parts and len(r.axes) == len(set(place.values()))
             and r.axes != tuple(range(len(r.axes)))]
     sizes, folds, fold = [lengths[d] for d in order], [reduced[d] for d in order], None
@@ -692,9 +817,6 @@ def _fusion(nodes, axes):
     return Fusion(sizes, folds, reads, ops, loops.outputs, reduces, alone and not staged,
                   loops.instructions > MOST_INSTRUCTIONS, fold, {place[d] for d in loops.rows}, staged), order
 
-    def placed(taken):
-        whole_window = len(taken) == len(axes)
-        return tuple(range(len(order))) if whole_window else tuple(sorted(place[p] for p in taken))
 
 def _update_window(node, axes, order):
     """(chunks a trip takes, elements in a chunk, whether it takes one more) along each axis of `order` of a loop that
@@ -734,11 +856,15 @@ def _update_window(node, axes, order):
 def _is_one_row(name):
     """Whether buffer `name` is a copy of one row of each matrix of a tensor: XLA keeps that unit dimension as the rows
     of the copy's chunks, where our slots leave it out."""
-    from pytorchsim.frontend.postgrad.assign_layouts import _slot_of
+    from pytorchsim.frontend.postgrad.assign_layouts import _slot_of, _whole
 
+    made = getattr(V.graph.get_buffer(name), "origin_node", None)
+    part = made and made.target is torch.ops.aten.clone.default and _whole(made.args[0])
+    if not part or part.target is not torch.ops.aten.slice.Tensor:
+        return False
+    slot = _slot_of(part.args[0])
+    return bool(slot) and len(slot) > 1 and part.meta["val"].shape[slot[-2][1]] == 1
 
-def _pack(buffer):
-    return max(4 // V.graph.get_dtype(buffer).itemsize, 1)
 
 def _groups(axes, steps, alone=()):
     """The places of `axes` in groups, each one axis of the kernel whose tiles, `steps` elements of each a trip, are
@@ -771,6 +897,7 @@ def plan(features, lengths, takes):
     axes = [a for a in _axes(nodes, lengths) if a[1] != 1]
     got = _fusion(nodes, axes)
     if got is None:
+        logger.info("[window] %s of %s: no loop fusion", name, [n for _, n, _ in axes])
         return None
     fusion, order = got
     update = _update_window(nodes[0], axes, order) if fusion.alone and fusion.outputs else None

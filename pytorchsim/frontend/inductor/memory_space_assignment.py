@@ -14,6 +14,7 @@ from typing import NamedTuple
 import sympy
 
 from pytorchsim import config
+from pytorchsim.frontend.inductor.kernel_order import element_bytes, picked_bytes, slice_bytes, tiled_bytes
 
 logger = config.setup_logger()
 
@@ -940,10 +941,94 @@ def is_column(dep):
 
 def sees_slot(walk, at, whole=False):
     """Whether the compiler takes the tile of `walk` from the slot laid out as `at`: a view of it, or, unless only a
-    `whole` one will do, a load whose lanes it converts."""
-    if at is None or walk.axes is None or walk.steady % at.columns:
+    `whole` one will do, a load whose lanes it converts. A tile that fills the lanes and runs on is no view of a slot
+    whose rows end before the lanes do, but may be one _is_reshaped. A gather of single elements takes them from a slot of
+    one row, and a load of a single element at a known place, which every lane is given, from any."""
+    if at is None or walk.axes is None:
         return False
-    return is_view(walk.axes, walk.offset, at) or not whole and _is_converted(walk, at)
+    if walk.turns and not whole and not walk.steady and all(size == 1 for size, _ in walk.axes):
+        return 0 <= walk.offset < at.rows * at.columns
+    if walk.picks:
+        return not whole and at.rows == 1 and len(walk.axes) == 1
+    if _is_one_column(walk, at) or not whole and _is_out_of_all_of_it(walk, at):
+        return True
+    if walk.steady % (at.columns * at.step):
+        return False
+    if not at.in_memory_order:
+        ordered = _in_slot_order(walk, at)
+        if ordered is None or is_view(ordered.axes, ordered.offset, at):
+            return ordered is not None
+        live = walk.live if at.step == 1 else None
+        return not whole and _is_converted(
+            ordered._replace(offset=ordered.offset - (live or (0, 0))[0], live=live, turns=walk.turns), at)
+    if at.rows != 1 and any(step == 1 and at.columns < at.lanes < size for size, step in _live_axes(walk)):
+        return not whole and _is_reshaped(walk, at)
+    return is_view(walk.axes, walk.offset, at) or not whole and (
+        _is_converted(walk, at) or _is_a_column(walk, at) or _is_reshaped(walk, at) or _is_out_of_a_run(walk, at))
+
+
+def _is_out_of_a_run(walk, at):
+    """Whether a load's tile is a part of a run of the slot that the compiler lays out by the steps of its axes, as the
+    halves of a rotary embedding, every second element, are. Each axis but the outermost is one tile's, of no more
+    elements than lanes."""
+    axes = sorted((step, size) for size, step in _live_axes(walk) if size != 1)
+    run = walk.turns and not walk.steady and walk.offset >= 0 and at.run_of(axes, walk.offset)
+    return bool(run) and all(size <= at.lanes for size, _ in run[2][:-1])
+
+
+def _is_out_of_all_of_it(walk, at):
+    """Whether a load's tile runs past the end of a row of the slot that the next row does not follow there, and the
+    compiler takes it out of the whole tensor laid out in memory order: a flat loop's, or one that walks as many steps
+    over the lanes as there are lanes or fewer."""
+    axes = [(step, size) for size, step in _live_axes(walk)]
+    walked = sorted(axis for axis in axes if axis[1] != 1)
+    if not walk.turns or walk.offset < 0 or not walked or axes[0][1] == 1 or (
+            at.in_memory_order and len(walked) != 1 and axes[0][0] == 1):
+        return False
+    run = at.whole_run_of(walked, walk.offset, walk.steady)
+    return bool(run) and (
+        len(run[2]) == 1 or run[2][walked.index(axes[0]) + len(run[2]) - len(walked)][0] <= at.lanes)
+
+
+def _is_one_column(walk, at):
+    """Whether an access runs along a slot of rows of one element, all in one lane as XLA lays a top-k's results, in one
+    loop, whose tile the compiler lays over the lanes."""
+    return (at.columns == 1 != at.rows and walk.offset == 0 and not walk.steady
+            and [step for size, step in _live_axes(walk) if size != 1] == [1])
+
+
+def _is_a_column(walk, at):
+    """Whether a load steps whole rows of the slot along every axis: a column of it, as XLA reads a slice of one element
+    of the last dimension, which the compiler lays over the tile's lanes."""
+    return (walk.turns and at.rows != 1 and walk.offset >= 0 and walk.steady % at.columns == 0
+            and all(step > 0 and step % at.columns == 0 for size, step in walk.axes if size != 1))
+
+
+def _is_reshaped(walk, at):
+    """Whether a load is of rows that end inside a lane round, of the tile out of a slot of one row or of the slot into
+    one run of the tile: XLA's reshape of f32[320] to [32,10] and back, which the compiler makes a move for each lane
+    the rows start in or each row, here no more than lanes. A run out of rows of the slot lies over the tile's lanes."""
+    axes = sorted((step, size) for size, step in _live_axes(walk) if size != 1)
+    if not walk.turns or walk.steady or walk.offset or not at.in_memory_order or not axes or axes[0][0] != 1:
+        return False
+    if at.rows != 1:
+        inner = next(step for size, step in reversed(_live_axes(walk)) if size != 1)
+        return (at.columns % at.lanes != 0 and inner == 1 and axes[0][1] <= at.columns * at.lanes
+                and all(step % at.columns == 0 for step, _ in axes[1:]))
+    starts = [(at.lanes // math.gcd(step, at.lanes), size) for step, size in axes[1:]]
+    return (all(step * size <= above for (step, size), (above, _) in zip(axes, axes[1:]))
+            and math.prod(n if size % n == 0 else size for n, size in starts) <= at.lanes)
+
+
+def _in_slot_order(walk, at):
+    """The part of `walk` its masks leave, by the numbers the slot `at` orders the tensor's elements by; None where it
+    starts before the tensor or an axis leaves the dimension it starts in other than at its end."""
+    axes = [part for size, step in _live_axes(walk) for part in at.at_dimensions(size, step)]
+    offset = walk.offset + (walk.live[0] if walk.live else 0)
+    if offset < 0 or any(step < 0 or at.element(step * (size - 1)) != at.element(step) * (size - 1)
+                              for size, step in axes if size > 0):
+        return None
+    return Walk([(size, at.element(step)) for size, step in axes], at.element(offset))
 
 
 def is_view(axes, offset, at):
@@ -968,7 +1053,27 @@ def is_view(axes, offset, at):
             return False
         reach *= size
     past = reach > at.columns
-    return offset % at.columns % at.lanes == 0 and not (past and (offset % at.columns or at.columns & (at.columns - 1)))
+    return offset % at.columns % at.lanes == 0 and not (past and (
+        offset % at.columns or at.columns & (at.columns - 1) or any(at.columns % step for step, _ in across)))
+
+
+def _live_axes(walk):
+    """The axes [(size, elements a step)] of `walk`, the one over the elements as long as its masks leave it."""
+    return [(min(size, walk.live[1] - walk.live[0]) if walk.live and step == 1 else size, step)
+            for size, step in walk.axes]
+
+
+def _picks(walk):
+    """Whether an axis of `walk` picks a row of the tensor a step by an index."""
+    return bool(walk.steady) and any(step == walk.steady and n > 1 for n, step in walk.axes or ())
+
+
+def _turns(walk, at, above=0):
+    """Whether an axis of `walk`, the part its masks leave, that steps more than `above` elements runs past the end of a
+    row of the slot laid out as `at`."""
+    if not at.in_memory_order:
+        walk = _in_slot_order(walk, at)
+    return any(step % at.columns and step > above and step * size > at.columns for size, step in _live_axes(walk))
 
 
 def _is_converted(walk, at):
@@ -1025,6 +1130,7 @@ def _plan(scheduler):
     from torch._inductor.scheduler import NopKernelSchedulerNode
 
     from pytorchsim.backend import compiler_bridge
+    from pytorchsim.frontend.inductor import gather_window
 
     machine = _machine(compiler_bridge.target())
     nodes, kernels, unwritten = [], [], set()
@@ -1644,11 +1750,321 @@ def _accesses(node, reads):
         if not isinstance(dep, WeakDep) and dep.name not in made and (dep.name in whole or not whole):
             name = V.graph.scheduler.mutation_real_name.get(dep.name, dep.name)
             out[name] = max(out.get(name, 0), min(whole.get(dep.name, 0), parts[dep.name]))
-    return out
+    if (_splits_an_input(node) or not reads and _sorts_or_scans(node)
+            or reads and _kernel_attribute(node, "fills_and_scatters", False)):
+        return dict.fromkeys(out, 0)
+    picked = {name: _at_elements(node, name, reads) for name in out}
+    written = {V.graph.scheduler.mutation_real_name.get(dep.name, dep.name): None for dep in node.read_writes.writes}
+    scattered = [name for name in written if _at_elements(node, name, reads=False)]
+    uncounted = scattered[:1] if reads else scattered[1:]
+    return {name: 0 if name in uncounted else picked[name] or reads and _sliced(node, name)
+            or _tiled(node, name, size) for name, size in out.items()}
 
 
-def _loops(node):
-    """(loop body, elements it runs over, elements it leaves) of each loop nest fused into `node`."""
+def _splits_an_input(node):
+    """Whether `node` takes one half of each 64-bit element of a graph input, an integer's or a complex number's: XLA's
+    X64SplitLow or X64SplitHigh, a custom call whose bytes its cost analysis does not know."""
+    from torch._inductor.virtualized import V
+
+    from pytorchsim.frontend.inductor import complex_input
+
+    read, written = ({dep.name for dep in deps} for deps in (node.read_writes.reads, node.read_writes.writes))
+    if (len(read) != 1 or len(written) != 1 or not read <= V.graph.graph_inputs_original.keys()
+            or not _only_copies(node, {"bitwise_right_shift"})):
+        return False
+    source, half = V.graph.graph_inputs_original[min(read)], V.graph.get_buffer(min(written))
+    if complex_input.holds_planes(source):
+        elements = [int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))) for name in (*read, *written)]
+        return elements[0] == 2 * elements[1]
+    return source.get_dtype().itemsize == 8 and half.get_dtype().itemsize == 4
+
+
+def _constant_bytes(node):
+    """The bytes of the constant that is an operand of XLA's op for `node`, no part of a fusion's computation: what a
+    broadcast fills a tensor with, what a scan or a reduction starts at, but for a sum of elements under 32 bits, which
+    is fused with their conversion, and what a custom fusion or a reduction of windows takes, by its Triton function's
+    `takes_a_constant`."""
+    from torch._inductor import ir
+    from torch._inductor.loop_body import LoopBody
+
+    from pytorchsim.frontend.inductor import kernel_order
+
+    body = getattr(node, "_body", None)
+    if isinstance(body, LoopBody):
+        ops = {op for op, n in body.op_counts.items() if n}
+        summed = any(x.target == "reduction" and x.args[-2] == "sum" and x.args[1].itemsize < 4 for x in body.get_nodes())
+        alone = ops <= FREE_OPS and not summed and (node.is_reduction() or not ops & {"load", "index_expr"})
+        taken = alone or isinstance(getattr(node.node, "data", None), ir.Scan)
+    else:
+        taken = _kernel_attribute(node, "takes_a_constant", False)
+    return kernel_order.tiled_bytes([1], [1], 4) if taken else 0
+
+
+def _sorts_or_scans(node):
+    """Whether `node` is a cumulative op, or a hand-written kernel its function's `sorts` says to be a sort of values
+    with their places. XLA counts no bytes for the results of a sort or scan that has several, which take the operands'
+    place."""
+    from torch._inductor import ir
+
+    return (isinstance(getattr(getattr(node, "node", None), "data", None), ir.Scan)
+            or _kernel_attribute(node, "sorts", False))
+
+
+def _at_elements(node, name, reads):
+    """The bytes XLA counts for buffer `name` of which `node` reads, or writes, an element at an index for each of its
+    positions: element_bytes, written ones of a 64-bit type those of one of its halves. None where it does not, and for
+    a gather of the SparseCores (_is_offloaded_gather), whose tiles the TensorCore does not move."""
+    from torch._inductor.loop_body import LoopBody, MemoryUsageType
+    from torch._inductor.virtualized import V
+
+    hint, itemsize = V.graph.sizevars.optimization_hint, V.graph.get_dtype(name).itemsize
+    for sub in node.get_nodes():
+        body = getattr(sub, "_body", None)
+        if not isinstance(body, LoopBody) or _is_offloaded_gather(sub):
+            continue
+        sizes = {v: int(hint(n)) for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns)}
+        for entry in body.memory_usage[MemoryUsageType.LOAD if reads else MemoryUsageType.STORE]:
+            index = body.indexing_exprs[entry.index_name]
+            if (V.graph.scheduler.mutation_real_name.get(entry.buffer_name, entry.buffer_name) == name
+                    and index in body.indirect_vars and not is_steady(body, index, sizes)):
+                picked = [n for n in sizes.values() if n != 1] or [1]
+                return element_bytes(picked, itemsize if reads else min(itemsize, 4))
+    return None
+
+
+def _sliced(node, name):
+    """The bytes XLA counts for buffer `name` where `node` reads slices of it or rows an index picks (_picked): each
+    slice's whole tiles, and once the whole for all that read it otherwise; they may be more than the buffer has. The
+    whole where the slices are of a concatenation of it (_is_joined), None where it reads neither."""
+    from torch._inductor.virtualized import V
+
+    real = V.graph.scheduler.mutation_real_name
+    slices, picked, others = set(), set(), False
+    for walk in (walk for b, walk in _kernel_walks(node) if real.get(b, b) == name):
+        if _picks(walk) and (size := _picked(name, walk)):
+            picked.add((size, walk.offset, tuple(walk.axes)))
+            continue
+        if walk.axes is None or walk.steady or walk.picks:
+            return None
+        axes = _sliced_axes(name, walk)
+        if axes is not None:
+            slices.add((walk.offset + (walk.live[0] if walk.live else 0), axes))
+        else:
+            others = True
+    itemsize = V.graph.get_dtype(name).itemsize
+    if not slices and not picked:
+        return None
+    if slices and _is_joined(node, name):
+        return _tiled_bytes(name)
+    parts = sum(slice_bytes(*zip(*axes), itemsize) for _, axes in slices)
+    parts += sum(size for size, *_ in picked)
+    return parts + others * _tiled_bytes(name)
+
+
+def _is_joined(node, name):
+    """Whether `node` computes a concatenation of buffer `name`, not of slices of it: XLA pads each operand and takes the
+    maximum, and counts all of what a pad reads, also where only a slice of the result is used. What is made while the
+    concatenation is lowered, an operand computed for it, has no node of its own: the last of its origins is the cat."""
+    import torch
+    from torch._inductor.virtualized import V
+
+    from pytorchsim.frontend.inductor import fusion_order, scheduling
+
+    def made_from(buffer):
+        origin = None if buffer in inputs else V.graph.get_buffer(buffer).get_origin_node()
+        return inputs.get(buffer) if origin is None else fusion_order.source(origin)
+
+    inputs = {n.name: n for n in V.graph.graph.nodes if n.op == "placeholder"}
+    source = made_from(name)
+    join = max(V.graph.get_buffer(name).origins, default=None) if source is None else None
+    for sub in (sub for sub in node.get_nodes() if sub.node is not None and sub.node.get_origin_node() is not None):
+        read = {made_from(buffer) for buffer in sub.used_buffer_names() - sub.get_buffer_names()}
+        left, seen = [(sub.node.get_origin_node(), False)], set()
+        while left:
+            n, joined = left.pop()
+            if joined and n is source or n is join and n.target is torch.ops.aten.cat.default:
+                return True
+            if (n, joined) in seen or n in read:
+                continue
+            seen.add((n, joined))
+            joined = n.target is torch.ops.aten.cat.default or joined and n.target not in scheduling.SLICING_OPS
+            left += [(fusion_order.source(x), joined) for x in n.all_input_nodes]
+    return False
+
+
+def _sliced_axes(name, walk):
+    """The axes ((size, step), ...) of the slice `walk` reads of buffer `name`, in the order of its slot where that is not
+    the memory's, with (1, step) for each dimension of the slot it takes one index of, or of each pair along it one
+    element; None where it reads the whole."""
+    from torch._inductor.virtualized import V
+
+    axes = tuple((n, step) for n, step in _live_axes(walk) if step and n != 1)
+    if math.prod(n for n, _ in axes) >= int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))):
+        return None
+    at, (sizes, strides, _) = slot_layout(name), slot_shape(name)
+    if at and not at.in_memory_order and (laid := _in_slot_order(walk._replace(axes=axes), at)):
+        axes, strides = tuple(laid.axes), [math.prod(sizes[i + 1:]) for i in range(len(sizes))]
+    along = lambda n, stride: [step for m, step in axes if step < stride * n and stride < step * m]
+    axes += tuple((1, stride) for n, stride in zip(sizes, strides)
+                  if n != 1 and min(along(n, stride), default=math.inf) > stride)
+    return axes if len(axes) > 1 or _is_a_vector(name) else (*axes, (1, math.prod(sizes)))
+
+
+def _ranked(name, axes):
+    """The sizes and the strides of a part of buffer `name` walked by `axes`: of two dimensions at least where the
+    buffer has them (_is_a_vector), as the tiles of a tensor of one dimension are others than those of a single row."""
+    return zip(*axes, *[(1, 1)] * (not axes if _is_a_vector(name) else 2 - len(axes)))
+
+
+def _picked(name, walk):
+    """The bytes XLA counts for the rows `walk` picks of buffer `name` by an index, by the slot's layout; None where no
+    dimension of the slot is the picked one."""
+    from torch._inductor.virtualized import V
+
+    sizes, strides, assigned = slot_shape(name)
+    at = next((d for d, stride in enumerate(strides) if stride == walk.steady and sizes[d] != 1), None)
+    rows = [n for n, step in walk.axes if step == walk.steady and n != 1]
+    order = range(len(sizes), 0, -1) if assigned else strides
+    return None if at is None else picked_bytes(rows, sizes, order, at, V.graph.get_dtype(name).itemsize)
+
+
+def _tiled(node, name, size):
+    """The bytes XLA counts for `size` bytes `node` accesses of buffer `name`: whole tiles of the tensor, or of the part
+    of it a kernel that takes less walks."""
+    from torch._inductor.virtualized import V
+
+    layout = getattr(V.graph.try_get_buffer(name), "layout", None)
+    if not size or not hasattr(layout, "stride"):
+        return size
+    real, itemsize, whole = V.graph.scheduler.mutation_real_name, layout.dtype.itemsize, _tiled_bytes(name)
+    if size >= int(V.graph.sizevars.optimization_hint(V.graph.get_numel(name))) * itemsize:
+        return whole
+    shapes = [_live_axes(walk) for b, walk in _kernel_walks(node) if real.get(b, b) == name and walk.axes]
+    axes = [[(n, step) for n, step in shape if step] for shape in shapes]
+    padding = [tiled_bytes(*_ranked(name, shape), itemsize) / (math.prod(n for n, _ in shape) * itemsize)
+               for shape in axes if shape]
+    return min(whole, int(size * max(padding, default=1)))
+
+
+def _tiled_bytes(name):
+    """The bytes of buffer `name` in whole tiles of its slot's layout, an assigned one's unit dimensions too."""
+    from torch._inductor.virtualized import V
+
+    sizes, strides, assigned = slot_shape(name)
+    if _is_a_vector(name):
+        sizes, strides, assigned = [math.prod(sizes)], [1], False
+    elif len(sizes) < 2:
+        sizes, strides = [1, *sizes], [math.prod(sizes), *strides]
+    elif part := _picked_row(name):
+        return part
+    itemsize = V.graph.get_dtype(name).itemsize
+    return slice_bytes(sizes, range(len(sizes), 0, -1), itemsize) if assigned else tiled_bytes(sizes, strides, itemsize)
+
+
+def _picked_row(name):
+    """The bytes of buffer `name` where a loop makes it of one index of the last dimension of a tensor of pairs, a slice
+    whose dimensions it keeps; None for any other."""
+    from torch._inductor.virtualized import V
+
+    from pytorchsim.frontend.inductor import scheduling
+
+    scheduler = V.graph.scheduler
+    real, buffer = scheduler.mutation_real_name, V.graph.try_get_buffer(name)
+    if name in V.graph.graph_inputs or not scheduling.picks_a_row(buffer):
+        return None
+    for node in (sub for group in scheduler.nodes for sub in group.get_nodes() if not sub.is_template()):
+        if name in {real.get(dep.name, dep.name) for dep in node.read_writes.writes}:
+            read = {(b, tuple(walk.axes)): walk for b, walk in _walks(node) if real.get(b, b) != name and walk.axes}
+            if len(read) == 1:
+                [((source, _), walk)] = read.items()
+                axes = _sliced_axes(real.get(source, source), walk)
+                return axes and slice_bytes(*zip(*axes), V.graph.get_dtype(name).itemsize)
+    return None
+
+
+def _comes_of_a_reshape(name):
+    """Whether a kernel of its own gives buffer `name`, all of whose dimensions but one are 1, its dimensions, copying
+    elements of another, a vector too or for a concatenation; or whether a loop computes it of such a buffer."""
+    from torch._inductor.virtualized import V
+
+    scheduler = V.graph.scheduler
+    real = lambda x: scheduler.mutation_real_name.get(x, x)
+    elements = lambda x: int(V.graph.sizevars.optimization_hint(V.graph.get_numel(x)))
+    made = {}
+    for group in scheduler.nodes:
+        for node in group.get_nodes():
+            for dep in node.read_writes.writes:
+                made.setdefault(real(dep.name), (group, node))
+    left, seen = [name], {name}
+    while left:
+        name = left.pop()
+        group, node = made.get(name, (None, None))
+        if node is None or node.is_template() or node.is_reduction():
+            continue
+        read = {real(dep.name) for dep in node.read_writes.reads} - {name}
+        if len(group.get_nodes()) == len(node.read_writes.reads) == len(read) == 1 and _only_copies(group):
+            if sum(n != 1 for n in slot_shape(*read)[0]) < 2 or any(
+                    "pad" in _computes(body) for other in scheduler.nodes
+                    if name in {real(dep.name) for dep in other.read_writes.reads}
+                    for body, *_ in _loops(other.get_nodes())):
+                return True
+            continue
+        more = [x for x in read - seen - {*V.graph.graph_inputs}
+                if elements(x) > 1 and sum(n != 1 for n in slot_shape(x)[0]) == 1]
+        seen.update(more)
+        left += more
+    return False
+
+
+def _is_a_vector(name):
+    """Whether buffer `name` has one dimension in XLA's program: it does where one of its dimensions alone is over 1, but
+    an input or a result of the graph has the dimensions it has here, and so has what the one kernel that reads it gets
+    by a loop over such a tensor, element by element: XLA folds the reshape to one dimension into its only reader. What
+    _comes_of_a_reshape has them too."""
+    from torch._inductor.virtualized import V
+
+    scheduler = V.graph.scheduler
+    real = lambda x: scheduler.mutation_real_name.get(x, x)
+    elements = lambda x: int(V.graph.sizevars.optimization_hint(V.graph.get_numel(x)))
+    name, kept = real(name), {*V.graph.graph_inputs, *map(real, V.graph.get_output_names())}
+    sizes = slot_shape(name)[0]
+    if len(V.graph.get_buffer(name).get_size()) > 1 and sum(n != 1 for n in sizes) < 2 and _comes_of_a_reshape(name):
+        return False
+    if len(sizes) < 2:
+        return True
+    if name in kept or sum(n != 1 for n in sizes) > 1:
+        return False
+    names = lambda deps: {real(dep.name) for dep in deps}
+    if sum(name in names(node.read_writes.reads) - names(node.read_writes.writes) for node in scheduler.nodes) != 1:
+        return True
+    taken = {real(x) for group in scheduler.nodes if name in names(group.read_writes.writes)
+             for node in group.get_nodes() if not node.is_template() for x in names(node.read_writes.reads)}
+    return not any(x in kept and hasattr(V.graph.try_get_buffer(x), "layout") and elements(x) == elements(name)
+                   and len(slot_shape(x)[0]) > 1 for x in taken)
+
+
+def _in_windows(node, reads, writes, machine):
+    """({buffer: bytes} of `reads`, of `writes`) of a dot of `node` by the windows XLA has it in: a factor again for each
+    window that reads it, a buffer both are made of for each of the two, and the last window whole."""
+    from torch._inductor.virtualized import V
+
+    if (dot := _dot(node)) is None:
+        return {}, {}
+    at, (_, _, k), fused = dot
+    real, (a, b) = V.graph.scheduler.mutation_real_name, (x.get_name() for x in node.get_nodes()[at].node.inputs[-2:])
+    first, second, output, parts, part, *_ = _dot_trips(node, dot, machine)
+    deep = parts * part / math.ceil(k / config.CONFIG_MACHINE.vector_lanes)
+    size = lambda name: V.graph.sizevars.optimization_hint(V.graph.get_numel(name))
+    taken = Counter({real.get(b, b): second})
+    for name in {real.get(name, name) for name in {dep.name for sub in fused for dep in sub.read_writes.reads} or {a}}:
+        taken[name] += first
+    made = _made_elements(node.get_nodes()[at])
+    return ({name: int(reads[name] * trips * deep) for name, trips in taken.items() if name in reads},
+            {name: int(writes[name] * output) for name in writes if size(name) == made})
+
+
+def _loops(nodes):
+    """(loop body, elements it runs over, elements it leaves) of each loop nest of the scheduler nodes `nodes`."""
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import SchedulerNode
     from torch._inductor.utils import sympy_product
@@ -1948,8 +2364,39 @@ def _is_weight(name, nodes):
     the last of its inputs (addmm's bias comes first)."""
     readers = [sub for node in nodes for sub in node.get_nodes() if any(d.name == name for d in sub.read_writes.reads)]
     return bool(readers) and all(
-        sub.is_template() and name == sub.node.inputs[-1].get_name()
-        and name not in [x.get_name() for x in sub.node.inputs[:-1]] for sub in readers)
+        sub.is_template() and name in [x.get_name() for x in sub.node.inputs[-2:]]
+        and name not in [x.get_name() for x in sub.node.inputs[:-2]]
+        and V.graph.sizevars.optimization_hint(sub.node.get_layout().size[-2]) > 1 for sub in readers)
+
+
+def _loop_buffers(node, kernel, nodes):
+    """(Those of its buffers the loop the v6e has for `node` takes a part at a time to or from HBM: its results and what
+    it reads row by row of a result's size, in HBM all their life; those it keeps a copy of in VMEM, laid in HBM: what a
+    kernel of its own copies, and another that others read too)."""
+    from pytorchsim.frontend.inductor import gather_window
+
+    size = max(kernel.writes.values())
+    tables = {name for sub in node.get_nodes() for name in gathered_from(sub)}
+    streamed = {*kernel.writes} | {name for name, n in kernel.reads.items()
+                                   if n >= size and name not in tables and gather_window.goes_through(node, name)}
+    copied = {name: gather_window.staged_from(name) for name in kernel.reads}
+    others = {d.name for other in nodes if other is not node and copied.keys().isdisjoint(other.get_buffer_names())
+              for d in other.read_writes.reads}
+    held = {name for name, sources in copied.items() if sources is None and name in others}
+    return streamed, held.union(*filter(None, copied.values())) - streamed
+
+
+def gathered_from(sub):
+    """The buffers a loop loads by an index that differs over its iterations."""
+    from torch._inductor.loop_body import LoopBody, MemoryUsageType
+
+    body = getattr(sub, "_body", None)
+    if not isinstance(body, LoopBody):
+        return set()
+    loops = {v: n for vs, ns in zip(body.vars, body.sizes) for v, n in zip(vs, ns)}
+    return {entry.buffer_name for entry in body.memory_usage[MemoryUsageType.LOAD]
+            if any(not is_steady(body, symbol, loops)
+                   for symbol in body.indexing_exprs[entry.index_name].free_symbols & set(body.indirect_vars))}
 
 
 def _copy_bytes(nodes, values):

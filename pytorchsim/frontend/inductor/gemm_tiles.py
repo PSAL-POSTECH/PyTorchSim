@@ -16,11 +16,6 @@ def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes, held=None):
     `held` (template_tiles', or A's and B's), largest first. Each side is a lane multiple times a power of two (TTGIR's
     layouts need them), the tail masked."""
     lanes = int(config.CONFIG_MACHINE.vector_lanes)
-    max_spad_per_lane = int(config.CONFIG_MACHINE.spad_budget)
-    max_spad = max_spad_per_lane * lanes
-
-    def per_lane(rows, cols):
-        return max(rows * ceildiv(cols, lanes), 2)
 
     def sides(dim):
         pad = lanes if dim > lanes else 8
@@ -34,10 +29,7 @@ def gemm_tile_candidates(M, N, K, c_bytes, precision_bytes, held=None):
         for tm in sides(M):
             for tn in sides(N):
                 used = (tm * tk + tk * tn) * precision_bytes + tm * tn * c_bytes
-                used_per_lane = ((per_lane(tk, tn) + per_lane(tm, tk)) * precision_bytes
-                                 + per_lane(tm, tn) * c_bytes)
-                if (max(tm * tk, tk * tn, tm * tn) <= TRITON_MAX_TENSOR_NUMEL
-                        and used < max_spad and used_per_lane < max_spad_per_lane):
+                if is_held(1, (tm, tn, tk), (M, N, K), c_bytes, precision_bytes, held):
                     tiles.append((used, (tm, tn, tk)))
     tiles.sort(key=lambda x: x[0], reverse=True)
     return [t for _, t in tiles]
@@ -112,16 +104,6 @@ def gemm_tiles(m, n, k, dtype_size, bias=False, matmul=None, held=None, takes=la
     taken = set(tiles)
     first = window and matmul.tile(window, lambda t: t[:3] in taken and fits(t, (m, n, k), size, bias, held))
     best = {}
-    for t in gemm_tile_candidates(m, n, k, c_bytes, size):
-        if t[2] > best.get(t[:2], (0, 0, 0))[2]:
-            best[t[:2]] = t
-    tiles = sorted(best.values(), key=lambda t: gemm_tile_cost(m, n, k, *t))
-    return [GemmConfig(tm, tn, tk, 1, 4) for tm, tn, tk in tiles]
-
-
-def gemm_tile_cost(m, n, k, tm, tn, tk):
-    """(elements read from memory, MXU work padded to whole tiles): A is read once per column of tiles and
-    B once per row of them, so a block of M that splits M reads all of B again; the larger tile breaks a tie."""
-    read = m * k * ceildiv(n, tn) + k * n * ceildiv(m, tm)
-    work = ceildiv(m, tm) * tm * ceildiv(n, tn) * tn * ceildiv(k, tk) * tk
-    return read, work
+    for t in sorted(tiles, key=lambda t: (not first or t != first[:3], matmul.cycles(t), largest(t))):
+        best.setdefault(t[:2], t)
+    return [GemmConfig(tm, tn, tk, 1, 4) for tm, tn, tk in best.values()]

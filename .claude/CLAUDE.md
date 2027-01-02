@@ -106,7 +106,10 @@ the rest and builds the fastest. Inductor's own conv templates keep their first 
   `multi_processor_count` in Inductor's `DeviceProperties`, the machine file's `num_cores`). Pointwise axes are
   split outermost first: an axis takes `min(len, cores left)` programs in pieces of `cdiv(len, programs)`.
   Reduction axes and axes of unknown length are not split.
-- **Blocks.** Every axis keeps one block, as PTB places it: the lanes on the outermost axis of length (or piece)
+- **Windows.** A loop kernel takes the window XLA's search gives it (`inductor/reduction_window.py`): of the windows that
+  fit, the one of fewest estimated cycles, over the axes the loops had before Inductor merged them. `NpuKernel` steps by
+  it (`npu_steps`), a block the power of two that holds a step, masked to it.
+- **Blocks.** Of a kernel no window is found for, every axis keeps one block, as PTB places it: the lanes on the outermost axis of length (or piece)
   above one, the axes outside it 1. A lane holds `spad_budget` over the bytes an element of each of the kernel's
   buffers takes. The axes inside the lane axis fill one lane innermost-out: the next power of two over the axis
   while it holds them, else the largest power of two left, and the axis loops inside the program. The lane axis
